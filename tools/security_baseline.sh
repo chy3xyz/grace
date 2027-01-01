@@ -16,6 +16,7 @@ fi
 SUITES="
 tests/std_crypto_pure_tests.grace
 tests/tls_net_tests.grace
+tests/tls_revocation_tests.grace
 tests/native_rt_core_tls_tests.grace
 tests/postgres_tls_tests.grace
 tests/sqlite_integrity_tests.grace
@@ -29,6 +30,7 @@ tests/http_limits_tests.grace
 tests/pkg_dep_grants_tests.grace
 tests/pkg_grants_transitive_tests.grace
 tests/pkg_grant_lock_tests.grace
+tests/pkg_grant_perhop_tests.grace
 tests/post_v05_diagnostics_tests.grace
 tests/stdlib_signature_tests.grace
 "

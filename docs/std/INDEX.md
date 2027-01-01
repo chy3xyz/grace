@@ -50,7 +50,7 @@
 | [`std.test`](test.md) | 13 | Grace Testing & Assertion Utilities (`std.test`). |
 | [`std.thread`](thread.md) | 19 | Native threads and a bounded worker pool. |
 | [`std.time`](time.md) | 10 | Grace Monotonic & Virtual Time (`std.time`). |
-| [`std.tls`](tls.md) | 50 | Grace 100% Pure-Grace TLS 1.3 (RFC 8446) & X.509 v3 PKI (`std.tls`). |
+| [`std.tls`](tls.md) | 55 | Grace 100% Pure-Grace TLS 1.3 (RFC 8446) & X.509 v3 PKI (`std.tls`). |
 | [`std.toml`](toml.md) | 37 | Grace Pure-Grace Zero-Copy SIMD TOML v1.0.0 Parser & Serializer (`std.toml`). |
 | [`std.ui`](ui.md) | 361 | Grace Native Cross-Platform UI Framework (`std.ui`). |
 | [`std.url`](url.md) | 45 | URL parsing, reference resolution and query parameters in Grace. |

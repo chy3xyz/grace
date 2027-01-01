@@ -106,10 +106,14 @@ fn setup(dir: str, manifest: str) with fs.Write {
     let _ = fs.mkdir_all(fs.path_join(dir, "src"))
     let _ = fs.mkdir_all(fs.path_join(dir, "cache"))
     let _ = fs.mkdir_all(fs.path_join(dir, "foreign/src"))
+    let _ = fs.mkdir_all(fs.path_join(dir, "trans/src"))
     let _ = fs.write_text(fs.path_join(dir, "package.grace"), manifest)
     let _ = fs.write_text(fs.path_join(dir, "src/main.grace"), "fn main() -> i64 { 0 }\n")
-    let _ = fs.write_text(fs.path_join(dir, "foreign/package.grace"), "Package { name: \"foreign\" }\n")
+    let _ = fs.write_text(fs.path_join(dir, "foreign/package.grace"),
+        "Package {\n    name: \"foreign\"\n    deps: { \"trans\": Dep { path: \"../trans\", caps: [], ffi: .Deny } }\n}\n")
     let _ = fs.write_text(fs.path_join(dir, "foreign/src/lib.grace"), "pub fn ping() -> i64 { 7 }\n")
+    let _ = fs.write_text(fs.path_join(dir, "trans/package.grace"), "Package { name: \"trans\" }\n")
+    let _ = fs.write_text(fs.path_join(dir, "trans/src/lib.grace"), "pub fn pong() -> i64 { 9 }\n")
 }
 
 test "Grant.via requires content-pinned lockfile attestation and detects digest drift" {
@@ -231,24 +235,32 @@ test "Grant.via attestation rejects manifest-vs-lock mismatch, duplicates, undec
     let h_a = str.slice(crypto.sha256_str(str.concat(gurl, str.concat("@", sha_a))), 0, 12)
     let cache_a = fs.path_join(fs.path_join(cache, "pkgs"), str.concat("foreign-", h_a))
     let _ = fs.mkdir_all(fs.path_join(cache_a, "src"))
-    let _ = fs.write_text(fs.path_join(cache_a, "package.grace"), "Package { name: \"foreign\" }\n")
+    let trans_abs = str.replace_all(fs.abs_path(fs.path_join(dir, "trans")), "\\", "/")
+    let _ = fs.write_text(fs.path_join(cache_a, "package.grace"),
+        "Package {\n    name: \"foreign\"\n    deps: { \"trans\": Dep { path: \"" + trans_abs + "\", caps: [], ffi: .Deny } }\n}\n")
     let _ = fs.write_text(fs.path_join(cache_a, "src/lib.grace"), "pub fn ping() -> i64 { 7 }\n")
     let git_digest = dir_digest(cache_a)
+    let trans_digest = dir_digest(fs.path_join(dir, "trans"))
 
     let h_main = str.slice(crypto.sha256_str(str.concat(gurl, "@main")), 0, 12)
     let cache_main = fs.path_join(fs.path_join(cache, "pkgs"), str.concat("foreign-", h_main))
     let _ = fs.mkdir_all(fs.path_join(cache_main, "src"))
-    let _ = fs.write_text(fs.path_join(cache_main, "package.grace"), "Package { name: \"foreign\" }\n")
+    let _ = fs.write_text(fs.path_join(cache_main, "package.grace"),
+        "Package {\n    name: \"foreign\"\n    deps: { \"trans\": Dep { path: \"" + trans_abs + "\", caps: [], ffi: .Deny } }\n}\n")
     let _ = fs.write_text(fs.path_join(cache_main, "src/lib.grace"), "pub fn ping() -> i64 { 7 }\n")
 
-    let _ = fs.write_text(lpath, str.concat(lock_line("foreign", "git", gurl, sha_a, sha_b, git_digest), "\n"))
+    let _ = fs.write_text(lpath,
+        lock_line("foreign", "git", gurl, sha_a, sha_b, git_digest) + "\n" +
+        lock_line("foreign/trans", "path", trans_abs, "", "b3:ok", trans_digest) + "\n")
     let r_rev_mismatch = run_cmd(gbin, dir, cache, aa)
     assert r_rev_mismatch.code != 0, r_rev_mismatch.out
     assert str.contains(r_rev_mismatch.err, "grant_lock_attestation"), r_rev_mismatch.err
     assert str.contains(r_rev_mismatch.err, "rev in grace.lock differs"), r_rev_mismatch.err
 
-    // Matching git rev + installed locked cache dir + valid digest -> pass!
-    let _ = fs.write_text(lpath, str.concat(lock_line("foreign", "git", gurl, "main", sha_a, git_digest), "\n"))
+    // Matching git rev + installed locked cache dir + valid per-hop digest -> pass!
+    let _ = fs.write_text(lpath,
+        lock_line("foreign", "git", gurl, "main", sha_a, git_digest) + "\n" +
+        lock_line("foreign/trans", "path", trans_abs, "", "b3:ok", trans_digest) + "\n")
     let r_git_ok = run_cmd(gbin, dir, cache, aa)
     assert r_git_ok.code == 0, str.concat(r_git_ok.err, r_git_ok.out)
 
