@@ -1,0 +1,101 @@
+use std.fs
+use std.str
+use std.sys
+
+// Prototype P1: static enforcement of container refinement length lower
+// bounds and race freedom for mutable statics in detached thread closures.
+// The snippets are checked via `grace check` subprocesses so that the test
+// file itself does not embed a refined container predicate in MIR lowering.
+
+fn check_snippet(dir: str, name: str, source: str) -> i64 with fs.Write {
+    let path = fs.path_join(dir, name + ".grace")
+    assert fs.write_text(path, source)
+    let grace_bin = sys.env("GRACE_TEST_BIN") ?? "./build/grace"
+    var argv = StrVec.new()
+    argv.push(grace_bin)
+    argv.push("check")
+    argv.push(path)
+    sys.exec_capture(argv)
+}
+
+fn test_dir() -> str with fs.Write {
+    let base = fs.path_join(sys.temp_dir(), "grace_p1_refine_race_" + str.from_i64(sys.pid()))
+    assert fs.mkdir_all(base)
+    base
+}
+
+test "container refinement rejects an empty Vec constructor" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = check_snippet(base, "empty_vec",
+        "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
+        "fn main() { let b: NonEmpty = Vec[i64].new()\n println(b.len()) }\n")
+    assert rc != 0
+    assert sys.last_stderr().contains("refinement_violated")
+}
+
+test "container refinement rejects with_capacity as length zero" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = check_snippet(base, "capacity_vec",
+        "type NonEmpty = { v: Vec[i64] | v.len() >= 1 }\n" +
+        "fn main() { let b: NonEmpty = Vec[i64].with_capacity(16)\n println(b.len()) }\n")
+    assert rc != 0
+    assert sys.last_stderr().contains("refinement_violated")
+}
+
+test "container refinement accepts non-empty values and propagates proofs" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = check_snippet(base, "nonempty_ok",
+        "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
+        "fn take(x: NonEmpty) -> bool { x.len() > 0 }\n" +
+        "fn main() { let b: NonEmpty = [1, 2, 3]\n assert take(b) }\n")
+    assert rc == 0
+}
+
+test "detached thread closure rejects unsynchronized static mut" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = check_snippet(base, "race_bad",
+        "use std.thread\n" +
+        "static mut g_counter: i64 = 0\n" +
+        "fn main() {\n" +
+        "  var t = thread.spawn(|| { g_counter += 1 })\n" +
+        "  let _ = t.join()\n" +
+        "}\n")
+    assert rc != 0
+    assert sys.last_stderr().contains("static_mut_data_race")
+}
+
+test "detached thread closure accepts AtomicI64 and Mutex.with_lock" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc1 = check_snippet(base, "race_atomic",
+        "use std.thread\nuse std.sync.{AtomicI64}\n" +
+        "static g_atomic: AtomicI64 = AtomicI64.new(0)\n" +
+        "fn main() {\n" +
+        "  var t = thread.spawn(|| { let _ = g_atomic.fetch_add(1) })\n" +
+        "  let _ = t.join()\n" +
+        "}\n")
+    assert rc1 == 0
+    let rc2 = check_snippet(base, "race_lock",
+        "use std.thread\nuse std.sync.{Mutex}\n" +
+        "static mut g_counter: i64 = 0\n" +
+        "static g_lock: Mutex[i64] = Mutex[i64].new(0)\n" +
+        "fn main() {\n" +
+        "  var t = thread.spawn(|| { g_lock.with_lock(|mut x| { g_counter += 1 }) })\n" +
+        "  let _ = t.join()\n" +
+        "}\n")
+    assert rc2 == 0
+}
+
+test "integer refinement and contract checks remain intact" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = check_snippet(base, "int_refine",
+        "type P = { p: i64 | p > 0 }\n" +
+        "fn inc(p: P) -> P { let q: P = p + 1\n q }\n" +
+        "fn main() { let a: P = 3\n println(inc(a)) }\n")
+    assert rc == 0
+}
