@@ -5,6 +5,7 @@
 
 use std.rt_common.*
 use std.simd.{u8x32}
+use std.rt_core.{grace_cap_env_check}
 use std.rt_os.{OS_PAGE_SIZE, os_init_args, os_set_thread_ptr, os_write_all, os_exit,
     os_map, os_discard, os_unmap, os_remap, os_futex_wait, os_futex_wake}
 
@@ -51,8 +52,111 @@ pub fn grace_rt_init(argc: i64, argv: i64, envp: i64, tls: i64) {
 // 2. Zero-Allocation Fatal Trap & Assertion Failure
 // ===========================================================================
 
+// Opt-in trap diagnostics: GRACE_BACKTRACE=1 (gated by grace_cap_env_check).
+// Default traps never read the environment or the frame pointer.
+// Best-effort frame-pointer chain: AAPCS64 keeps x29/lr on every framed call;
+// x64 regalloc may omit RBP in push/pop frames, so chains there can stop early.
+// wasm32 has no frame pointer and prints no frames.
+const BT_MAX_FRAMES: i64 = 32
+const BT_MAX_STACK_BYTES: i64 = 262144
+
+fn rt_write_cstr(s: i64) {
+    let n = rt_cstr_len(s)
+    if n > 0 { let _ = os_write_all(2, s, n) }
+}
+
+fn rt_write_small_dec(v: i64) {
+    let buf = __mem.stack_alloc(12)
+    var n = v
+    var end: i64 = 12
+    while end > 0 {
+        end -= 1
+        __mem.store_u8(buf, end, 48 + (n % 10))
+        n = n / 10
+        if n == 0 { break }
+    }
+    let _ = os_write_all(2, buf + end, 12 - end)
+}
+
+fn rt_write_hex_i64(v: i64) {
+    let buf = __mem.stack_alloc(16)
+    let hex = __mem.ptr_of("0123456789abcdef")
+    var i: i64 = 0
+    while i < 16 {
+        let nib = (v >> ((15 - i) * 4)) & 15
+        __mem.store_u8(buf, i, __mem.load_u8(hex + nib))
+        i += 1
+    }
+    let _ = os_write_all(2, buf, 16)
+}
+
+/// Reads `GRACE_BACKTRACE=1` from the startup environment without allocating.
+/// Respects `env.allow_keys` attenuation via the existing capability stack.
+fn rt_backtrace_enabled() -> bool {
+    if grace_cap_env_check(__mem.ptr_of("GRACE_BACKTRACE")) == 0 { return false }
+    let envp = g_rt_envp
+    if envp == 0 { return false }
+    let key = __mem.ptr_of("GRACE_BACKTRACE=")
+    var idx: i64 = 0
+    while idx < 256 {
+        let entry = __mem.load_i64(envp + idx * 8)
+        if entry == 0 { break }
+        var k: i64 = 0
+        var matched = true
+        while k < 16 {
+            let b = __mem.load_u8(entry + k)
+            if b == 0 || b != __mem.load_u8(key + k) { matched = false; break }
+            k += 1
+        }
+        if matched { return __mem.load_u8(entry + 16) == 49 }
+        idx += 1
+    }
+    false
+}
+
+/// Best-effort frame-pointer chain unwind. Frames are return addresses read at
+/// `[fp + 8]`; caller fp is `[fp]`. Every pointer is checked for alignment,
+/// strict monotonicity and a bounded distance above the current sp before any
+/// load, so a corrupt chain terminates cleanly instead of faulting the trap.
+fn rt_write_backtrace() {
+    // An explicit stack slot keeps an RBP frame on x64 (where regalloc would
+    // otherwise allow a frameless push/pop frame and clobber RBP), so the
+    // __cpu.frame_ptr() intrinsic reads a real frame pointer there.
+    let fp_anchor = __mem.stack_alloc(16)
+    __mem.store_i64(fp_anchor, 0, 0)
+    let sp = __cpu.stack_ptr()
+    var fp = __cpu.frame_ptr()
+    if fp == 0 || sp == 0 { return }
+    rt_write_cstr(__mem.ptr_of("grace backtrace (GRACE_BACKTRACE=1, unsymbolized return addresses):\n"))
+    var prev: i64 = 0
+    var n: i64 = 0
+    var truncated = false
+    while n < BT_MAX_FRAMES {
+        if fp <= sp || fp - sp > BT_MAX_STACK_BYTES || (fp & 7) != 0 || fp <= prev { break }
+        let ret = __mem.load_i64(fp + 8)
+        let next = __mem.load_i64(fp)
+        if ret == 0 { break }
+        rt_write_cstr(__mem.ptr_of("  #"))
+        rt_write_small_dec(n)
+        rt_write_cstr(__mem.ptr_of(" 0x"))
+        rt_write_hex_i64(ret)
+        rt_write_cstr(__mem.ptr_of("\n"))
+        n += 1
+        if next <= fp || (next & 7) != 0 || next - sp > BT_MAX_STACK_BYTES { break }
+        prev = fp
+        fp = next
+        if n == BT_MAX_FRAMES { truncated = true }
+    }
+    if truncated {
+        rt_write_cstr(__mem.ptr_of("  ... (truncated at 32 frames)\n"))
+    } else if n == 0 {
+        rt_write_cstr(__mem.ptr_of("  <no valid frame-pointer chain>\n"))
+    }
+}
+
 /// Prints `"grace trap [kind]: msg\n"` to stderr (fd 2) via os_write_all
-/// and terminates the process group with exit code 101. Never allocates memory.
+/// and terminates the process group with exit code 101. Never allocates heap
+/// memory; with `GRACE_BACKTRACE=1` it appends bounded stack-only diagnostics.
 pub fn grace_trap(kind_ptr: i64, msg_ptr: i64) {
     grace_trap_at(kind_ptr, msg_ptr, 0)
 }
@@ -85,6 +189,7 @@ pub fn grace_trap_at(kind_ptr: i64, msg_ptr: i64, loc_ptr: i64) {
     }
     let nl = __mem.ptr_of("\n")
     let _ = os_write_all(2, nl, 1)
+    if rt_backtrace_enabled() { rt_write_backtrace() }
     os_exit(101)
 }
 
