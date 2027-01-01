@@ -522,6 +522,8 @@ Grace keeps Blood's definition-level query engine (`Stage<R>` + cryptographic BL
 | Two-tier FFI & View DSL *(v0.5.5)* | `extern (sandbox: wasm)`, `extern (trusted: native)`, `extern "C"`, `std.ffi`, `html { ... }`, `ui { ... }` | Sandboxed Wasm SFI + direct C ABI + compile-time HTML/UI views |
 | Comptime & tagged strings | `comptime for f in Type.fields(T)`, `@tag_literal`, `@budget`, `re"..."`, `sql"..."` | Post-mono generic reflection, `.rodata` regex bytecode, `@derive(...SoA, Abi.C)` |
 
+> **Reserved operator names:** `take` is a unary ownership operator, not a valid function name. `fn take(...)` is rejected with `error[reserved_keyword_fn_name]` instead of silently letting `take(x)` parse as `UOP_TAKE(x)`; keyword *member* names such as `x.copy()` remain valid.
+
 > **Why `[T]` for generics instead of `<T>`?**
 > Blood uses `<T>` (causing turbofish/parser disambiguations like `Vec.new<T>()` and `f<u64> { ... }`). Using `Vec[T]` cleanly eliminates `<`/`>` lexical ambiguity with comparison operators (`a < b > c`), keeps nested generics crisp (`Map[str, Vec[Option[u64]]]`), and stays unambiguous with borrowed slices (`[u8]` in type position has no preceding type name, whereas `Vec[u8]` does—proven cleanly in Scala 3 and Mojo).
 

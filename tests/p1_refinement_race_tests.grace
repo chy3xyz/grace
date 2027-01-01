@@ -61,8 +61,8 @@ test "container refinement accepts non-empty values and propagates proofs" {
     defer { let _ = fs.remove_all(base) }
     let rc = check_snippet(base, "nonempty_ok",
         "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
-        "fn take(x: NonEmpty) -> bool { x.len() > 0 }\n" +
-        "fn main() { let b: NonEmpty = [1, 2, 3]\n assert take(b) }\n")
+        "fn take_nonempty(x: NonEmpty) -> bool { x.len() > 0 }\n" +
+        "fn main() { let b: NonEmpty = [1, 2, 3]\n assert take_nonempty(b) }\n")
     assert rc == 0
 }
 
@@ -190,4 +190,20 @@ test "named container aliases resolve .len in MIR lowering" {
         "fn main() { println(first_len([1, 2, 3])) }\n")
     assert rc == 0
     assert sys.last_stdout().contains("3")
+}
+
+test "reserved take keyword cannot silently hijack a function call" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = check_snippet(base, "kw_take_fn",
+        "fn take(x: i64) -> i64 { x + 1 }\n" +
+        "fn main() { println(take(41)) }\n")
+    assert rc != 0
+    assert sys.last_stderr().contains("reserved_keyword_fn_name")
+
+    let rc2 = check_snippet(base, "kw_take_method",
+        "struct Box { v: i64 }\n" +
+        "impl Box { pub fn take(self) -> i64 { self.v } }\n")
+    assert rc2 != 0
+    assert sys.last_stderr().contains("reserved_keyword_fn_name")
 }

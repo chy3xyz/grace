@@ -66,6 +66,8 @@ trait     true      try       type      union     use       var       where
 while     with
 ```
 
+> **v0.5.5 Parser Status:** keywords are permitted as *member* names (e.g. `x.copy()`), but `take` cannot name a function (`fn take(...)` / `pub fn take(...)`): it is rejected with `error[reserved_keyword_fn_name]` because `take expr` always parses as the unary ownership-transfer operator (`compiler/parser.grace`).
+
 #### Contextual Keywords (only special in specific syntactic slots)
 ```text
 abort     assert    bench     ctl       ensures   of        on_close  once
