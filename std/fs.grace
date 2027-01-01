@@ -334,6 +334,21 @@ pub fn mtime_ns(path: str) -> i64 with fs.Read {
     __rt.fs_mtime_ns(path)
 }
 
+/// Names the file or directory that `path` leads to, whatever it is called there: two paths with
+/// the same `file_id` are one file, also through hard links, network shares of this machine and
+/// second mounts. Empty when nothing is there.
+pub fn file_id(path: str) -> str with fs.Read {
+    var v = Vec[i64].zeroed(3)
+    if !__rt.fs_identity(path, mut v) { return "" }
+    str.from_i64(v[0]) + ":" + str.from_i64(v[1])
+}
+
+/// Number of hard links to the file `path` leads to, or `0` when nothing is there.
+pub fn link_count(path: str) -> i64 with fs.Read {
+    var v = Vec[i64].zeroed(3)
+    if __rt.fs_identity(path, mut v) { v[2] } else { 0 }
+}
+
 /// Resolves `path` to a canonical absolute path expanding symlinks (alias of `abs_path`).
 pub fn realpath(path: str) -> str with fs.Read {
     abs_path(path)

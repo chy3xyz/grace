@@ -82,6 +82,10 @@ Check `stmt.is_valid()` after preparation. A SQLite plan can parse successfully
 and still fail when executed. PostgreSQL infers parameter types while preparing
 on the server. Cast ambiguous parameters explicitly, for example `$1::bigint`.
 
+A `SqliteRows` result is not freed on its own. In a loop or a long-running
+program, call `rows.free()` after reading it. Text and blobs already read from
+it are copies and stay valid.
+
 **Parameters start at 1. Rows and columns start at 0.** Use `arg_i64`,
 `arg_f64`, `arg_bool`, `arg_str`, `arg_bytes` and `arg_null()` in parameter
 order. The corresponding `bind_*` methods take an explicit position first,

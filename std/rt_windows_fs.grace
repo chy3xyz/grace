@@ -25,6 +25,7 @@ extern "C" {
     fn GetFileAttributesExW(path: i64, level: i64, info: i64) -> i64
     fn GetFileInformationByHandle(h: i64, info: i64) -> i64
     fn GetFullPathNameW(path: i64, size: i64, buf: i64, part: i64) -> i64
+    fn GetFinalPathNameByHandleW(h: i64, buf: i64, size: i64, flags: i64) -> i64
     fn DeleteFileW(path: i64) -> i64
     fn RemoveDirectoryW(path: i64) -> i64
     fn CreateDirectoryW(path: i64, security: i64) -> i64
@@ -58,6 +59,10 @@ extern "C" {
     fn CreateProcessW(app: i64, cmd: i64, process_sa: i64, thread_sa: i64, inherit: i64, flags: i64, env: i64, cwd: i64, startup: i64, info: i64) -> i64
     fn OpenProcess(access: i64, inherit: i64, pid: i64) -> i64
     fn TerminateProcess(h: i64, code: i64) -> i64
+    fn ResumeThread(h: i64) -> i64
+    fn CreateJobObjectW(security: i64, name: i64) -> i64
+    fn AssignProcessToJobObject(job: i64, process: i64) -> i64
+    fn TerminateJobObject(job: i64, code: i64) -> i64
     fn WaitForSingleObject(h: i64, millis: i64) -> i64
     fn WaitForMultipleObjects(count: i64, handles: i64, all: i64, millis: i64) -> i64
     fn GetExitCodeProcess(h: i64, code: i64) -> i64
@@ -224,7 +229,59 @@ fn full_path(wide: i64) -> i64 {
     0
 }
 
+// Where the file or directory `path` really is, or "" if it cannot be opened. Junctions, symbolic links,
+// 8.3 names, `\\?\` prefixes and stream suffixes all lead to the same answer.
+fn final_path(path: str) -> str {
+    let p = wide_path(path)
+    if p == 0 { return dup_str("") }
+    let h = CreateFileW(p, 0, SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    grace_free(p)
+    if h == -1 { return dup_str("") }
+    let buf = grace_alloc(65538)
+    let n = win_u32(GetFinalPathNameByHandleW(h, buf, 32768, 0))
+    close_handle(h)
+    if n == 0 || n >= 32768 { grace_free(buf); return dup_str("") }
+    let found = utf8(buf)
+    grace_free(buf)
+    if str.starts_with(found, "\\\\?\\UNC\\") { return str.concat("\\\\", str.slice(found, 8, str.len(found))) }
+    if str.starts_with(found, "\\\\?\\") { return str.slice(found, 4, str.len(found)) }
+    found
+}
+
+// As on other systems, links are resolved for as much of the path as exists.
 pub fn grace_fs_abs_path(path: str) -> str {
+    let full = lexical_abs(path)
+    let root = root_len(full)
+    var end = str.len(full)
+    while end > 0 {
+        let found = final_path(str.slice(full, 0, end))
+        if str.len(found) > 0 { return if end >= str.len(full) { found } else { grace_fs_path_join(found, str.slice(full, end + 1, str.len(full))) } }
+        if end <= root { break }
+        end -= 1
+        while end > root && !sep(str.byte_at(full, end)) { end -= 1 }
+    }
+    full
+}
+
+/// `[volume, file index, hard links]` of what `path` leads to
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool {
+    let p = wide_path(path)
+    if p == 0 || out.len() < 3 { return false }
+    let h = CreateFileW(p, 0, SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    grace_free(p)
+    if h == -1 { return false }
+    let info = __mem.stack_alloc(56) // BY_HANDLE_FILE_INFORMATION
+    let ok = win_u32(GetFileInformationByHandle(h, info)) != 0
+    close_handle(h)
+    if !ok { return false }
+    out[0] = __mem.load_u32(info, 28) & 0xFFFFFFFF
+    out[1] = ((__mem.load_u32(info, 44) & 0xFFFFFFFF) << 32) | (__mem.load_u32(info, 48) & 0xFFFFFFFF)
+    out[2] = __mem.load_u32(info, 40) & 0xFFFFFFFF
+    true
+}
+
+// An absolute path without `.` and `..`, as written
+fn lexical_abs(path: str) -> str {
     if str.len(path) == 0 { return grace_sys_cwd() }
     let raw = win_utf8_to_utf16(__mem.ptr_of(path))
     if raw == 0 { return dup_str("") }
@@ -1213,6 +1270,7 @@ pub fn grace_time_sleep_ns(ns: i64) {
 // Child processes. Construct the mutable command line expected by
 // CreateProcessW, without invoking a shell or interpreting metacharacters.
 const STARTF_USESTDHANDLES: i64 = 0x100
+const CREATE_SUSPENDED: i64 = 0x4
 const CREATE_NEW_PROCESS_GROUP: i64 = 0x200
 const CREATE_UNICODE_ENVIRONMENT: i64 = 0x400
 const EXTENDED_STARTUPINFO_PRESENT: i64 = 0x80000
@@ -1549,31 +1607,80 @@ pub fn grace_fs_unlock_lock(fd: i64) {
     sql_close(fd)
 }
 
-pub fn grace_sys_kill(pid: i64, sig: i64) -> bool {
-    if pid <= 0 { return false }
-    if sig == 0 {
-        if pid == win_u32(GetCurrentProcessId()) { return true }
-        var code: i64 = 0
-        if pid <= 0xFFFFFFFF {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-            if h != 0 && h != -1 {
-                let alive = win_u32(GetExitCodeProcess(h, __mem.addr_of(code))) != 0 && win_u32(code) == STILL_ACTIVE
-                close_handle(h)
-                return alive
-            }
-        }
-        return win_u32(GetExitCodeProcess(pid, __mem.addr_of(code))) != 0 && win_u32(code) == STILL_ACTIVE
-    }
-    if pid <= 0xFFFFFFFF {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid)
-        if h != 0 && h != -1 {
-            let ok = win_u32(TerminateProcess(h, 1)) != 0
-            close_handle(h)
-            return ok
-        }
-    }
-    win_u32(TerminateProcess(pid, 1)) != 0
+// `spawn_ex` hands out process handles as pids. Remember which numbers are
+// handles, so a real process with the same id is never mistaken for a child,
+// and keep the job that holds everything a new session starts.
+const CHILD_NEXT: i64 = 0
+const CHILD_PROC: i64 = 8
+const CHILD_JOB: i64 = 16
+static mut g_children_lock: i64 = 0
+static mut g_children: i64 = 0
+
+fn child_add(proc: i64, job: i64) {
+    let c = grace_alloc(24)
+    __mem.store_i64(c, CHILD_PROC, proc)
+    __mem.store_i64(c, CHILD_JOB, job)
+    rt_core.grace_mutex_lock(__mem.addr_of(g_children_lock))
+    __mem.store_i64(c, CHILD_NEXT, g_children)
+    g_children = c
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_children_lock))
 }
+
+// Closes the handle under the lock, before Windows can give its number to
+// another child or a concurrent kill can use it.
+fn child_close(proc: i64) {
+    rt_core.grace_mutex_lock(__mem.addr_of(g_children_lock))
+    var prev: i64 = 0
+    var c = g_children
+    while c != 0 && __mem.load_i64(c, CHILD_PROC) != proc {
+        prev = c
+        c = __mem.load_i64(c, CHILD_NEXT)
+    }
+    if c != 0 {
+        let next = __mem.load_i64(c, CHILD_NEXT)
+        if prev == 0 { g_children = next } else { __mem.store_i64(prev, CHILD_NEXT, next) }
+        close_handle(__mem.load_i64(c, CHILD_JOB))
+        grace_free(c)
+    }
+    close_handle(proc)
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_children_lock))
+}
+
+fn handle_alive(h: i64) -> bool {
+    var code: i64 = 0
+    win_u32(GetExitCodeProcess(h, __mem.addr_of(code))) != 0 && win_u32(code) == STILL_ACTIVE
+}
+
+// 1 or 0 for a child, -1 when `pid` is not one
+fn signal_child(pid: i64, sig: i64, group: bool) -> i64 {
+    rt_core.grace_mutex_lock(__mem.addr_of(g_children_lock))
+    var c = g_children
+    while c != 0 && __mem.load_i64(c, CHILD_PROC) != pid { c = __mem.load_i64(c, CHILD_NEXT) }
+    var res: i64 = -1
+    if c != 0 {
+        let job = __mem.load_i64(c, CHILD_JOB)
+        res = if sig == 0 { if handle_alive(pid) { 1 } else { 0 } }
+              else if group && job != 0 { success(TerminateJobObject(job, 1)) }
+              else { success(TerminateProcess(pid, 1)) }
+    }
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_children_lock))
+    res
+}
+
+fn signal_process(pid: i64, sig: i64, group: bool) -> bool {
+    if pid <= 0 { return false }
+    let child = signal_child(pid, sig, group)
+    if child >= 0 { return child == 1 }
+    if sig == 0 && pid == win_u32(GetCurrentProcessId()) { return true }
+    if pid > 0xFFFFFFFF { return false }
+    let h = OpenProcess(if sig == 0 { PROCESS_QUERY_LIMITED_INFORMATION } else { PROCESS_TERMINATE }, 0, pid)
+    if h == 0 || h == -1 { return false }
+    let ok = if sig == 0 { handle_alive(h) } else { win_u32(TerminateProcess(h, 1)) != 0 }
+    close_handle(h)
+    ok
+}
+
+pub fn grace_sys_kill(pid: i64, sig: i64) -> bool { signal_process(pid, sig, false) }
 
 // DirCap fd isolation is POSIX-only; Windows falls back to lexical path checks.
 pub fn grace_fs_dir_open(root: str) -> i64 { let _ = root; -1 }
@@ -1646,7 +1753,7 @@ pub fn grace_sys_env_entries() -> StrVec {
 
 pub fn grace_sys_setsid() -> i64 { -1 }
 pub fn grace_sys_ignore_sigpipe() {}
-pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool { grace_sys_kill(pid, sig) }
+pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool { signal_process(pid, sig, true) }
 pub fn grace_sys_suspend_self() {}
 pub fn grace_sys_sigint_enable() -> i64 { 0 }
 pub fn grace_sys_sigint_poll() -> i64 { 0 }
@@ -1751,7 +1858,19 @@ fn spawn_redirected_ex(app: i64, cmd: i64, env_ptr: i64, cwd_ptr: i64, flags: i6
         __mem.store_i64(si, 104, list)
         if win_u32(CreateProcessW(app, cmd, 0, 0, 1, flags | EXTENDED_STARTUPINFO_PRESENT, env_ptr, cwd_ptr, si, pi)) != 0 {
             proc = __mem.load_i64(pi, 0)
-            close_handle(__mem.load_i64(pi, 8))
+            let main_thread = __mem.load_i64(pi, 8)
+            var job: i64 = 0
+            if (flags & CREATE_SUSPENDED) != 0 {
+                // Join the job before the first instruction, so nothing it starts is left out
+                job = CreateJobObjectW(0, 0)
+                if job != 0 && win_u32(AssignProcessToJobObject(job, proc)) == 0 {
+                    close_handle(job)
+                    job = 0
+                }
+                let _ = ResumeThread(main_thread)
+            }
+            close_handle(main_thread)
+            child_add(proc, job)
         }
     }
     DeleteProcThreadAttributeList(list)
@@ -1832,7 +1951,7 @@ pub fn grace_sys_spawn_ex(
         if duplicate_stdio(in_src, si + 80, GENERIC_READ) &&
            duplicate_stdio(out_src, si + 88, GENERIC_WRITE) &&
            duplicate_stdio(err_src, si + 96, GENERIC_WRITE) {
-            var flags: i64 = if new_session != 0 { CREATE_NEW_PROCESS_GROUP } else { 0 }
+            var flags: i64 = if new_session != 0 { CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED } else { 0 }
             var env_blk = Bytes.new()
             var env_ptr: i64 = 0
             if use_custom_env != 0 {
@@ -1933,7 +2052,7 @@ pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 {
     if w != 0 { return -1 }
     var code: i64 = 0
     let ok = win_u32(GetExitCodeProcess(pid, __mem.addr_of(code))) != 0
-    close_handle(pid)
+    child_close(pid)
     if ok { win_u32(code) } else { -1 }
 }
 

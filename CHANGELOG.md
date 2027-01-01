@@ -7,19 +7,36 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 ### Changed
 - **Storing a value moves it:** a struct field, tuple, array literal, `push` or assignment now takes its value over like an enum payload does, and using the name afterwards is `error[use_after_move]`. Use `.clone()` to keep both.
 - **Names of parts end with the part:** reading an element, field, loop item or pattern payload after its container was changed is an error instead of a read of freed memory.
+- **Element types:** a `Vec[i64]` is no longer accepted as a `Vec[str]`, nor in tuples, fields, arguments and results. `grace check` reports it, and calls of methods that a struct or enum does not have (`undefined_method`).
 - **New errors:** `mixed_ownership`, `cannot_replace_borrowed`, `not_iterable`, and `dangling_ref_escape` for blocks whose value borrows from a local of the block.
 
 ### Added
 - **`.clone()`** on `Vec[T]`, `Bytes`, `StrVec`, tuples, `Option`, `Result`, maps, sets and the other containers, and in generic code. `@derive(Clone)` works on generic types and on fields of all of these. New errors: `missing_clone`, `missing_type`.
 
+- **`Thread.detach()`** lets a thread run on by itself. Dropping a handle waits for its thread, and so does `let _ = thread.spawn(...)`. The stack and the record of a detached thread are freed after it ends.
+- **`fs.file_id(path)` and `fs.link_count(path)`** tell whether two paths are one file, whatever they are called.
+
 ### Fixed
 - **Body-less stdlib, UI/SIMD, and builtin signature enforcement:** `compiler/checker.grace` now enforces `NK_PARAM` type signatures, arities, and callee `Self` owner resolution on body-less stdlib declarations (`g_n_i2 < 0`) — including `std.ui` handles and `std.simd` instance methods — via a dedicated signature node, while keeping `i64 <-> f64` coercion scoped strictly to `std.ui` declarations and `UiNode.prop_f64` (and `Response` short overloads scoped to `std.http.Response`). Also enforces argument types and arities for ambient builtins (`StringBuilder`, `Bytes`, `StrVec`, `Arena`, `Vec` constructors) and `str` instance methods so `Dict.set("k", 1)`, `StrMap.insert("k", 3.14)`, `d.get()`, `Style.new().justify(1)`, `u8x16.zero().store(1, 0)`, `Bytes.from_str(1)`, and `"hi".contains(1)` fail cleanly at compile time instead of segfaulting or miscompiling. Covered by `tests/stdlib_signature_tests.grace` in `tools/security_baseline.sh`.
+- **Text kept by a function:** `fn set(mut t: T, s: str) { t.s = s }`, or storing `s` behind a lock, left the field with text that the caller freed afterwards. The caller now keeps its hands off text that the function may have stored.
+- **Text that was never freed:** the result of a function that returns text it made on some paths and a literal on others, text made for a call (`f(a + b)`), what a `var` is assigned from a local, and the arguments of `Dict.set`, `Bytes.from_str` and `json.parse`.
+- **`return` of a `var` that only ever had a literal** or another name's text handed the caller text it may not free.
+- **`fs.abs_path` and `fs.realpath` on Windows** only tidied the path. They now resolve junctions, symbolic links, 8.3 names and `\\?\` prefixes as on other systems, for as much of the path as exists.
+- **C values narrower than a register:** C may leave anything in the bits above a `bool` or a small integer. Grace used them, so a C function that returned `false` could read as `true`, and an `i32` of -1 as 4294967295. This covers results, function pointers and the parameters of `extern "C"` and `@export` functions.
+- **Static C libraries on Linux x64:** text in the program was replaced by garbage when the linked objects had no read-only data of their own.
+- **`kill_group` on Windows** ends everything a `new_session` child started, not only the child. `kill` no longer takes a child's handle for the id of an unrelated process.
 - **Recursive types:** a list or tree drops all of its values, not only the first, and a very long list no longer overflows the stack.
+- **Statics:** assigning to a `static mut` drops its old value, and using a part of one after it may have been replaced is an error.
+- **Loops:** `for (a, b) in pairs` binds the names. It parsed before, but they were undefined.
+- **Plain structs and tuples** that functions return are freed when only the caller has them.
+- **Maps:** text that a `for_each` closure stores is copied, as the map frees its own, and `with_get_mut` may assign a literal.
 - **References and patterns:** `let &e = v` no longer stops `v` from being dropped, and `let (a, b) = t; f(take a)` no longer drops the value twice.
 - **Destructors:** elements of `Vec`s, tuples, generic structs, temporaries, replaced values, captures of local closures and the fields of structs with their own `__drop` are dropped exactly once, on every path.
 - **Text:** `str` variables free what they replace, and text built by a function is freed by its caller.
 - **`--target wasm32`:** compiles the whole language, including `Vec`, maps, closures and strings, through the same backend as `--target web`.
 - **Errors in `main`:** an error that `main` does not handle traps with `uncaught_error` and exit code 101 instead of ending silently. Computed `assert` messages are shown.
+- **SQLite memory growth:** `ORDER BY`, `LIMIT`/`OFFSET` and compound `SELECT`s freed neither the rows they replaced nor the right-hand side, a commit that rebuilds the file kept the previous image of the whole database, and the one-value helpers (`query_i64`, `query_str`, ...) kept their result. All are released now, and `SqliteRows.free()` releases a result that the caller is done with.
+- **Allocator growth with many short threads:** a thread that used its 4 MiB medium chunk only partly left an end that later threads could not use for small requests, so each new thread mapped another chunk. The unused end is now handed to the next thread.
 - **SQLite WAL writes next to open SQLite connections:** a libsqlite3 connection holds a shared lock on a WAL database for as long as it is open, even when idle, so every Grace commit waited for `busy_timeout` and failed with `database busy or snapshot changed`. Grace now appends to the log under SQLite's own WAL locks and publishes the new frames in the `-shm` WAL-index, and restarts the log at the automatic checkpoint threshold when no one is reading. `tests/sqlite_concurrency.py` covers idle and active peers, simultaneous writers, and killed processes.
 - **TTY/ANSI detection:** `cli.is_tty()`, `cli.color_enabled()` and `cli_ansi_wrap` probe stdout (fd 1) via native `isatty` equivalents instead of `TERM` heuristics, while `examples/cli_grep_tool.grace` checks stdin via `term.is_tty_fd(0)`. Added `grace_term_color_enabled` across Linux, macOS, Windows and web runtimes (`NO_COLOR` checked before `FORCE_COLOR`/`CLICOLOR_FORCE`), with env lookups guarded by `grace_cap_env_check` so color helpers degrade gracefully under `with env.allow_keys(...)`.
 - **Runtime trap diagnostics:** assertion, index-out-of-bounds, division-by-zero, `--checked-arith` / `@overflow(trap)` overflow, precondition, `@budget`, and let-else traps now include `file:line` via `grace_trap_at`; line indexes are prebuilt once at lowering entry to avoid O(N) source rescans.

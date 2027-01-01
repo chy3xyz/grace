@@ -441,7 +441,8 @@ impl Command {
     /// Sets child stderr redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`, `STDIO_MERGE`).
     pub fn stderr(mut self, mode: i64) { self.stderr_mode = mode }
 
-    /// Starts the child in a new POSIX session (`setsid`) so `kill_group` terminates its whole tree.
+    /// Starts the child in a new POSIX session (`setsid`), or its own job on Windows, so
+    /// `kill_group` terminates its whole tree.
     pub fn new_session(mut self, enable: bool) { self.new_session = enable }
 
     /// Spawns the configured subprocess and returns a live `Child` handle.

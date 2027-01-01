@@ -268,6 +268,7 @@ pub fn grace_fs_readlink(path: str) -> str { let _ = path; str.concat("", "") }
 pub fn grace_fs_is_symlink(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_is_executable(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_mtime_ns(path: str) -> i64 { let _ = path; 0 }
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool { let _ = path; let _ = out; false }
 pub fn grace_fs_read_head(path: str, max_bytes: i64) -> Bytes { let _ = path; let _ = max_bytes; Bytes.new() }
 pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -> i64 { let _ = path; names.clear(); kinds.clear(); 0 }
 pub fn grace_sys_self_exe() -> str { str.concat("", "") }

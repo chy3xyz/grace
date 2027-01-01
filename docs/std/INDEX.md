@@ -6,7 +6,7 @@
 | [`std.bigint`](bigint.md) | 53 | Grace Arbitrary-Precision Signed Integers (`std.bigint`). |
 | [`std.bits`](bits.md) | 44 | Grace Bitsets & Canonical Bit Codecs (`std.bits`). |
 | [`std.bytes`](bytes.md) | 5 | Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`). |
-| [`std.cli`](cli.md) | 31 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
+| [`std.cli`](cli.md) | 35 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
 | [`std.collections`](collections.md) | 141 | Grace High-Performance Zero-RC Collections (`std.collections`). |
 | [`std.collections_ext`](collections_ext.md) | 86 | Grace Extended Pure-Grace Ordered & Specialized Collections (`std.collections_ext`). |
 | [`std.compress`](compress.md) | 29 | Grace Pure-Grace Compression & Checksum Suite (`std.compress`). |
@@ -25,7 +25,7 @@
 | [`std.http`](http.md) | 88 | Grace Zero-Dependency Async HTTP/1.1, HTTPS (TLS 1.3), HTTP/2, WebSockets & SSE (`std.http`). |
 | [`std.io`](io.md) | 7 | Grace Capability-Gated I/O (`std.io`). |
 | [`std.iter`](iter.md) | 28 | Grace Zero-Silent-Clone Lazy Iterator Pipelines (`std.iter`). |
-| [`std.json`](json.md) | 58 | Grace High-Performance Flat-Tape JSON Parser & Serializer (`std.json`). |
+| [`std.json`](json.md) | 69 | Grace High-Performance Flat-Tape JSON Parser & Serializer (`std.json`). |
 | [`std.log`](log.md) | 52 | Grace Structured Logging Suite (`std.log`). |
 | [`std.math`](math.md) | 78 | Grace Mathematics & Bitwise Intrinsics (`std.math`). |
 | [`std.mem`](mem.md) | 12 | Grace Memory & Region Allocation (`std.mem`). |

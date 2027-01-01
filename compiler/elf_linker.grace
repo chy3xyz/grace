@@ -682,18 +682,17 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     if is_dyn || st.num_objs > 0 {
         var gi0: i64 = 0
         while gi0 < num_globs { glob_live[gi0] = 1; gi0 += 1 }
-    } else {
-        var rl: i64 = 0
-        while rl < num_rels {
-            let rk = inp.asm.rel_kind[rl]
-            let rs = inp.asm.rel_sym[rl]
-            if rk == REL_PC32_GLOB && rs >= 0 && rs < num_globs {
-                glob_live[rs] = 1
-            } else if rk == REL_PC32_RO || rk == REL_ABS64_RO {
-                ro_used = true
-            }
-            rl += 1
+    }
+    var rl: i64 = 0
+    while rl < num_rels {
+        let rk = inp.asm.rel_kind[rl]
+        let rs = inp.asm.rel_sym[rl]
+        if rk == REL_PC32_GLOB && rs >= 0 && rs < num_globs {
+            glob_live[rs] = 1
+        } else if rk == REL_PC32_RO || rk == REL_ABS64_RO {
+            ro_used = true
         }
+        rl += 1
     }
     var glob_is_data = Vec.with_capacity(num_globs)
     var glob_local_off = Vec.with_capacity(num_globs)

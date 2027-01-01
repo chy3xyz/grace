@@ -687,6 +687,14 @@ fn sqlite_rows_with_cols(names: StrVec, cap_rows: i64) -> SqliteRows {
 }
 
 impl SqliteRows {
+    /// Releases the memory of a result that is no longer needed. Text and blobs read from it
+    /// before are copies and stay valid. The result is empty afterwards.
+    pub fn free(mut self) {
+        sql_release_rows(mut self)
+        self.nrows = 0
+        self.ncols = 0
+    }
+
     /// Returns the number of rows in the result set.
     @inline
     pub fn len(self) -> i64 { self.nrows }
@@ -9054,6 +9062,7 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
     if file[20] != 0 {
         if file[20] != 12 { db.readonly = true }
         // Keep the source for exact snapshots, independent of the caller's buffer.
+        db_drop_image(mut db, file)
         db.file_image = if db.is_memory { file.slice_copy(0, file.len()) } else { (__mem.ptr_of(file) as Bytes) }
     }
     db.dirty = false
@@ -10147,11 +10156,20 @@ fn db_refresh(mut db: Sqlite) -> bool {
     db_refresh_timeout(mut db, db.busy_timeout_ms)
 }
 
+// Frees the image of the whole file before `next` replaces it. Loading may
+// already have installed `next`, which then has to stay.
+fn db_drop_image(mut db: Sqlite, next: Bytes) {
+    let old = __mem.ptr_of(db.file_image)
+    if old == 0 || old == __mem.ptr_of(next) { return }
+    let _old = sql_take_bytes(old as Bytes)
+    db.file_image = Bytes.new()
+}
+
 fn sqlite_open_snapshot(path: str) -> Sqlite {
     var db = sqlite_open_file(path, true, false)
     if db.valid {
         db.snapshot = true
-        db.file_image = Bytes.new()
+        db_drop_image(mut db, Bytes.new())
     }
     db
 }
@@ -10254,6 +10272,7 @@ fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
     db.last_rowid = rowid
     db.total_changes = total
     db.last_changes = changes
+    db_drop_image(mut db, data)
     db.file_image = take data
     true
 }
@@ -11389,6 +11408,7 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
             let rc2 = pager_transact_ex(db.path, db.writer_fd, db.file_image, after, db.patch_dirty, db.busy_timeout_ms, false,
                                         db_sync_mode(db), db.wal_threshold, true, mut db.wal_mark, mut counts)
             if rc2 != 0 { return pager_error(mut db, rc2) }
+            db_drop_image(mut db, after)
             db.file_image = take after
             db.loaded_pages = db.file_image.len() / db.page_size
             db.file_exists = true
@@ -11413,6 +11433,7 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
         db.loaded_pages = data.len() / db.page_size
         db.free_pages = 0
     }
+    db_drop_image(mut db, data)
     db.file_image = take data
     db.file_exists = true
     db.dirty = false
@@ -11510,6 +11531,13 @@ fn sql_release_rows(mut rows: SqliteRows) {
     if rows.vals != 0 { let _values = sql_take_values(take rows.vals); rows.vals = 0 as Vec[i64] }
     if rows.tags != 0 { let _tags = sql_take_bytes(take rows.tags); rows.tags = 0 as Bytes }
     if rows.slab != 0 { let _slab = sql_take_bytes(take rows.slab); rows.slab = 0 as Bytes }
+}
+
+// Release `old` after its rows were copied into `new`, which took over the
+// column types.
+fn sql_replace_rows(mut old: SqliteRows, new: SqliteRows) {
+    if __mem.ptr_of(old.projection) == __mem.ptr_of(new.projection) { old.projection = 0 as SqlProjectionTypes }
+    sql_release_rows(mut old)
 }
 
 fn sql_release_scope(scope: SqlScope) {
@@ -16418,13 +16446,14 @@ fn db_recursive_rows(mut db: Sqlite, entry: SqlCte, args: SqlParams, consumer: S
     // Evaluate all nonrecursive terms using the normal compound machinery.
     var seed = db_exec_select_general(mut db, plan.terms[0].plan, params)
     for i in 1..start {
-        let rhs = db_exec_select_general(mut db, plan.terms[i].plan, params)
+        var rhs = db_exec_select_general(mut db, plan.terms[i].plan, params)
         if db.last_code != SQLITE_OK { return sqlite_rows_empty() }
         if rhs.ncols != seed.ncols {
             db_set_err(mut db, SQLITE_ERROR, "compound SELECT terms have different column counts")
             return sqlite_rows_empty()
         }
         seed = sqlite_set_rows(take seed, rhs, plan.set_ops[i - 1])
+        sql_release_rows(mut rhs)
     }
     if db.last_code != SQLITE_OK { return sqlite_rows_empty() }
     defer { sql_release_rows(mut seed) }
@@ -17664,6 +17693,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
             copy_row_between(rows, perm[r], mut sorted_rows)
             r += 1
         }
+        sql_replace_rows(mut rows, sorted_rows)
         rows = sorted_rows
     }
 
@@ -17696,6 +17726,7 @@ fn sqlite_limit_rows(take input: SqliteRows, plan: SqlPlan, mut ctx: EvalCtx) ->
                 copy_row_between(rows, r, mut sliced)
                 r += 1
             }
+            sql_replace_rows(mut rows, sliced)
             rows = sliced
         }
     }
@@ -17743,6 +17774,7 @@ fn sqlite_set_rows(take left: SqliteRows, right: SqliteRows, op: i64) -> SqliteR
             if keep[r] != 0 { copy_row_between(rows, r, mut out) }
         }
     }
+    sql_replace_rows(mut rows, out)
     out
 }
 
@@ -17767,13 +17799,16 @@ fn db_compound_select(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlit
     }
     for i in 0..plan.terms.len() {
         let term = plan.terms[i].plan
-        let rhs = db_exec_select_general(mut db, term, params)
+        var rhs = db_exec_select_general(mut db, term, params)
         if db.last_code != SQLITE_OK { return sqlite_rows_empty() }
         if i == 0 { rows = rhs }
         else if rows.ncols != rhs.ncols {
             db_set_err(mut db, SQLITE_ERROR, "compound SELECT terms have different column counts")
             return sqlite_rows_empty()
-        } else { rows = sqlite_set_rows(take rows, rhs, plan.set_ops[i - 1]) }
+        } else {
+            rows = sqlite_set_rows(take rows, rhs, plan.set_ops[i - 1])
+            sql_release_rows(mut rhs)
+        }
     }
     var ctx = eval_ctx_new(db, plan.ep, params)
     if plan.order_exprs.len() > 0 {
@@ -17808,6 +17843,7 @@ fn db_compound_select(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlit
         var sorted = sqlite_rows_with_cols(rows.col_names, rows.nrows)
         sorted.projection = (__mem.ptr_of(rows.projection) as SqlProjectionTypes)
         for r in 0..rows.nrows { copy_row_between(rows, order[r], mut sorted) }
+        sql_replace_rows(mut rows, sorted)
         rows = sorted
     }
     sqlite_limit_rows(take rows, plan, mut ctx)
@@ -21576,14 +21612,16 @@ impl SqliteStmt {
             }
             return 0
         }
-        let rows = self.all()
+        var rows = self.all()
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return 0 }
         rows.i64(0, 0)
     }
 
     /// Executes the statement and returns the first row's first column as `f64`.
     pub fn query_f64(mut self) -> f64 {
-        let rows = self.all()
+        var rows = self.all()
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return 0.0 }
         rows.f64(0, 0)
     }
@@ -21606,14 +21644,16 @@ impl SqliteStmt {
             }
             return ""
         }
-        let rows = self.all()
+        var rows = self.all()
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return "" }
         rows.str(0, 0)
     }
 
     /// Executes the statement and returns the first row's first column as `bool`.
     pub fn query_bool(mut self) -> bool {
-        let rows = self.all()
+        var rows = self.all()
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return false }
         rows.bool(0, 0)
     }
@@ -21834,35 +21874,40 @@ impl Sqlite {
 
     /// Executes `sql` and returns the first row's first column as `i64` (or `0`).
     pub fn query_i64(mut self, sql: str) -> i64 {
-        let rows = self.query(sql)
+        var rows = self.query(sql)
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return 0 }
         rows.i64(0, 0)
     }
 
     /// Executes `sql` and returns the first row's first column as `i64`, or `default_val` if no rows.
     pub fn query_i64_or(mut self, sql: str, default_val: i64) -> i64 {
-        let rows = self.query(sql)
+        var rows = self.query(sql)
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 || rows.is_null(0, 0) { return default_val }
         rows.i64(0, 0)
     }
 
     /// Executes `sql` and returns the first row's first column as `f64` (or `0.0`).
     pub fn query_f64(mut self, sql: str) -> f64 {
-        let rows = self.query(sql)
+        var rows = self.query(sql)
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return 0.0 }
         rows.f64(0, 0)
     }
 
     /// Executes `sql` and returns the first row's first column as `str` (or `""`).
     pub fn query_str(mut self, sql: str) -> str {
-        let rows = self.query(sql)
+        var rows = self.query(sql)
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return "" }
         rows.str(0, 0)
     }
 
     /// Executes `sql` and returns the first row's first column as `bool`.
     pub fn query_bool(mut self, sql: str) -> bool {
-        let rows = self.query(sql)
+        var rows = self.query(sql)
+        defer { sql_release_rows(mut rows) }
         if rows.nrows == 0 || rows.ncols == 0 { return false }
         rows.bool(0, 0)
     }

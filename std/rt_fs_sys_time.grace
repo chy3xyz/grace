@@ -3475,6 +3475,19 @@ pub fn grace_fs_is_executable(path: str) -> i64 {
     if __sys.call3(SYS_FACCESSAT, AT_FDCWD, __mem.ptr_of(path), X_OK) == 0 { 1 } else { 0 }
 }
 
+/// `[device, inode, hard links]` of what `path` leads to
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool {
+    if str.len(path) == 0 || out.len() < 3 { return false }
+    var st = Bytes.zeroed(STAT_SIZE)
+    if sys_stat_path(path, 0, mut st) != 0 { return false }
+    let p = bytes_data(st)
+    out[0] = __mem.load_i64(p, STAT_OFF_DEV)
+    out[1] = __mem.load_i64(p, STAT_OFF_INO)
+    // st_nlink: a 64-bit field before st_mode on x86-64, 32 bits after it elsewhere
+    out[2] = if STAT_OFF_MODE == 24 { __mem.load_i64(p, 16) } else { __mem.load_u32(p, STAT_OFF_MODE + 4) & 0xFFFFFFFF }
+    true
+}
+
 pub fn grace_fs_mtime_ns(path: str) -> i64 {
     if str.len(path) == 0 { return 0 }
     var st = Bytes.zeroed(STAT_SIZE)

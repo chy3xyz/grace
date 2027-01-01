@@ -1939,6 +1939,17 @@ pub fn grace_fs_is_executable(path: str) -> i64 {
     if c_int(access(__mem.ptr_of(path), X_OK)) == 0 { 1 } else { 0 }
 }
 
+/// `[device, inode, hard links]` of what `path` leads to
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool {
+    if str.len(path) == 0 || out.len() < 3 { return false }
+    let st = __mem.stack_alloc(144)
+    if c_int(fstatat(AT_FDCWD, __mem.ptr_of(path), st, 0)) != 0 { return false }
+    out[0] = __mem.load_u32(st, ST_DEV) & 0xFFFFFFFF
+    out[1] = __mem.load_i64(st, ST_INO)
+    out[2] = __mem.load_u16(st, ST_MODE + 2) & 0xFFFF
+    true
+}
+
 pub fn grace_fs_mtime_ns(path: str) -> i64 {
     if str.len(path) == 0 { return 0 }
     let st = __mem.stack_alloc(144)

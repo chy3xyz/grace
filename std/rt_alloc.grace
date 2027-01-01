@@ -323,6 +323,32 @@ fn rt_med_recycle_tail(tc: i64, cur0: i64, end: i64) {
     }
 }
 
+// Unused ends of 4 MiB chunks, left by threads that have exited. The next
+// thread carries on with one instead of mapping a chunk of its own, so a
+// program that starts many short threads does not grow by a chunk for each.
+// An end keeps its link and limit in its first 16 bytes; the rest is still
+// zero, as the kernel supplied it.
+static mut g_med_spare:      i64 = 0
+static mut g_med_spare_lock: i64 = 0
+const MED_SPARE_MIN: i64 = 262144
+
+fn rt_med_spare_put(cur: i64, end: i64) {
+    rt_alloc_lock(__mem.addr_of(g_med_spare_lock))
+    __mem.store_i64(cur, 0, g_med_spare)
+    __mem.store_i64(cur, 8, end)
+    __atomic.store(__mem.addr_of(g_med_spare), cur)
+    rt_alloc_unlock(__mem.addr_of(g_med_spare_lock))
+}
+
+fn rt_med_spare_take() -> i64 {
+    if __atomic.load(__mem.addr_of(g_med_spare)) == 0 { return 0 }
+    rt_alloc_lock(__mem.addr_of(g_med_spare_lock))
+    let cur = g_med_spare
+    if cur != 0 { __atomic.store(__mem.addr_of(g_med_spare), __mem.load_i64(cur, 0)) }
+    rt_alloc_unlock(__mem.addr_of(g_med_spare_lock))
+    cur
+}
+
 fn rt_alloc_med(bytes: i64, need_zero: bool) -> i64 {
     let raw = bytes + ALLOC_HDR_SIZE
     let mcls = rt_med_to_class(raw)
@@ -375,12 +401,23 @@ fn rt_alloc_med(bytes: i64, need_zero: bool) -> i64 {
                 if cur != 0 && end - cur >= 32768 {
                     rt_med_recycle_tail(tc, cur, end)
                 }
-                let chunk = os_map(ALLOC_MED_CHUNK)
-                if chunk == 0 {
-                    grace_trap(__mem.ptr_of("oom"), __mem.ptr_of("failed to map hugepage medium chunk"))
+                cur = rt_med_spare_take()
+                if cur != 0 {
+                    end = __mem.load_i64(cur, 8)
+                    __mem.store_i64(cur, 0, 0)
+                    __mem.store_i64(cur, 8, 0)
+                    if cur + stride > end {
+                        rt_med_recycle_tail(tc, cur, end)
+                        cur = 0
+                    }
                 }
-                cur = chunk
-                end = chunk + ALLOC_MED_CHUNK
+                if cur == 0 {
+                    cur = os_map(ALLOC_MED_CHUNK)
+                    if cur == 0 {
+                        grace_trap(__mem.ptr_of("oom"), __mem.ptr_of("failed to map hugepage medium chunk"))
+                    }
+                    end = cur + ALLOC_MED_CHUNK
+                }
                 __mem.store_i64(tc, TC_MED_END_OFF, end)
             }
             __mem.store_i64(tc, TC_MED_CUR_OFF, cur + stride)
@@ -791,10 +828,12 @@ pub fn rt_alloc_thread_exit(tls: i64) {
             }
             cls += 1
         }
-        // Recycle any unused tail of this thread's medium hugepage chunk & spill medium freelists
+        // Hand on the unused end of this thread's medium chunk & spill medium freelists
         let mcur = __mem.load_i64(tc, TC_MED_CUR_OFF)
         let mend = __mem.load_i64(tc, TC_MED_END_OFF)
-        if mcur != 0 && mend - mcur >= 32768 {
+        if mcur != 0 && mend - mcur >= MED_SPARE_MIN {
+            rt_med_spare_put(mcur, mend)
+        } else if mcur != 0 && mend - mcur >= 32768 {
             rt_med_recycle_tail(tc, mcur, mend)
         }
         __mem.store_i64(tc, TC_MED_CUR_OFF, 0)
@@ -1144,6 +1183,12 @@ pub fn grace_calloc(count: i64, size: i64) -> i64 {
     let p = grace_alloc(total)
     __mem.memset(p, 0, total)
     p
+}
+
+/// Whether `ptr` was returned by `grace_alloc` and is still in use.
+pub fn rt_is_alloc(ptr: i64) -> bool {
+    let magic = if ptr == 0 { 0 } else { __mem.load_i64(ptr, -16) }
+    magic == ALLOC_MAGIC_SLAB || magic == ALLOC_MAGIC_MED || magic == ALLOC_MAGIC_MMAP
 }
 
 /// Releases a block previously returned by `grace_alloc`, `grace_calloc`, or `grace_realloc`.
@@ -1505,6 +1550,14 @@ fn rt_arena_alloc(tls: i64, a: i64, bytes: i64) -> i64 {
 /// Allocates an 8-byte aligned block in arena `a`.
 pub fn grace_arena_alloc(a: i64, bytes: i64) -> i64 {
     rt_arena_alloc(__cpu.thread_ptr(), a, bytes)
+}
+
+/// Frees a struct of `bytes` bytes that `grace_alloc_struct_slow` or its inline version just made. Inside an arena
+/// only the last one can be taken back.
+pub fn grace_free_struct(p: i64, bytes: i64) {
+    let tls = __cpu.thread_ptr()
+    if __mem.load_i64(tls, RT_ARENA_TOP) == 0 { grace_free(p); return }
+    if __mem.load_i64(tls, RT_ARENA_CUR) == p + bytes { __mem.store_i64(tls, RT_ARENA_CUR, p) }
 }
 
 /// Slow path for the compiler's inline bump pointer allocation.
