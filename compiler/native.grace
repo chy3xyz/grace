@@ -31,7 +31,7 @@ use compiler.pe_linker.*
 use compiler.arm64_pe.*
 use compiler.mir_wasm.*
 use compiler.native_cache.*
-use compiler.pkg.{pkg_find_root, pkg_read_libs, pkg_read_caps, pkg_read_ffi_policy, pkg_read_dep_grants, pkg_read_grants}
+use compiler.pkg.{pkg_find_root, pkg_read_libs, pkg_read_caps, pkg_read_ffi_policy, pkg_read_dep_grants, pkg_read_grants, pkg_read_hash_policy}
 
 static mut g_native_link_libs: StrVec = 0
 static mut g_native_link_libs_init: i64 = 0
@@ -288,6 +288,7 @@ pub fn native_compile_ex(
     var grant_ffi_libs = StrVec.new()
     pkg_read_grants(pkg_root_c, mut grant_vias, mut grant_caps, mut grant_ffis, mut grant_ffi_libs)
     chk_set_pkg_grants(grant_vias, grant_caps, grant_ffis, grant_ffi_libs)
+    chk_set_pkg_hash_policy(pkg_read_hash_policy(pkg_root_c))
     let errs = if mono_errs > 0 { diag_error_count() } else { check_module(root) }
     let t_chk1 = if prof { time.now_ns() } else { 0 }
     let rendered = diag_render_all(src, path)

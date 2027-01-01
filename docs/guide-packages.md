@@ -49,6 +49,10 @@ Package {
 | `deps` | Map of local import alias (`"slug"`) to `Dep { ... }` source specification |
 | `ffi` | Root FFI policy: `.Deny`, `.SandboxWasm`, or `.TrustedNative(["lib"])` |
 | `grants` | Transitive dependency grants: `Grant { via: ["a", "b"], caps: [...], ffi: ... }` |
+| `arith` | `.Trap` enables checked integer overflow in `grace run` / `grace build` (`.Wrap` leaves the default wrapping behavior) |
+| `hash` | `.Secure` makes the checker reject unkeyed `HashMap`/`Map`/`HashSet`/`Set` constructors with `error[insecure_hash_default]`, directing user code to `SecureMap`/`SecureSet` |
+
+Manifests are parsed with a strict token-level AST parser: unknown fields, duplicate fields, unterminated strings/comments, and malformed nesting fail compilation with `error[manifest_parse]` rather than being skipped as an empty (unrestricted) grant set. `package "name" { ... }` is accepted as an alias for `Package { ... }`, and `capabilities: [...]` as an alias for `caps: [...]` for compatibility with existing workspaces.
 
 > When `caps` is present, ambient host calls outside a `with` handler must be granted by `caps` (or `test_caps` in tests). Pure local handlers like `with MemFs.new()` and `with task.deterministic(seed)` still pass under `caps: []`, while `with fs.scoped_dir(root, read_only)` requires the caller's existing `fs.Read` (or `fs.Read + fs.Write`) capability so it can only attenuate, never escalate.
 

@@ -97,7 +97,7 @@ fn format_ms_tenths(ns: i64) -> str {
     sb.finish()
 }
 
-fn chk_apply_pkg_policy(pkg_root: str) with fs.Read {
+fn chk_apply_pkg_policy(pkg_root: str) -> bool with fs.Read {
     var caps = StrVec.new()
     var tcaps = StrVec.new()
     chk_set_pkg_caps(pkg_read_caps(pkg_root, mut caps, mut tcaps), caps, tcaps)
@@ -115,6 +115,14 @@ fn chk_apply_pkg_policy(pkg_root: str) with fs.Read {
     var gflibs = StrVec.new()
     pkg_read_grants(pkg_root, mut gvias, mut gcaps, mut gffis, mut gflibs)
     chk_set_pkg_grants(gvias, gcaps, gffis, gflibs)
+    chk_set_pkg_hash_policy(pkg_read_hash_policy(pkg_root))
+    // Fail closed: a malformed manifest must never be treated as an empty
+    // (unrestricted) capability/FFI grant set.
+    if pkg_ast_had_error() {
+        io.eprintln("error[manifest_parse]: refusing compilation with an invalid package.grace")
+        return false
+    }
+    true
 }
 
 fn cmd_check(path: str, target: i64) -> i64 with fs.Read + fs.Write {
@@ -136,7 +144,7 @@ fn cmd_check(path: str, target: i64) -> i64 with fs.Read + fs.Write {
             let mono_errs = mono_module(mod_node)
             expand_comptime_for_post_mono(mod_node)
             effects_lower_module(mod_node)
-            chk_apply_pkg_policy(pkg_find_root(path))
+            if !chk_apply_pkg_policy(pkg_find_root(path)) { return 1 }
             let errs = if mono_errs > 0 { diag_error_count() } else { check_module(mod_node) }
             let rendered = diag_render_all(src, path)
             if str.len(rendered) > 0 { io.eprint(rendered) }
@@ -570,6 +578,9 @@ fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
     }
+    if pkg_read_arith_policy(pkg_find_root(path)) == PKG_ARITH_TRAP {
+        checked_arith = true
+    }
 
     let norm_target = bp_normalize_target(raw_target)
     if !str.eq(norm_target, "web") {
@@ -756,6 +767,9 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
     }
+    if pkg_read_arith_policy(pkg_find_root(path)) == PKG_ARITH_TRAP {
+        checked_arith = true
+    }
 
     let norm_target = bp_normalize_target(raw_target)
     if str.len(norm_target) == 0 {
@@ -938,7 +952,7 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
         let mono_errs = mono_module(mod_node)
         expand_comptime_for_post_mono(mod_node)
         effects_lower_module(mod_node)
-        chk_apply_pkg_policy(pkg_find_root(path))
+        if !chk_apply_pkg_policy(pkg_find_root(path)) { return 1 }
         let errs = if mono_errs > 0 { diag_error_count() } else { check_module(mod_node) }
         let rendered = diag_render_all(src, path)
         if str.len(rendered) > 0 { io.eprint(rendered) }
@@ -1163,7 +1177,7 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
                 let imono_errs = mono_module(imod)
                 expand_comptime_for_post_mono(imod)
                 effects_lower_module(imod)
-                chk_apply_pkg_policy(pkg_find_root(ipath))
+                if !chk_apply_pkg_policy(pkg_find_root(ipath)) { return 1 }
                 let ierrs = if imono_errs > 0 { diag_error_count() } else { check_module(imod) }
                 if ierrs > 0 {
                     io.eprint(diag_render_all(isrc, ipath))
@@ -1434,17 +1448,19 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
     }
     if str.eq(cmd, "audit") {
         var strict = false
+        var strict_prod = false
         var fpath: str = ""
         var i: i64 = 2
         while i < argc {
             let a = sys.arg(i)
             if str.eq(a, "--strict-ffi") { strict = true }
+            else if str.eq(a, "--strict-prod") { strict_prod = true }
             else if str.len(fpath) == 0 { fpath = a }
             else { io.eprintln(str.concat("error: unexpected audit argument ", a)); return 1 }
             i += 1
         }
-        if str.len(fpath) == 0 { io.eprintln("usage: grace audit <file> [--strict-ffi]"); return 1 }
-        return cmd_audit(fpath, strict)
+        if str.len(fpath) == 0 { io.eprintln("usage: grace audit <file> [--strict-ffi] [--strict-prod]"); return 1 }
+        return cmd_audit(fpath, strict, strict_prod)
     }
     if str.eq(cmd, "repl") { return cmd_repl() }
     if str.eq(cmd, "lsp") { return cmd_lsp() }

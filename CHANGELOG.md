@@ -8,7 +8,8 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **TTY/ANSI detection:** `cli.is_tty()`, `cli.color_enabled()` and `cli_ansi_wrap` probe stdout (fd 1) via native `isatty` equivalents instead of `TERM` heuristics, while `examples/cli_grep_tool.grace` checks stdin via `term.is_tty_fd(0)`. Added `grace_term_color_enabled` across Linux, macOS, Windows and web runtimes (`NO_COLOR` checked before `FORCE_COLOR`/`CLICOLOR_FORCE`), with env lookups guarded by `grace_cap_env_check` so color helpers degrade gracefully under `with env.allow_keys(...)`.
 - **Runtime trap diagnostics:** assertion, index-out-of-bounds, division-by-zero, `--checked-arith` / `@overflow(trap)` overflow, precondition, `@budget`, and let-else traps now include `file:line` via `grace_trap_at`; line indexes are prebuilt once at lowering entry to avoid O(N) source rescans.
 - **Win64 indirect `extern "C" fn` calls:** `compiler/x64_isel.grace` now marshals indirect `extern "C" fn(...)` calls (`MOP_CALL_IND`) using the Microsoft x64 ABI on Windows targets (including shadow space, pointer-passed 16B structs, and hidden `RCX` sret returns), matching `compiler/pe_linker.grace`'s Win64 callback trampolines.
-- **Unified manifest parsing:** `compiler/pkg.grace` shares quote-aware comment stripping, single-line `deps: { ... }` normalization, and block-depth skipping of `deps:` / `grants:` across `pkg_read_deps`, `pkg_read_dep_grants`, `pkg_read_ffi_policy`, `pkg_read_caps`, `pkg_read_grants`, `pkg_read_entry`, and `pkg_read_libs`.
+- **Strict manifest AST parsing:** `compiler/pkg.grace` parses `package.grace` / `workspace.grace` into a token-level AST (nested comments, escapes, optional commas, `package "name" { ... }` compatibility) shared by `pkg_read_deps`, `pkg_read_dep_grants`, `pkg_read_ffi_policy`, `pkg_read_caps`, `pkg_read_grants`, `pkg_read_entry`, and `pkg_read_libs`; malformed manifests now fail closed with `error[manifest_parse]` instead of silently disabling permission checks. Also fixes parallel `refs` vector alignment when mixing `path` and `git` dependencies.
+- **Trap source context:** compiler-injected trap locations now include the offending source line (`file:line | <snippet>`, capped at 100 bytes) with zero runtime cost.
 
 ### Security
 - **Module-origin tracking & fail-closed dependency grants:** module discovery records whether each non-std module is a root-package module, a direct dependency (alias), or a transitive dependency (full `a/b` chain). Root-package submodules (`src/*.grace`) are governed only by root `caps`/`test_caps` and `with` handlers, while transitive dependencies without a matching root `Grant { via: [...] }` fail closed (`caps: []`, `ffi: .Deny`).
@@ -20,8 +21,13 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **Windows CI & cross-platform tests:** `.github/workflows/ci.yml` adds `windows-2022` to the verify and target-execution matrices and checks `site/app.grace`; `tools/verify_target_run.sh` skips Linux Docker targets on Windows/non-Linux Docker engines and executes native Windows PE binaries; cross-platform tests use `lldiv`, `sys.temp_dir()`, and OS guards for POSIX-only APIs.
 - **Governance:** added `SECURITY.md`, `CONTRIBUTING.md`, and this changelog (preserving local release packaging per `RELEASING.md`).
 
+### Production guardrails (design-law alignment)
+- **Manifest-level `arith: .Trap`:** `grace run` / `grace build` enable checked integer overflow when declared in `package.grace`, without imposing the cost on programs that explicitly opt for `.Wrap` (Zero Silent Cost).
+- **Manifest-level `hash: .Secure`:** the checker rejects unkeyed `HashMap`/`Map`/`HashSet`/`Set` constructors in user modules with `error[insecure_hash_default]`, directing them to `SecureMap`/`SecureSet`.
+- **`grace audit --strict-prod`:** enforces explicit `caps`, `ffi`, `arith: .Trap`, `hash: .Secure`, and explicit `caps`/`ffi` on every direct dependency; `tools/security_baseline.sh` runs a reproducible TLS/crypto/SQLite/guardrail gate and is wired into `tools/ci_check.sh`.
+
 ### Tests
-- Added `tests/cli_tty_tests.grace`, `tests/pkg_dep_grants_tests.grace`, `tests/pkg_grants_transitive_tests.grace`, and `tests/trap_location_tests.grace`, and expanded `tools/lsp_smoke.py`.
+- Added `tests/cli_tty_tests.grace`, `tests/pkg_dep_grants_tests.grace`, `tests/pkg_grants_transitive_tests.grace`, `tests/trap_location_tests.grace`, and `tests/prod_guardrails_tests.grace`, and expanded `tools/lsp_smoke.py`.
 
 ## v0.5.5 (2027-01-01)
 

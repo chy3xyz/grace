@@ -41,6 +41,7 @@ test "runtime traps report source file and line" {
     assert str.contains(oob.stderr, "grace trap [index_oob]"), oob.stderr
     assert str.contains(oob.stderr, "oob.grace:4"), oob.stderr
     assert str.contains(oob.stderr, "(at "), oob.stderr
+    assert str.contains(oob.stderr, "println(v[5])"), oob.stderr
 
     let asp = run_src(gbin, dir, "assert.grace",
         "fn main() -> i64 {\n" +

@@ -2616,6 +2616,40 @@ pub fn ast_format_loc_ro(raw_st: i64) -> str {
     str.concat(g_src_path.get(si), str.concat(":", str.from_i64(line)))
 }
 
+/// Returns `file:line | <source line>` for read-only parallel lowering.
+/// The snippet is bounded so trap diagnostics stay short and deterministic.
+pub fn ast_format_loc_ctx_ro(raw_st: i64) -> str {
+    let loc = ast_format_loc_ro(raw_st)
+    let si = source_for_offset(raw_st)
+    if si < 0 || str.len(loc) == 0 { return loc }
+    let local_off = raw_st - g_src_base[si]
+    if g_src_line_base[si] < 0 { return loc }
+    let line = line_for_offset(g_line_offsets, g_src_line_base[si], g_src_line_count[si], local_off)
+    let b = g_src_line_base[si]
+    let ls = g_line_offsets[b + line]
+    let le = g_line_offsets[b + line + 1]
+    let soff = g_src_slab_off[si]
+    var snippet = ""
+    if soff >= 0 {
+        var sb = StringBuilder.with_capacity(128)
+        var p = ls
+        var cnt: i64 = 0
+        while p < le && cnt < 120 {
+            sb.push_byte(g_src_slab[soff + p])
+            p += 1
+            cnt += 1
+        }
+        snippet = str.trim(sb.finish())
+    } else {
+        let text = g_src_text.get(si)
+        let end = if le < str.len(text) { le } else { str.len(text) }
+        snippet = str.trim(str.slice(text, ls, end))
+    }
+    if str.len(snippet) > 100 { snippet = str.slice(snippet, 0, 100) }
+    if str.len(snippet) == 0 { return loc }
+    str.concat(loc, str.concat(" | ", snippet))
+}
+
 pub fn ast_format_loc(raw_st: i64) -> str {
     let si = source_for_offset(raw_st)
     if si < 0 { return "" }

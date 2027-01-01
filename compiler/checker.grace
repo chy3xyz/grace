@@ -114,6 +114,7 @@ static mut g_chk_pkg_caps_enforced: i64 = 0
 static mut g_chk_pkg_caps: StrMap = 0
 static mut g_chk_pkg_test_caps: StrMap = 0
 static mut g_chk_pkg_ffi_pol: i64 = 0
+static mut g_chk_pkg_hash_sec: bool = false
 static mut g_chk_pkg_ffi_libs: StrMap = 0
 static mut g_chk_dep_ffi_init: i64 = 0
 static mut g_chk_dep_ffi: Dict = 0       // dep alias -> "Deny" | "SandboxWasm" | "TrustedNative"
@@ -148,6 +149,40 @@ pub fn chk_set_pkg_ffi_policy(policy: i64, trusted_libs: StrVec) {
     while i < trusted_libs.len() {
         g_chk_pkg_ffi_libs.insert(trusted_libs.get(i), 1)
         i += 1
+    }
+}
+
+/// Enforces manifest `hash: .Secure` by rejecting unkeyed default hash-map/set
+/// constructors in user modules (stdlib internals remain exempt).
+pub fn chk_set_pkg_hash_policy(policy: i64) {
+    g_chk_pkg_hash_sec = policy == 1
+}
+
+static mut g_chk_hash_flagged: Vec[i64] = 0
+
+fn chk_hash_policy_flag(e: i64) {
+    if !g_chk_pkg_hash_sec || g_n_kind[e] != NK_METHOD_CALL { return }
+    if e >= 0 && e < g_n_mod.len() && g_mod_is_std[g_n_mod[e]] != 0 { return }
+    var i: i64 = 0
+    while i < g_chk_hash_flagged.len() {
+        if g_chk_hash_flagged[i] == e { return }
+        i += 1
+    }
+    g_chk_hash_flagged.push(e)
+    let m = sym_str(g_n_sym0[e])
+    if str.eq(m, "new") || str.eq(m, "with_capacity") || str.eq(m, "zeroed") {
+        let recv = g_n_i0[e]
+        if recv >= 0 && g_n_kind[recv] == NK_PATH {
+            let tn = sym_str(g_n_sym0[recv])
+            if str.eq(tn, "HashMap") || str.eq(tn, "HashSet") || str.eq(tn, "Map") || str.eq(tn, "Set") {
+                diag_error(
+                    "insecure_hash_default",
+                    str.concat("package.grace sets `hash: .Secure`, but `", str.concat(tn, str.concat(".", str.concat(m, "()` uses an unkeyed hash")))),
+                    g_n_start[e], g_n_end[e],
+                    "use `SecureMap` / `SecureSet` for HashDoS-resistant keyed hashing, or set `hash: .Fast` for trusted data"
+                )
+            }
+        }
     }
 }
 
@@ -863,6 +898,7 @@ fn chk_init() {
     g_refine_checked.clear()
     g_chk_f64_vecs.clear()
     g_chk_vec_elems.clear()
+    if g_chk_hash_flagged != 0 { g_chk_hash_flagged.clear() }
     g_chk_ran = 1
     g_chk_has_alias = 0
     g_chk_fn_count = 0
@@ -885,6 +921,7 @@ fn chk_init() {
         g_enum_has_payload.clear()
         return
     }
+    g_chk_hash_flagged = Vec[i64].new()
     g_eff_map      = HashMap.with_capacity(32)
     g_ctl_ops      = HashSet.with_capacity(16)
     g_global_mut   = HashMap.with_capacity(256)
@@ -6761,6 +6798,7 @@ fn check_expr(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
 }
 
 fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
+    if e >= 0 { chk_hash_policy_flag(e) }
     c.last_tn = 0
     c.last_tnode = 0
     c.last_tup = 0

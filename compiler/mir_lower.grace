@@ -2369,7 +2369,7 @@ fn ml_emit_br_icmp(mut ml: MlCtx, mut m: MirMod, cc: i64, lhs: i64, rhs: i64, tr
 fn ml_emit_trap_call(mut ml: MlCtx, mut m: MirMod, kv: i64, mv: i64, node: i64) {
     var lv: i64 = -1
     if node >= 0 {
-        let loc = ast_format_loc_ro(g_n_start[node])
+        let loc = ast_format_loc_ctx_ro(g_n_start[node])
         if str.len(loc) > 0 { lv = mir_intern_str(mut m, loc) }
     }
     if lv >= 0 {

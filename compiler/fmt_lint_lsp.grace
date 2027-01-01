@@ -15,7 +15,7 @@ use compiler.effects_lower.*
 use compiler.checker.*
 use compiler.build_pipe.*
 use compiler.native.*
-use compiler.pkg.{pkg_find_root, pkg_find_workspace_root, pkg_read_caps, pkg_read_ffi_policy, pkg_read_dep_grants, pkg_read_grants}
+use compiler.pkg.*
 
 fn fl_apply_pkg_policy(path: str) with fs.Read {
     let pkg_root = pkg_find_root(path)
@@ -36,6 +36,7 @@ fn fl_apply_pkg_policy(path: str) with fs.Read {
     var gflibs = StrVec.new()
     pkg_read_grants(pkg_root, mut gvias, mut gcaps, mut gffis, mut gflibs)
     chk_set_pkg_grants(gvias, gcaps, gffis, gflibs)
+    chk_set_pkg_hash_policy(pkg_read_hash_policy(pkg_root))
 }
 
 // ---------------------------------------------------------------------------
@@ -164,7 +165,7 @@ pub fn cmd_lint(path: str, fix: bool) -> i64 with fs.Read + fs.Write {
 // ---------------------------------------------------------------------------
 // `grace audit` — Effect & Capability Security Audit
 // ---------------------------------------------------------------------------
-pub fn cmd_audit(path: str, strict_ffi: bool) -> i64 with fs.Read {
+pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.Read {
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read ", path))
         return 1
@@ -242,6 +243,24 @@ pub fn cmd_audit(path: str, strict_ffi: bool) -> i64 with fs.Read {
             println(str.concat("  [GRANT] via=", str.concat(gvias.get(gi), str.concat(" caps=[", str.concat(gcaps.get(gi), str.concat("] ffi=", gf_fmt))))))
             gi += 1
         }
+        let apol = pkg_read_arith_policy(pkg_root)
+        if apol == PKG_ARITH_TRAP { println("  [MANIFEST] arith: .Trap") }
+        else if apol == PKG_ARITH_WRAP { println("  [MANIFEST] arith: .Wrap") }
+        let hpol = pkg_read_hash_policy(pkg_root)
+        if hpol == PKG_HASH_SECURE { println("  [MANIFEST] hash: .Secure") }
+        else if hpol == PKG_HASH_FAST { println("  [MANIFEST] hash: .Fast") }
+        if strict_prod {
+            let gaps = pkg_prod_gaps(pkg_root)
+            var pi: i64 = 0
+            while pi < gaps.len() {
+                io.eprintln(str.concat("error[strict_prod]: missing production guardrail: ", gaps.get(pi)))
+                pi += 1
+            }
+            if gaps.len() > 0 { return 1 }
+        }
+    } else if strict_prod {
+        io.eprintln("error[strict_prod]: no package.grace found for production audit")
+        return 1
     }
     let n = ast_clen(mod_node)
     var i: i64 = 0

@@ -12,6 +12,657 @@ use compiler.incr_cache.{incr_blake3_str}
 use compiler.gmeta.*
 
 // ---------------------------------------------------------------------------
+// Strict Manifest AST (token-level, no line scanning)
+//
+// `package.grace` / `workspace.grace` are Grace struct-literal expressions.
+// Parsing them into a real AST eliminates the fail-open risks of line scanning
+// (multi-line values, nested comments, escaped quotes, unknown fields) while
+// keeping the manifest parser isolated from the compiler's global AST tables.
+// ---------------------------------------------------------------------------
+pub const PKG_AST_STR: i64    = 1
+pub const PKG_AST_ENUM: i64   = 2
+pub const PKG_AST_IDENT: i64  = 3
+pub const PKG_AST_INT: i64    = 4
+pub const PKG_AST_ARRAY: i64  = 5
+pub const PKG_AST_STRUCT: i64 = 6
+pub const PKG_AST_CALL: i64   = 7
+
+pub struct PkgAst {
+    pub(read) ok: bool,
+    pub(read) err: str,
+    pub(read) err_line: i64,
+    pub(read) root: i64,
+    kinds: Vec[i64],
+    texts: StrVec,
+    lines: Vec[i64],
+    kstart: Vec[i64],
+    kcount: Vec[i64],
+    kids: Vec[i64],
+}
+
+struct PkgAstParser {
+    src: str,
+    n: i64,
+    pos: i64,
+    line: i64,
+    ok: bool,
+    err: str,
+    err_line: i64,
+    kinds: Vec[i64],
+    texts: StrVec,
+    lines: Vec[i64],
+    kstart: Vec[i64],
+    kcount: Vec[i64],
+    kids: Vec[i64],
+    kid_stk: Vec[i64],
+}
+
+fn pk_ast_commit_kids(mut p: PkgAstParser, mark: i64) -> i64 {
+    let kstart = p.kids.len()
+    let cnt = p.kid_stk.len() - mark
+    var i: i64 = 0
+    while i < cnt {
+        p.kids.push(p.kid_stk[mark + i])
+        i += 1
+    }
+    while p.kid_stk.len() > mark {
+        let _ = p.kid_stk.pop()
+    }
+    kstart
+}
+
+fn pk_ast_fail(mut p: PkgAstParser, msg: str) {
+    if p.ok {
+        p.ok = false
+        p.err = msg
+        p.err_line = p.line
+    }
+}
+
+fn pk_ast_ws(mut p: PkgAstParser) {
+    while p.pos < p.n && p.ok {
+        let c = str.byte_at(p.src, p.pos)
+        if c == 10 { p.line += 1; p.pos += 1 }
+        else if c == 32 || c == 9 || c == 13 || c == 11 || c == 12 { p.pos += 1 }
+        else if c == 47 && p.pos + 1 < p.n && str.byte_at(p.src, p.pos + 1) == 47 {
+            p.pos += 2
+            while p.pos < p.n && str.byte_at(p.src, p.pos) != 10 { p.pos += 1 }
+        } else if c == 47 && p.pos + 1 < p.n && str.byte_at(p.src, p.pos + 1) == 42 {
+            let start_line = p.line
+            p.pos += 2
+            var depth: i64 = 1
+            while p.pos < p.n && depth > 0 {
+                if str.byte_at(p.src, p.pos) == 10 { p.line += 1 }
+                if str.byte_at(p.src, p.pos) == 47 && p.pos + 1 < p.n && str.byte_at(p.src, p.pos + 1) == 42 {
+                    depth += 1
+                    p.pos += 2
+                } else if str.byte_at(p.src, p.pos) == 42 && p.pos + 1 < p.n && str.byte_at(p.src, p.pos + 1) == 47 {
+                    depth -= 1
+                    p.pos += 2
+                } else {
+                    p.pos += 1
+                }
+            }
+            if depth > 0 {
+                p.pos = p.n
+                pk_ast_fail(mut p, "unterminated block comment")
+            }
+            let _ = start_line
+        } else {
+            break
+        }
+    }
+}
+
+fn pk_ast_new(
+    mut p: PkgAstParser, kind: i64, text: str, line: i64, kstart: i64, kcount: i64
+) -> i64 {
+    let id = p.kinds.len()
+    p.kinds.push(kind)
+    p.texts.push(text)
+    p.lines.push(line)
+    p.kstart.push(kstart)
+    p.kcount.push(kcount)
+    id
+}
+
+fn pk_ast_is_ident_start(c: i64) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+fn pk_ast_is_ident_cont(c: i64) -> bool {
+    pk_ast_is_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+fn pk_ast_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else { -1 }
+}
+
+// Parses a double-quoted string literal with Grace escapes into its decoded value.
+fn pk_ast_string(mut p: PkgAstParser) -> i64 {
+    let line = p.line
+    p.pos += 1 // opening quote
+    var sb = StringBuilder.with_capacity(64)
+    while p.pos < p.n {
+        let c = str.byte_at(p.src, p.pos)
+        if c == 34 {
+            p.pos += 1
+            let val = sb.finish()
+            return pk_ast_new(mut p, PKG_AST_STR, val, line, 0, 0)
+        }
+        if c == 10 { pk_ast_fail(mut p, "unterminated string literal"); return -1 }
+        if c != 92 {
+            sb.push_byte(c)
+            p.pos += 1
+            continue
+        }
+        p.pos += 1
+        if p.pos >= p.n { pk_ast_fail(mut p, "unterminated escape sequence"); return -1 }
+        let e = str.byte_at(p.src, p.pos)
+        p.pos += 1
+        if e == 110 { sb.push_byte(10) }
+        else if e == 114 { sb.push_byte(13) }
+        else if e == 116 { sb.push_byte(9) }
+        else if e == 48 { sb.push_byte(0) }
+        else if e == 92 { sb.push_byte(92) }
+        else if e == 34 { sb.push_byte(34) }
+        else if e == 39 { sb.push_byte(39) }
+        else if e == 120 && p.pos + 1 < p.n {
+            let h1 = pk_ast_hex_val(str.byte_at(p.src, p.pos))
+            let h2 = pk_ast_hex_val(str.byte_at(p.src, p.pos + 1))
+            if h1 < 0 || h2 < 0 { pk_ast_fail(mut p, "invalid \\x escape"); return -1 }
+            sb.push_byte((h1 << 4) | h2)
+            p.pos += 2
+        } else {
+            pk_ast_fail(mut p, "unknown escape sequence in manifest string")
+            return -1
+        }
+    }
+    pk_ast_fail(mut p, "unterminated string literal")
+    -1
+}
+
+fn pk_ast_field_allowed(struct_name: str, key: str) -> bool {
+    if str.eq(struct_name, "Package") || str.eq(struct_name, "package") {
+        return str.eq(key, "name") || str.eq(key, "version") || str.eq(key, "entry") ||
+            str.eq(key, "main") || str.eq(key, "libs") || str.eq(key, "caps") ||
+            str.eq(key, "test_caps") || str.eq(key, "capabilities") || str.eq(key, "ffi") ||
+            str.eq(key, "deps") || str.eq(key, "test_deps") || str.eq(key, "grants") ||
+            str.eq(key, "arith") || str.eq(key, "hash")
+    }
+    if str.eq(struct_name, "Workspace") || str.eq(struct_name, "workspace") {
+        return str.eq(key, "name") || str.eq(key, "members")
+    }
+    if str.eq(struct_name, "Dep") {
+        return str.eq(key, "source") || str.eq(key, "path") || str.eq(key, "github") ||
+            str.eq(key, "git") || str.eq(key, "rev") || str.eq(key, "tag") ||
+            str.eq(key, "branch") || str.eq(key, "caps") || str.eq(key, "ffi")
+    }
+    if str.eq(struct_name, "Grant") {
+        return str.eq(key, "via") || str.eq(key, "caps") || str.eq(key, "ffi")
+    }
+    false
+}
+
+fn pk_ast_value(mut p: PkgAstParser) -> i64
+
+fn pk_ast_struct_body(mut p: PkgAstParser, type_name: str, line: i64) -> i64 {
+    let mark = p.kid_stk.len()
+    var seen = StrVec.new()
+    p.pos += 1 // `{`
+    pk_ast_ws(mut p)
+    while p.ok && p.pos < p.n && str.byte_at(p.src, p.pos) != 125 {
+        let fline = p.line
+        let c = str.byte_at(p.src, p.pos)
+        var key_node: i64 = -1
+        var key = ""
+        if c == 34 {
+            key_node = pk_ast_string(mut p)
+            if key_node < 0 { break }
+            key = p.texts.get(key_node)
+        } else if pk_ast_is_ident_start(c) {
+            let st = p.pos
+            while p.pos < p.n && pk_ast_is_ident_cont(str.byte_at(p.src, p.pos)) { p.pos += 1 }
+            key = str.slice(p.src, st, p.pos)
+            key_node = pk_ast_new(mut p, PKG_AST_STR, key, fline, 0, 0)
+        } else {
+            pk_ast_fail(mut p, "expected manifest field name")
+            break
+        }
+        pk_ast_ws(mut p)
+        if !p.ok || p.pos >= p.n || str.byte_at(p.src, p.pos) != 58 {
+            pk_ast_fail(mut p, "expected `:` after manifest field name")
+            break
+        }
+        p.pos += 1
+        pk_ast_ws(mut p)
+        if str.len(type_name) > 0 && !pk_ast_field_allowed(type_name, key) {
+            pk_ast_fail(mut p, str.concat("unknown manifest field `", str.concat(key, str.concat("` in ", type_name))))
+            break
+        }
+        var dup = false
+        var si: i64 = 0
+        while si < seen.len() {
+            if str.eq(seen.get(si), key) { dup = true; break }
+            si += 1
+        }
+        if dup {
+            pk_ast_fail(mut p, str.concat("duplicate manifest field `", str.concat(key, "`")))
+            break
+        }
+        seen.push(key)
+        let val = pk_ast_value(mut p)
+        if !p.ok { break }
+        p.kid_stk.push(key_node)
+        p.kid_stk.push(val)
+        pk_ast_ws(mut p)
+        // Grace manifests separate fields by newlines; commas are optional.
+        if p.pos < p.n && str.byte_at(p.src, p.pos) == 44 {
+            p.pos += 1
+            pk_ast_ws(mut p)
+        }
+    }
+    if p.ok {
+        if p.pos >= p.n || str.byte_at(p.src, p.pos) != 125 {
+            pk_ast_fail(mut p, "expected `}` closing manifest struct")
+        } else {
+            p.pos += 1
+        }
+    }
+    let kstart = pk_ast_commit_kids(mut p, mark)
+    pk_ast_new(mut p, PKG_AST_STRUCT, type_name, line, kstart, (p.kids.len() - kstart))
+}
+
+fn pk_ast_args(mut p: PkgAstParser, callee: str, line: i64) -> i64 {
+    let mark = p.kid_stk.len()
+    p.pos += 1 // `(`
+    pk_ast_ws(mut p)
+    while p.ok && p.pos < p.n && str.byte_at(p.src, p.pos) != 41 {
+        let arg = pk_ast_value(mut p)
+        if !p.ok { break }
+        p.kid_stk.push(arg)
+        pk_ast_ws(mut p)
+        if p.pos < p.n && str.byte_at(p.src, p.pos) == 44 {
+            p.pos += 1
+            pk_ast_ws(mut p)
+        } else {
+            break
+        }
+    }
+    if p.ok {
+        if p.pos >= p.n || str.byte_at(p.src, p.pos) != 41 {
+            pk_ast_fail(mut p, "expected `)` closing manifest call")
+        } else {
+            p.pos += 1
+        }
+    }
+    let kstart = pk_ast_commit_kids(mut p, mark)
+    pk_ast_new(mut p, PKG_AST_CALL, callee, line, kstart, (p.kids.len() - kstart))
+}
+
+fn pk_ast_array(mut p: PkgAstParser, line: i64) -> i64 {
+    let mark = p.kid_stk.len()
+    p.pos += 1 // `[`
+    pk_ast_ws(mut p)
+    while p.ok && p.pos < p.n && str.byte_at(p.src, p.pos) != 93 {
+        let item = pk_ast_value(mut p)
+        if !p.ok { break }
+        p.kid_stk.push(item)
+        pk_ast_ws(mut p)
+        if p.pos < p.n && str.byte_at(p.src, p.pos) == 44 {
+            p.pos += 1
+            pk_ast_ws(mut p)
+        } else {
+            break
+        }
+    }
+    if p.ok {
+        if p.pos >= p.n || str.byte_at(p.src, p.pos) != 93 {
+            pk_ast_fail(mut p, "expected `]` closing manifest array")
+        } else {
+            p.pos += 1
+        }
+    }
+    let kstart = pk_ast_commit_kids(mut p, mark)
+    pk_ast_new(mut p, PKG_AST_ARRAY, "", line, kstart, (p.kids.len() - kstart))
+}
+
+fn pk_ast_value(mut p: PkgAstParser) -> i64 {
+    pk_ast_ws(mut p)
+    let line = p.line
+    if p.pos >= p.n {
+        pk_ast_fail(mut p, "unexpected end of manifest")
+        return -1
+    }
+    let c = str.byte_at(p.src, p.pos)
+    if c == 34 { return pk_ast_string(mut p) }
+    if c == 91 { return pk_ast_array(mut p, line) }
+    if c == 123 { return pk_ast_struct_body(mut p, "", line) }
+    if c == 46 || pk_ast_is_ident_start(c) {
+        var path = StringBuilder.with_capacity(48)
+        if c == 46 { path.push_byte(46); p.pos += 1 }
+        let st = p.pos
+        while p.pos < p.n && (pk_ast_is_ident_cont(str.byte_at(p.src, p.pos)) || str.byte_at(p.src, p.pos) == 46) {
+            path.push_byte(str.byte_at(p.src, p.pos))
+            p.pos += 1
+        }
+        if p.pos == st {
+            pk_ast_fail(mut p, "expected identifier in manifest")
+            return -1
+        }
+        let txt = path.finish()
+        pk_ast_ws(mut p)
+        // Accepts `package "name" { ... }` as an alias for `Package { ... }`.
+        if p.ok && (str.eq(txt, "package") || str.eq(txt, "Package")) &&
+           p.pos < p.n && str.byte_at(p.src, p.pos) == 34
+        {
+            let _pkg_name = pk_ast_string(mut p)
+            pk_ast_ws(mut p)
+            if p.pos < p.n && str.byte_at(p.src, p.pos) == 123 {
+                return pk_ast_struct_body(mut p, "Package", line)
+            }
+        }
+        if p.pos < p.n && str.byte_at(p.src, p.pos) == 40 {
+            let call = pk_ast_args(mut p, txt, line)
+            pk_ast_ws(mut p)
+            if p.ok && (str.eq(txt, "package") || str.eq(txt, "Package")) &&
+               p.pos < p.n && str.byte_at(p.src, p.pos) == 123
+            {
+                let _ = call
+                return pk_ast_struct_body(mut p, "Package", line)
+            }
+            return call
+        }
+        if p.pos < p.n && str.byte_at(p.src, p.pos) == 123 && str.len(txt) > 0 {
+            let last_dot = str.rfind(txt, ".")
+            let struct_name = if last_dot >= 0 { str.slice(txt, last_dot + 1, str.len(txt)) } else { txt }
+            let first = str.byte_at(struct_name, 0)
+            if first >= 65 && first <= 90 {
+                return pk_ast_struct_body(mut p, struct_name, line)
+            }
+        }
+        let is_path = str.starts_with(txt, ".") || str.find(txt, ".") >= 0
+        let kind = if is_path { PKG_AST_ENUM } else { PKG_AST_IDENT }
+        return pk_ast_new(mut p, kind, txt, line, 0, 0)
+    }
+    if (c >= 48 && c <= 57) || c == 45 {
+        let st = p.pos
+        p.pos += 1
+        while p.pos < p.n && pk_ast_is_ident_cont(str.byte_at(p.src, p.pos)) { p.pos += 1 }
+        return pk_ast_new(mut p, PKG_AST_INT, str.slice(p.src, st, p.pos), line, 0, 0)
+    }
+    pk_ast_fail(mut p, "unexpected character in manifest")
+    -1
+}
+
+/// Parses a complete `package.grace` / `workspace.grace` source into a strict AST.
+/// Any syntax error, unknown field, or duplicate field leaves `ok = false`.
+pub fn pkg_ast_parse(take src: str) -> PkgAst {
+    var p = PkgAstParser {
+        src: src,
+        n: str.len(src),
+        pos: 0,
+        line: 1,
+        ok: true,
+        err: "",
+        err_line: 1,
+        kinds: Vec[i64].new(),
+        texts: StrVec.new(),
+        lines: Vec[i64].new(),
+        kstart: Vec[i64].new(),
+        kcount: Vec[i64].new(),
+        kids: Vec[i64].new(),
+        kid_stk: Vec[i64].new(),
+    }
+    pk_ast_ws(mut p)
+    let root = pk_ast_value(mut p)
+    pk_ast_ws(mut p)
+    if p.ok && (root < 0 || p.kinds[root] != PKG_AST_STRUCT) {
+        pk_ast_fail(mut p, "manifest root must be a `Package { ... }` or `Workspace { ... }` struct")
+    }
+    if p.ok && p.pos < p.n && str.byte_at(p.src, p.pos) != 59 {
+        pk_ast_fail(mut p, "unexpected trailing tokens in manifest")
+    }
+    PkgAst {
+        ok: p.ok,
+        err: p.err,
+        err_line: p.err_line,
+        root: root,
+        kinds: p.kinds,
+        texts: p.texts,
+        lines: p.lines,
+        kstart: p.kstart,
+        kcount: p.kcount,
+        kids: p.kids,
+    }
+}
+
+pub fn pkg_ast_root(ast: PkgAst) -> i64 {
+    if !ast.ok { return -1 }
+    ast.root
+}
+pub fn pkg_ast_kind(ast: PkgAst, node: i64) -> i64 {
+    if node < 0 || node >= ast.kinds.len() { return 0 }
+    ast.kinds[node]
+}
+pub fn pkg_ast_text(ast: PkgAst, node: i64) -> str {
+    if node < 0 || node >= ast.texts.len() { return "" }
+    ast.texts.get(node)
+}
+pub fn pkg_ast_line(ast: PkgAst, node: i64) -> i64 {
+    if node < 0 || node >= ast.lines.len() { return 0 }
+    ast.lines[node]
+}
+pub fn pkg_ast_clen(ast: PkgAst, node: i64) -> i64 {
+    if node < 0 || node >= ast.kcount.len() { return 0 }
+    ast.kcount[node]
+}
+pub fn pkg_ast_child(ast: PkgAst, node: i64, i: i64) -> i64 {
+    if node < 0 || node >= ast.kstart.len() { return -1 }
+    let idx = ast.kstart[node] + i
+    if i < 0 || i >= ast.kcount[node] || idx >= ast.kids.len() { return -1 }
+    ast.kids[idx]
+}
+/// Looks up a named field inside a `PKG_AST_STRUCT` or anonymous deps map node.
+pub fn pkg_ast_field(ast: PkgAst, node: i64, key: str) -> i64 {
+    if pkg_ast_kind(ast, node) != PKG_AST_STRUCT { return -1 }
+    let cnt = pkg_ast_clen(ast, node)
+    var i: i64 = 0
+    while i + 1 < cnt {
+        let kn = pkg_ast_child(ast, node, i)
+        if str.eq(pkg_ast_text(ast, kn), key) {
+            return pkg_ast_child(ast, node, i + 1)
+        }
+        i += 2
+    }
+    -1
+}
+/// Strips leading `.` or `FfiGrant.` / `Cap.` qualifiers from an enum value.
+pub fn pkg_ast_enum_short(text: str) -> str {
+    var s = str.trim(text)
+    if str.starts_with(s, ".") { return str.slice(s, 1, str.len(s)) }
+    let dot = str.rfind(s, ".")
+    if dot >= 0 { return str.slice(s, dot + 1, str.len(s)) }
+    s
+}
+
+fn pkg_ast_caps(ast: PkgAst, node: i64, mut out: StrVec) {
+    if pkg_ast_kind(ast, node) != PKG_AST_ARRAY { return }
+    let cnt = pkg_ast_clen(ast, node)
+    var i: i64 = 0
+    while i < cnt {
+        let c = pkg_ast_child(ast, node, i)
+        let k = pkg_ast_kind(ast, c)
+        if k == PKG_AST_ENUM || k == PKG_AST_IDENT || k == PKG_AST_STR {
+            let tok = pkg_normalize_cap(pkg_ast_text(ast, c))
+            if str.len(tok) > 0 { out.push(tok) }
+        }
+        i += 1
+    }
+}
+
+fn pkg_ast_caps_csv(ast: PkgAst, node: i64) -> str {
+    var parts = StrVec.new()
+    pkg_ast_caps(ast, node, mut parts)
+    var res = ""
+    var i: i64 = 0
+    while i < parts.len() {
+        if str.len(res) > 0 { res = str.concat(res, ",") }
+        res = str.concat(res, parts.get(i))
+        i += 1
+    }
+    res
+}
+
+fn pkg_ast_strings_csv(ast: PkgAst, node: i64, sep: str) -> str {
+    var res = ""
+    if pkg_ast_kind(ast, node) != PKG_AST_ARRAY { return res }
+    let cnt = pkg_ast_clen(ast, node)
+    var i: i64 = 0
+    while i < cnt {
+        let c = pkg_ast_child(ast, node, i)
+        if pkg_ast_kind(ast, c) == PKG_AST_STR {
+            let val = pkg_ast_text(ast, c)
+            if str.len(val) > 0 {
+                if str.len(res) > 0 { res = str.concat(res, sep) }
+                res = str.concat(res, val)
+            }
+        }
+        i += 1
+    }
+    res
+}
+
+fn pkg_ast_strings(ast: PkgAst, node: i64, mut out: StrVec) {
+    if pkg_ast_kind(ast, node) != PKG_AST_ARRAY { return }
+    let cnt = pkg_ast_clen(ast, node)
+    var i: i64 = 0
+    while i < cnt {
+        let c = pkg_ast_child(ast, node, i)
+        if pkg_ast_kind(ast, c) == PKG_AST_STR {
+            let val = pkg_ast_text(ast, c)
+            if str.len(val) > 0 { out.push(val) }
+        }
+        i += 1
+    }
+}
+
+fn pkg_ast_ffi_spec(ast: PkgAst, node: i64) -> FfiGrantSpec {
+    let name = pkg_ast_enum_short(pkg_ast_text(ast, node))
+    if str.eq(name, "TrustedNative") {
+        var libs = ""
+        if pkg_ast_kind(ast, node) == PKG_AST_CALL && pkg_ast_clen(ast, node) > 0 {
+            libs = pkg_ast_strings_csv(ast, pkg_ast_child(ast, node, 0), ",")
+        }
+        return FfiGrantSpec { tier: "TrustedNative", libs_csv: libs }
+    }
+    if str.eq(name, "SandboxWasm") {
+        return FfiGrantSpec { tier: "SandboxWasm", libs_csv: "" }
+    }
+    FfiGrantSpec { tier: "Deny", libs_csv: "" }
+}
+
+// Parses `<pkg_root>/package.grace` into the strict AST; reports syntax errors
+// fail-closed to stderr so a malformed permission manifest can never fail open.
+static mut g_pkg_ast_err_seen: str = ""
+static mut g_pkg_ast_parse_failed: bool = false
+
+pub fn pkg_ast_had_error() -> bool { g_pkg_ast_parse_failed }
+
+pub fn pkg_ast_load(pkg_root: str) -> PkgAst with fs.Read {
+    g_pkg_ast_parse_failed = false
+    let empty = pkg_ast_parse("Package {}")
+    if str.len(pkg_root) == 0 { return empty }
+    let mpath = fs.path_join(pkg_root, "package.grace")
+    if !fs.is_file(mpath) { return empty }
+    let ast = pkg_ast_parse(fs.read_text(mpath))
+    if !ast.ok {
+        g_pkg_ast_parse_failed = true
+        let sig = str.concat(mpath, str.concat(":", str.from_i64(ast.err_line)))
+        if !str.eq(g_pkg_ast_err_seen, sig) {
+            g_pkg_ast_err_seen = sig
+            io.eprintln(str.concat("error[manifest_parse]: ", str.concat(mpath, str.concat(":", str.concat(
+                str.from_i64(ast.err_line), str.concat(": ", ast.err))))))
+        }
+    }
+    ast
+}
+
+// Manifest-level production guardrails (design law 3: Zero Silent Danger).
+// These are explicit, auditable contracts rather than silent global slowdowns.
+pub const PKG_ARITH_UNSPECIFIED: i64 = 0
+pub const PKG_ARITH_TRAP: i64       = 1
+pub const PKG_ARITH_WRAP: i64       = 2
+pub const PKG_HASH_UNSPECIFIED: i64 = 0
+pub const PKG_HASH_SECURE: i64      = 1
+pub const PKG_HASH_FAST: i64        = 2
+
+pub fn pkg_read_arith_policy(pkg_root: str) -> i64 with fs.Read {
+    let ast = pkg_ast_load(pkg_root)
+    let name = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, ast.root, "arith")))
+    if str.eq(name, "Trap") { return PKG_ARITH_TRAP }
+    if str.eq(name, "Wrap") { return PKG_ARITH_WRAP }
+    PKG_ARITH_UNSPECIFIED
+}
+
+pub fn pkg_read_hash_policy(pkg_root: str) -> i64 with fs.Read {
+    let ast = pkg_ast_load(pkg_root)
+    let name = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, ast.root, "hash")))
+    if str.eq(name, "Secure") { return PKG_HASH_SECURE }
+    if str.eq(name, "Fast") { return PKG_HASH_FAST }
+    PKG_HASH_UNSPECIFIED
+}
+
+/// Returns the list of missing production guardrails for `package.grace`.
+/// An empty list means the manifest passes `grace audit --strict-prod`.
+pub fn pkg_prod_gaps(pkg_root: str) -> StrVec with fs.Read {
+    var gaps = StrVec.new()
+    if str.len(pkg_root) == 0 {
+        gaps.push("no package.grace found")
+        return gaps
+    }
+    let ast = pkg_ast_load(pkg_root)
+    if !ast.ok {
+        gaps.push("manifest_parse failed")
+        return gaps
+    }
+    if pkg_ast_field(ast, ast.root, "caps") < 0 {
+        gaps.push("explicit `caps: [...]`")
+    }
+    let f = pkg_ast_field(ast, ast.root, "ffi")
+    if f < 0 {
+        gaps.push("explicit `ffi: .Deny | .SandboxWasm | .TrustedNative([...])`")
+    }
+    let a = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, ast.root, "arith")))
+    if !str.eq(a, "Trap") {
+        gaps.push("`arith: .Trap` (checked integer overflow)")
+    }
+    let h = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, ast.root, "hash")))
+    if !str.eq(h, "Secure") {
+        gaps.push("`hash: .Secure` (keyed HashDoS-resistant maps)")
+    }
+    let deps = pkg_ast_field(ast, ast.root, "deps")
+    let cnt = pkg_ast_clen(ast, deps)
+    var i: i64 = 0
+    while i + 1 < cnt {
+        let dep = pkg_ast_child(ast, deps, i + 1)
+        let al = pkg_ast_text(ast, pkg_ast_child(ast, deps, i))
+        if pkg_ast_kind(ast, dep) == PKG_AST_STRUCT {
+            if pkg_ast_field(ast, dep, "caps") < 0 {
+                gaps.push(str.concat("dep `", str.concat(al, "` explicit `caps`")))
+            }
+            if pkg_ast_field(ast, dep, "ffi") < 0 {
+                gaps.push(str.concat("dep `", str.concat(al, "` explicit `ffi`")))
+            }
+        }
+        i += 2
+    }
+    gaps
+}
+
+// ---------------------------------------------------------------------------
 // Manifest Discovery & Parsing (`package.grace`)
 // ---------------------------------------------------------------------------
 pub fn pkg_find_root(start_path: str) -> str with fs.Read {
@@ -52,33 +703,14 @@ pub fn pkg_read_workspace_members(ws_root: str) -> StrVec with fs.Read {
     if str.len(ws_root) == 0 { return out }
     let wpath = fs.path_join(ws_root, "workspace.grace")
     if !fs.is_file(wpath) { return out }
-    let lines = fs.read_text(wpath).lines()
-    var in_m = false
-    for ln in lines {
-        let tr = ln.trim()
-        var scan = ""
-        if !in_m && str.starts_with(tr, "members:") {
-            let lb = str.find(tr, "[")
-            if lb >= 0 { scan = str.slice(tr, lb + 1, str.len(tr)); in_m = true }
-        } else if in_m {
-            scan = tr
-        }
-        if in_m && str.len(scan) > 0 {
-            let rb = str.find(scan, "]")
-            let chunk = if rb >= 0 { str.slice(scan, 0, rb) } else { scan }
-            var pos: i64 = 0
-            while pos < str.len(chunk) {
-                let q1 = str.find_from(chunk, "\"", pos)
-                if q1 < 0 { break }
-                let q2 = str.find_from(chunk, "\"", q1 + 1)
-                if q2 < 0 { break }
-                let m = str.slice(chunk, q1 + 1, q2)
-                if str.len(m) > 0 { out.push(m) }
-                pos = q2 + 1
-            }
-            if rb >= 0 { in_m = false }
-        }
+    let ast = pkg_ast_parse(fs.read_text(wpath))
+    if !ast.ok {
+        io.eprintln(str.concat("error[manifest_parse]: ", str.concat(wpath, str.concat(":", str.concat(
+            str.from_i64(ast.err_line), str.concat(": ", ast.err))))))
+        return out
     }
+    let members = pkg_ast_field(ast, ast.root, "members")
+    pkg_ast_strings(ast, members, mut out)
     out
 }
 
@@ -376,53 +1008,23 @@ fn pkg_parse_ffi_grant_value(rhs_raw: str) -> FfiGrantSpec {
 
 /// Reads top-level `ffi: .Deny | .SandboxWasm | .TrustedNative([...])` from `<pkg_root>/package.grace`.
 pub fn pkg_read_ffi_policy(pkg_root: str, mut trusted_libs: StrVec) -> i64 with fs.Read {
-    if str.len(pkg_root) == 0 { return FFI_POL_UNSPECIFIED }
-    let mpath = fs.path_join(pkg_root, "package.grace")
-    if !fs.is_file(mpath) { return FFI_POL_UNSPECIFIED }
-    let lines = pkg_top_level_lines(fs.read_text(mpath))
-    var i: i64 = 0
-    while i < lines.len() {
-        let tr = lines.get(i)
-        if str.starts_with(tr, "ffi:") {
-            var rhs = str.trim(str.slice(tr, 4, str.len(tr)))
-            if (str.starts_with(rhs, ".TrustedNative") || str.starts_with(rhs, "FfiGrant.TrustedNative") || str.starts_with(rhs, "TrustedNative")) &&
-               str.find(rhs, "[") >= 0 && str.find(rhs, "]") < 0
-            {
-                var sb = StringBuilder.with_capacity(128)
-                sb.push_str(rhs)
-                var j = i + 1
-                while j < lines.len() {
-                    let nxt = lines.get(j)
-                    sb.push_byte(32)
-                    sb.push_str(nxt)
-                    if str.find(nxt, "]") >= 0 { break }
-                    j += 1
-                }
-                rhs = sb.finish()
-            }
-            if str.starts_with(rhs, ".Deny") || str.starts_with(rhs, "FfiGrant.Deny") || str.starts_with(rhs, "Deny") {
-                return FFI_POL_DENY
-            }
-            if str.starts_with(rhs, ".SandboxWasm") || str.starts_with(rhs, "FfiGrant.SandboxWasm") || str.starts_with(rhs, "SandboxWasm") {
-                return FFI_POL_SANDBOX_WASM
-            }
-            if str.starts_with(rhs, ".TrustedNative") || str.starts_with(rhs, "FfiGrant.TrustedNative") || str.starts_with(rhs, "TrustedNative") {
-                let spec = pkg_parse_ffi_grant_value(rhs)
-                if str.len(spec.libs_csv) > 0 {
-                    let parts = str.split(spec.libs_csv, ",")
-                    var k: i64 = 0
-                    while k < parts.len() {
-                        let lb_nm = str.trim(parts.get(k))
-                        if str.len(lb_nm) > 0 { trusted_libs.push(lb_nm) }
-                        k += 1
-                    }
-                }
-                return FFI_POL_TRUSTED_NATIVE
-            }
+    let ast = pkg_ast_load(pkg_root)
+    if !ast.ok { return FFI_POL_UNSPECIFIED }
+    let f = pkg_ast_field(ast, ast.root, "ffi")
+    if f < 0 { return FFI_POL_UNSPECIFIED }
+    let spec = pkg_ast_ffi_spec(ast, f)
+    if str.eq(spec.tier, "Deny") { return FFI_POL_DENY }
+    if str.eq(spec.tier, "SandboxWasm") { return FFI_POL_SANDBOX_WASM }
+    if str.len(spec.libs_csv) > 0 {
+        let parts = str.split(spec.libs_csv, ",")
+        var k: i64 = 0
+        while k < parts.len() {
+            let lb_nm = str.trim(parts.get(k))
+            if str.len(lb_nm) > 0 { trusted_libs.push(lb_nm) }
+            k += 1
         }
-        i += 1
     }
-    FFI_POL_UNSPECIFIED
+    FFI_POL_TRUSTED_NATIVE
 }
 
 /// Reads per-dependency capability & FFI grants (`Dep { ..., caps: [...], ffi: ... }`).
@@ -431,51 +1033,28 @@ pub fn pkg_read_dep_grants(
     pkg_root: str, mut aliases: StrVec, mut caps_csv: StrVec,
     mut ffi_tiers: StrVec, mut ffi_libs_csv: StrVec,
 ) with fs.Read {
-    if str.len(pkg_root) == 0 { return }
-    let mpath = fs.path_join(pkg_root, "package.grace")
-    if !fs.is_file(mpath) { return }
-    var ent_aliases = StrVec.with_capacity(8)
-    var ent_bodies = StrVec.with_capacity(8)
-    pkg_read_dep_entries(fs.read_text(mpath), mut ent_aliases, mut ent_bodies)
-    var ei: i64 = 0
-    while ei < ent_aliases.len() {
-        let al = ent_aliases.get(ei)
-        let body = ent_bodies.get(ei)
+    let ast = pkg_ast_load(pkg_root)
+    let deps = pkg_ast_field(ast, ast.root, "deps")
+    if pkg_ast_kind(ast, deps) != PKG_AST_STRUCT { return }
+    let cnt = pkg_ast_clen(ast, deps)
+    var i: i64 = 0
+    while i + 1 < cnt {
+        let al = pkg_ast_text(ast, pkg_ast_child(ast, deps, i))
+        let body = pkg_ast_child(ast, deps, i + 1)
         // `*` means `Dep.caps` was not declared (backward compatible: no
         // dep-specific capability restriction); any explicit `caps: [...]`
         // (including `[]`) produces a comma list enforced by the checker.
         var cstr = "*"
-        let cp = str.find(body, "caps:")
-        if cp >= 0 {
-            cstr = ""
-            let lb = str.find_from(body, "[", cp)
-            let rb = if lb >= 0 { str.find_from(body, "]", lb) } else { -1 }
-            if lb >= 0 && rb > lb {
-                let parts = str.split(str.slice(body, lb + 1, rb), ",")
-                var k: i64 = 0
-                while k < parts.len() {
-                    let tok = pkg_normalize_cap(parts.get(k))
-                    if str.len(tok) > 0 {
-                        if str.len(cstr) > 0 { cstr = str.concat(cstr, ",") }
-                        cstr = str.concat(cstr, tok)
-                    }
-                    k += 1
-                }
-            }
-        }
-        var fstr = "Deny"
-        var flibs = ""
-        let fp = str.find(body, "ffi:")
-        if fp >= 0 {
-            let spec = pkg_parse_ffi_grant_value(str.slice(body, fp + 4, str.len(body)))
-            fstr = spec.tier
-            flibs = spec.libs_csv
-        }
+        let c = pkg_ast_field(ast, body, "caps")
+        if c >= 0 { cstr = pkg_ast_caps_csv(ast, c) }
+        var spec = FfiGrantSpec { tier: "Deny", libs_csv: "" }
+        let f = pkg_ast_field(ast, body, "ffi")
+        if f >= 0 { spec = pkg_ast_ffi_spec(ast, f) }
         aliases.push(al)
         caps_csv.push(cstr)
-        ffi_tiers.push(fstr)
-        ffi_libs_csv.push(flibs)
-        ei += 1
+        ffi_tiers.push(spec.tier)
+        ffi_libs_csv.push(spec.libs_csv)
+        i += 2
     }
 }
 
@@ -487,141 +1066,28 @@ pub fn pkg_read_grants(
     pkg_root: str, mut via_csv: StrVec, mut caps_csv: StrVec,
     mut ffi_tiers: StrVec, mut ffi_libs_csv: StrVec,
 ) with fs.Read {
-    if str.len(pkg_root) == 0 { return }
-    let mpath = fs.path_join(pkg_root, "package.grace")
-    if !fs.is_file(mpath) { return }
-    let lines = pkg_manifest_lines(fs.read_text(mpath))
-    var skip_brace: i64 = 0
-    var in_grants = false
-    var bdepth: i64 = 0
-    var gbuf = StringBuilder.with_capacity(256)
-    var li: i64 = 0
-    while li < lines.len() {
-        let tr = lines.get(li)
-        if skip_brace > 0 {
-            skip_brace += pkg_delim_delta(tr, 123, 125)
-            if skip_brace < 0 { skip_brace = 0 }
-            li += 1
-            continue
-        }
-        if !in_grants {
-            if str.starts_with(tr, "deps:") || str.starts_with(tr, "test_deps:") {
-                let d = pkg_delim_delta(tr, 123, 125)
-                if d > 0 { skip_brace = d }
-                li += 1
-                continue
-            }
-            if str.starts_with(tr, "grants:") {
-                let lb = str.find(tr, "[")
-                if lb >= 0 {
-                    let rest = str.slice(tr, lb, str.len(tr))
-                    gbuf.push_str(rest)
-                    gbuf.push_byte(10)
-                    bdepth = pkg_delim_delta(rest, 91, 93)
-                    if bdepth > 0 { in_grants = true }
-                    else { break }
-                }
-            }
-        } else {
-            gbuf.push_str(tr)
-            gbuf.push_byte(10)
-            bdepth += pkg_delim_delta(tr, 91, 93)
-            if bdepth <= 0 { break }
-        }
-        li += 1
-    }
-    let text = gbuf.finish()
-    let n = str.len(text)
-    if n == 0 { return }
-    let lb = str.find(text, "[")
-    if lb < 0 { return }
-    var gend: i64 = n
-    var bd: i64 = 0
-    var in_s = false
-    var k: i64 = lb
-    while k < n {
-        let bc = str.byte_at(text, k)
-        if in_s {
-            if bc == 92 && k + 1 < n { k += 2; continue }
-            if bc == 34 { in_s = false }
-        } else {
-            if bc == 34 { in_s = true }
-            else if bc == 91 { bd += 1 }
-            else if bc == 93 {
-                bd -= 1
-                if bd == 0 { gend = k; break }
-            }
-        }
-        k += 1
-    }
-    var i = lb + 1
-    while i < gend {
-        let gp = str.find_from(text, "Grant", i)
-        if gp < 0 || gp >= gend { break }
-        let obl = str.find_from(text, "{", gp)
-        if obl < 0 || obl > gend { i = gend + 1; continue }
-        let cbr = pkg_find_matching_brace(text, obl)
-        if cbr < 0 || cbr > gend { i = gend + 1; continue }
-        let body = str.slice(text, obl + 1, cbr)
-
-        var via = ""
-        let vp = str.find(body, "via:")
-        if vp >= 0 {
-            let vlb = str.find_from(body, "[", vp)
-            let vrb = if vlb >= 0 { str.find_from(body, "]", vlb) } else { -1 }
-            if vlb >= 0 && vrb > vlb {
-                let vc = str.slice(body, vlb + 1, vrb)
-                var q: i64 = 0
-                while q < str.len(vc) {
-                    let q1 = str.find_from(vc, "\"", q)
-                    if q1 < 0 { break }
-                    let q2 = str.find_from(vc, "\"", q1 + 1)
-                    if q2 < 0 { break }
-                    let seg = str.trim(str.slice(vc, q1 + 1, q2))
-                    if str.len(seg) > 0 {
-                        if str.len(via) > 0 { via = str.concat(via, "/") }
-                        via = str.concat(via, seg)
-                    }
-                    q = q2 + 1
-                }
-            }
-        }
-
-        var cstr = ""
-        let cp = str.find(body, "caps:")
-        if cp >= 0 {
-            let clb = str.find_from(body, "[", cp)
-            let crb = if clb >= 0 { str.find_from(body, "]", clb) } else { -1 }
-            if clb >= 0 && crb > clb {
-                let parts = str.split(str.slice(body, clb + 1, crb), ",")
-                var ck: i64 = 0
-                while ck < parts.len() {
-                    let tok = pkg_normalize_cap(parts.get(ck))
-                    if str.len(tok) > 0 {
-                        if str.len(cstr) > 0 { cstr = str.concat(cstr, ",") }
-                        cstr = str.concat(cstr, tok)
-                    }
-                    ck += 1
-                }
-            }
-        }
-
-        var fstr = "Deny"
-        var flibs = ""
-        let fp = str.find(body, "ffi:")
-        if fp >= 0 {
-            let spec = pkg_parse_ffi_grant_value(str.slice(body, fp + 4, str.len(body)))
-            fstr = spec.tier
-            flibs = spec.libs_csv
-        }
-
+    let ast = pkg_ast_load(pkg_root)
+    let grants = pkg_ast_field(ast, ast.root, "grants")
+    if pkg_ast_kind(ast, grants) != PKG_AST_ARRAY { return }
+    let cnt = pkg_ast_clen(ast, grants)
+    var i: i64 = 0
+    while i < cnt {
+        let body = pkg_ast_child(ast, grants, i)
+        if pkg_ast_kind(ast, body) != PKG_AST_STRUCT { i += 1; continue }
+        let via_node = pkg_ast_field(ast, body, "via")
+        let via = pkg_ast_strings_csv(ast, via_node, "/")
+        let c = pkg_ast_field(ast, body, "caps")
+        let cstr = pkg_ast_caps_csv(ast, c)
+        var spec = FfiGrantSpec { tier: "Deny", libs_csv: "" }
+        let f = pkg_ast_field(ast, body, "ffi")
+        if f >= 0 { spec = pkg_ast_ffi_spec(ast, f) }
         if str.len(via) > 0 {
             via_csv.push(via)
             caps_csv.push(cstr)
-            ffi_tiers.push(fstr)
-            ffi_libs_csv.push(flibs)
+            ffi_tiers.push(spec.tier)
+            ffi_libs_csv.push(spec.libs_csv)
         }
-        i = cbr + 1
+        i += 1
     }
 }
 
@@ -670,57 +1136,17 @@ fn pkg_sanitize_alias(raw: str) -> str {
 }
 
 pub fn pkg_read_entry(pkg_root: str) -> str with fs.Read {
-    let mpath = fs.path_join(pkg_root, "package.grace")
-    if !fs.is_file(mpath) { return "" }
-    let lines = pkg_top_level_lines(fs.read_text(mpath))
-    var i: i64 = 0
-    while i < lines.len() {
-        let e = pkg_extract_quoted_field(lines.get(i), "entry")
-        if str.len(e) > 0 { return e }
-        i += 1
-    }
+    let ast = pkg_ast_load(pkg_root)
+    let e = pkg_ast_field(ast, ast.root, "entry")
+    if pkg_ast_kind(ast, e) == PKG_AST_STR { return pkg_ast_text(ast, e) }
     ""
 }
 
 /// Parses top-level `libs: ["wayland-client", "m"]` from `<pkg_root>/package.grace`.
 pub fn pkg_read_libs(pkg_root: str) -> StrVec with fs.Read {
     var out = StrVec.new()
-    if str.len(pkg_root) == 0 { return out }
-    let mpath = fs.path_join(pkg_root, "package.grace")
-    if !fs.is_file(mpath) { return out }
-    let lines = pkg_top_level_lines(fs.read_text(mpath))
-    var in_libs = false
-    var i: i64 = 0
-    while i < lines.len() {
-        let tr = lines.get(i)
-        var scan = ""
-        if !in_libs && str.starts_with(tr, "libs:") {
-            let lb = str.find(tr, "[")
-            if lb >= 0 {
-                scan = str.slice(tr, lb + 1, str.len(tr))
-                in_libs = true
-            }
-        } else if in_libs {
-            scan = tr
-        }
-        if in_libs && str.len(scan) > 0 {
-            let rb = str.find(scan, "]")
-            let chunk = if rb >= 0 { str.slice(scan, 0, rb) } else { scan }
-            var pos: i64 = 0
-            let clen = str.len(chunk)
-            while pos < clen {
-                let q1 = str.find_from(chunk, "\"", pos)
-                if q1 < 0 { break }
-                let q2 = str.find_from(chunk, "\"", q1 + 1)
-                if q2 < 0 { break }
-                let name = str.slice(chunk, q1 + 1, q2)
-                if str.len(name) > 0 { out.push(name) }
-                pos = q2 + 1
-            }
-            if rb >= 0 { in_libs = false }
-        }
-        i += 1
-    }
+    let ast = pkg_ast_load(pkg_root)
+    pkg_ast_strings(ast, pkg_ast_field(ast, ast.root, "libs"), mut out)
     out
 }
 
@@ -755,44 +1181,13 @@ fn pkg_parse_cap_chunk(chunk: str, mut out: StrVec) {
 /// Parses top-level `caps: [...]` and `test_caps: [...]` from `<pkg_root>/package.grace`.
 /// Returns `true` iff the manifest explicitly declares a `caps:` list.
 pub fn pkg_read_caps(pkg_root: str, mut out_caps: StrVec, mut out_test_caps: StrVec) -> bool with fs.Read {
-    if str.len(pkg_root) == 0 { return false }
-    let mpath = fs.path_join(pkg_root, "package.grace")
-    if !fs.is_file(mpath) { return false }
-    let lines = pkg_top_level_lines(fs.read_text(mpath))
-    var has_caps = false
-    var mode: i64 = 0 // 0=none, 1=caps, 2=test_caps
-    var li: i64 = 0
-    while li < lines.len() {
-        let tr = lines.get(li)
-        var scan = ""
-        if mode == 0 && str.starts_with(tr, "caps:") {
-            let lb = str.find(tr, "[")
-            if lb >= 0 {
-                has_caps = true
-                scan = str.slice(tr, lb + 1, str.len(tr))
-                mode = 1
-            }
-        } else if mode == 0 && str.starts_with(tr, "test_caps:") {
-            let lb = str.find(tr, "[")
-            if lb >= 0 {
-                scan = str.slice(tr, lb + 1, str.len(tr))
-                mode = 2
-            }
-        } else if mode != 0 {
-            scan = tr
-        }
-        if mode != 0 {
-            let rb = str.find(scan, "]")
-            let chunk = if rb >= 0 { str.slice(scan, 0, rb) } else { scan }
-            if str.len(chunk) > 0 {
-                if mode == 1 { pkg_parse_cap_chunk(chunk, mut out_caps) }
-                else { pkg_parse_cap_chunk(chunk, mut out_test_caps) }
-            }
-            if rb >= 0 { mode = 0 }
-        }
-        li += 1
-    }
-    has_caps
+    let ast = pkg_ast_load(pkg_root)
+    var caps = pkg_ast_field(ast, ast.root, "caps")
+    if caps < 0 { caps = pkg_ast_field(ast, ast.root, "capabilities") }
+    let tcaps = pkg_ast_field(ast, ast.root, "test_caps")
+    pkg_ast_caps(ast, caps, mut out_caps)
+    pkg_ast_caps(ast, tcaps, mut out_test_caps)
+    caps >= 0
 }
 
 pub fn pkg_resolve_default_entry(cwd: str) -> str with fs.Read {
@@ -821,48 +1216,45 @@ pub fn pkg_read_deps(
     mut specs: StrVec,
     mut refs: StrVec
 ) with fs.Read {
-    let mpath = fs.path_join(pkg_root, "package.grace")
-    if !fs.is_file(mpath) { return }
-    var ent_aliases = StrVec.with_capacity(8)
-    var ent_bodies = StrVec.with_capacity(8)
-    pkg_read_dep_entries(fs.read_text(mpath), mut ent_aliases, mut ent_bodies)
-    var ei: i64 = 0
-    while ei < ent_aliases.len() {
-        let alias = ent_aliases.get(ei)
-        let body = ent_bodies.get(ei)
-
-        if str.find(body, ".Std") >= 0 {
+    let ast = pkg_ast_load(pkg_root)
+    let deps = pkg_ast_field(ast, ast.root, "deps")
+    if pkg_ast_kind(ast, deps) != PKG_AST_STRUCT { return }
+    let cnt = pkg_ast_clen(ast, deps)
+    var i: i64 = 0
+    while i + 1 < cnt {
+        let alias = pkg_ast_text(ast, pkg_ast_child(ast, deps, i))
+        let body = pkg_ast_child(ast, deps, i + 1)
+        let src = pkg_ast_field(ast, body, "source")
+        let is_std = str.eq(pkg_ast_enum_short(pkg_ast_text(ast, src)), "Std")
+        let path = pkg_ast_text(ast, pkg_ast_field(ast, body, "path"))
+        let gh = pkg_ast_text(ast, pkg_ast_field(ast, body, "github"))
+        let git = pkg_ast_text(ast, pkg_ast_field(ast, body, "git"))
+        if is_std {
             aliases.push(alias)
             kinds.push("std")
             specs.push("")
             refs.push("")
-            ei += 1
-            continue
-        }
-        let pval = pkg_extract_quoted_field(body, "path")
-        if str.len(pval) > 0 {
+        } else if str.len(path) > 0 {
             aliases.push(alias)
             kinds.push("path")
-            specs.push(pval)
+            specs.push(path)
             refs.push("")
-            ei += 1
-            continue
+        } else {
+            var gurl = git
+            if str.len(gh) > 0 && str.len(gurl) == 0 {
+                gurl = str.concat("https://github.com/", str.concat(gh, ".git"))
+            }
+            if str.len(gurl) > 0 {
+                var gref = pkg_ast_text(ast, pkg_ast_field(ast, body, "rev"))
+                if str.len(gref) == 0 { gref = pkg_ast_text(ast, pkg_ast_field(ast, body, "tag")) }
+                if str.len(gref) == 0 { gref = pkg_ast_text(ast, pkg_ast_field(ast, body, "branch")) }
+                aliases.push(alias)
+                kinds.push("git")
+                specs.push(gurl)
+                refs.push(gref)
+            }
         }
-        let gh = pkg_extract_quoted_field(body, "github")
-        var gurl = pkg_extract_quoted_field(body, "git")
-        if str.len(gh) > 0 && str.len(gurl) == 0 {
-            gurl = str.concat("https://github.com/", str.concat(gh, ".git"))
-        }
-        if str.len(gurl) > 0 {
-            var gref = pkg_extract_quoted_field(body, "rev")
-            if str.len(gref) == 0 { gref = pkg_extract_quoted_field(body, "tag") }
-            if str.len(gref) == 0 { gref = pkg_extract_quoted_field(body, "branch") }
-            aliases.push(alias)
-            kinds.push("git")
-            specs.push(gurl)
-            refs.push(gref)
-        }
-        ei += 1
+        i += 2
     }
 }
 
