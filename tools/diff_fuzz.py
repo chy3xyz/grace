@@ -13,6 +13,7 @@ Also includes:
   - Automatic AST delta shrinking (--shrink) for minimal reproducers
   - Parallel execution via ProcessPoolExecutor (--jobs)
   - Failure artifact saving (--save-failures DIR)
+  - Static prover fuzzing (--proofs, see proof_fuzz.py)
   - Regression seed replay (--regression-seeds)
   - Cryptographic & hash differential audit (--crypto-audit) verifying
     std.crypto, std.crypto_pure, and std.hash against Python hashlib/hmac/RFC
@@ -3234,6 +3235,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--shrink", action="store_true", help="Automatically shrink failing ASTs to minimal reproducers")
     ap.add_argument("--save-failures", metavar="DIR", default=None, help="Directory to save failing .grace + diff files")
     ap.add_argument("--crypto-audit", action="store_true", help="Audit std.crypto/std.crypto_pure/std.hash against Python oracles (0..4096B)")
+    ap.add_argument("--proofs", action="store_true", help="Fuzz the static prover instead (proof_fuzz.py): kept checks vs removed checks")
     ap.add_argument("--regression-seeds", action="store_true", help="Run built-in regression seeds")
     ap.add_argument("--verbose", "-v", action="store_true", help="Print per-case status")
     args = ap.parse_args(argv)
@@ -3242,6 +3244,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not os.path.isfile(grace_bin):
         print(f"error: Grace binary not found at {grace_bin} (run `sh bootstrap/build.sh` first)", file=sys.stderr)
         return 2
+
+    if args.proofs:
+        import proof_fuzz
+        sub = ["--grace", grace_bin, "--count", str(args.count), "--seed", str(args.seed), "--jobs", str(args.jobs)]
+        if args.save_failures:
+            sub += ["--save-failures", args.save_failures]
+        return proof_fuzz.main(sub)
 
     if args.crypto_audit:
         return run_crypto_audit(grace_bin, args.seed, args.save_failures)

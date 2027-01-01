@@ -1062,9 +1062,6 @@ impl HnswIndex {
             u64_max_heap_push(mut res, ep_key)
             var worst_key: i64 = 0x7FFFFFFF00000000
             if ef <= 1 { worst_key = ep_key }
-            let v_len = vt.len()
-            let u_len = unvis.len()
-            let l0_len = l0.len()
 
             while cands.len() > 0 {
                 let cur_key = cands[0]
@@ -1072,6 +1069,9 @@ impl HnswIndex {
                 if cur_key > worst_key {
                     break
                 }
+                let v_len = vt.len()
+                let u_len = unvis.len()
+                let l0_len = l0.len()
                 if cands.len() > 0 {
                     hint.prefetch_vec_u32(l0, (cands[0] & 0xFFFFFFFF) * l0_stride)
                 }

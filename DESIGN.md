@@ -359,20 +359,20 @@ Every collection operation obeys one predictable matrix—no traps, no ratchet f
 
 Blood's `compiler/prove` proved that a fast, deterministic, pure abstract interpreter on IR is hugely valuable—but stopped short: `requires`/`ensures` stayed runtime-only, traits/services couldn't carry contracts, and relational facts like `at + k <= len` failed to verify.
 
-Grace upgrades the verifier to a **Fast Relational Octagon / Difference-Bound Matrix (DBM) + Congruence Domain** (pure Grace, zero external SMT, O(k²) over tracked integer variables per basic block, typically <0.5 ms per function):
+Grace upgrades the verifier to a **fast relational domain: intervals plus Difference-Bound (DBM) edges over value numbers** (pure Grace, zero external SMT; loop invariants are guessed and then checked, and proofs are per value, so names and shadowing play no part):
 
 1. **Statically Checked Contracts (`requires` / `ensures`):**
    ```grace
    pub fn read_u32_le(buf: [u8], at: usize) -> u32
-       requires at + 4 <= buf.len()
+       requires buf.len() >= 4 && at <= buf.len() - 4
    {
-       // Proven statically by DBM: at <= at + 4 <= buf.len()
-       // Emits ZERO bounds checks and ZERO overflow checks!
+       // Proven statically: at + 4 <= buf.len(), and at + 4 cannot wrap.
+       // (`requires at + 4 <= buf.len()` would not do: `at + 4` itself may wrap.)
        u32.from_le_bytes(buf[at..at + 4])
    }
    ```
    - Callers must satisfy `requires` statically (either via surrounding `if`/`while` guards, prior contracts, or a refined type like `Index[buf]`).
-   - Need a dynamic check at an untrusted boundary? Write `check at + 4 <= buf.len() else throw .Truncated` — which both checks at runtime AND introduces the proven relational fact for the rest of the block!
+   - Need a dynamic check at an untrusted boundary? Write `check at <= buf.len() - 4 else throw .Truncated` — which both checks at runtime AND introduces the proven relational fact for the rest of the block!
    - Contracts work on **`trait` and `effect` methods** (implementations may weaken `requires` and strengthen `ensures`—true Liskov behavioral subtyping!).
 2. **Statically Verified Refined Types:**
    ```grace
@@ -385,9 +385,11 @@ Grace upgrades the verifier to a **Fast Relational Octagon / Difference-Bound Ma
    - Internal stdlib buffer mutations (like `str.clear()` or `Vec.push()`) mutate only exclusively owned local memory (`mut self`), NEVER leaking raw runtime non-determinism into caller effect sets—making Blood's `str.clear()` purity-taint bug impossible by construction.
 
 > **v0.5.5 Status (Pillar 5):**
-> - **Implemented:** Octagon/DBM bounds and div-by-zero elision, `requires`, `ensures` (with implicit `result` binding, e.g. `ensures result > 0`), `check cond else ...`, and inline refined types **`{ v: T | pred }`** (see [docs/verification.md](docs/verification.md)).
+> - **Implemented:** Relational bounds and div-by-zero elision ([compiler/relprove.grace](compiler/relprove.grace)) with interprocedural resize analysis, `--verify-proofs` and `tools/proof_fuzz.py` to test the prover itself, `requires`, including on `trait` and `effect` methods, `ensures` (with implicit `result` binding, e.g. `ensures result > 0`), `check cond else ...`, and inline refined types **`{ v: T | pred }`** (see [docs/verification.md](docs/verification.md)).
+> - **Implemented:** `grace opt-check` ([compiler/opt_check.grace](compiler/opt_check.grace)), differential testing of the optimizer on the user’s own functions (`-O0` against `--release`, generated arguments, sandboxed; Linux). See [docs/guide-build.md](docs/guide-build.md).
+> - **Proposed (post-v0.5):** per-pass translation validation, which would prove rather than test that an optimizer pass kept a function’s meaning.
 > - **3-valued hybrid enforcement (intentional v0.5.5 model):** Statically proved violations are compile errors (`precondition_violated`, `postcondition_violated`, `refinement_violated`); proved valid checks are elided; statically **unknown** cases fail closed to runtime traps (`precondition_failed`, `refinement_failed`) instead of rejecting all dynamic values at compile time.
-> - **Proposed (post-v0.5):** `type Percent = u8 where self <= 100` alias syntax and `requires`/`ensures` contracts on `trait` and `effect` methods.
+> - **Proposed (post-v0.5):** `type Percent = u8 where self <= 100` alias syntax, overflow-check elision, octagonal and congruence facts, and behavioral-subtyping rules for overriding contracts.
 
 ---
 
@@ -489,7 +491,7 @@ Grace keeps Blood's definition-level query engine (`Stage<R>` + cryptographic BL
                 ├─▶ Supercompiler (`--supercompile`, Linux x86-64 pure closed-program residual ELF)
                 └─▶ Wasm Backends (`--target web` MIR->Wasm32 + SIMD128 + return_call + SSR/RPC; `--target wasm32` standalone)
   ```
-- **Tooling Built In (v0.5.5):** `grace new [--lib|--workspace]`, `grace add` / `install` / `remove` / `pkg <add|install|remove|list|lock|update|why>`, `grace check`, `grace test [-k SUBSTR] [--seed N] [--replay TOKEN]` (native test runner; `std.prop` deterministic shrinking + `std.verify` BFS model checker), `grace run`, `grace build [--emit exe|shared|cdylib|wasm|component|mir|staticlib]` (including direct static `.o`/`.obj`/`.a`/`.lib` object/archive linking across Linux/Android ELF x64 & ARM64, macOS/iOS Mach-O ARM64 & x64, and Windows PE x64 & ARM64 with `{target}` path substitution, plus Linux x86-64 `ET_DYN` `.so` emission), `grace bench [-n N|--iters N]`, `grace profile`, `grace web build|dev`, `grace doc`, `grace fmt`, `grace lint [--fix]`, `grace audit`, `grace repl`, `grace lsp`.
+- **Tooling Built In (v0.5.5):** `grace new [--lib|--workspace]`, `grace add` / `install` / `remove` / `pkg <add|install|remove|list|lock|update|why>`, `grace check`, `grace test [-k SUBSTR] [--seed N] [--replay TOKEN]` (native test runner; `std.prop` deterministic shrinking + `std.verify` BFS model checker), `grace run`, `grace build [--emit exe|shared|cdylib|wasm|component|mir|staticlib]` (including direct static `.o`/`.obj`/`.a`/`.lib` object/archive linking across Linux/Android ELF x64 & ARM64, macOS/iOS Mach-O ARM64 & x64, and Windows PE x64 & ARM64 with `{target}` path substitution, plus Linux x86-64 `ET_DYN` `.so` emission), `grace opt-check`, `grace bench [-n N|--iters N]`, `grace profile`, `grace web build|dev`, `grace doc`, `grace fmt`, `grace lint [--fix]`, `grace audit`, `grace repl`, `grace lsp`.
 
 > **v0.5.5 Status (Pillar 8):**
 > - **Implemented:** **`@derive(Eq, Clone, Debug, Default, Json, Ord, Hash, Display, Pack, SoA, Abi.C)`** (`SoA` generates `<Name>SoA` columnar structs), **post-monomorphization generic `comptime for Type.fields(T)` reflection** (`val.(field)`, `comptime if`), **`@budget(max_steps: N, max_allocs: M)`** bounded execution, typed `const`/`comptime` evaluation, `include_str("path")` / `include_bytes("path")`, **user-defined `@tag_literal("tag")`** plus compile-time **`.rodata` regex bytecode NFA/DFA** (`re"...".is_match(s)`) and `sql"..."` static validation, unified `html { ... }` / `ui { ... }` View DSL, `--supercompile`, parallel self-hosted native compiler, **Wasm Component Model (`--emit component` with embedded WIT interface)**, **definition-level signature-firewalled BLAKE3 incremental cache (`compiler/incr_cache.grace` with reaching-test selection)** alongside whole-program caches (`.gfast`, `.gcheck`, `.gexe`), and built-in `grace bench` / `grace profile` / `grace lint --fix`.
@@ -513,7 +515,7 @@ Grace keeps Blood's definition-level query engine (`Stage<R>` + cryptographic BL
 | Closures | `\|x\| x * 2`, `move \|\| { ... }`, `xs.filter { x => x > 0 }` | Pipe, moving (`move`), and brace closures; `cannot_mutate_captured_var` prevents lost writes |
 | Effects & Handlers | `effect Yield[T] { ctl fn yield(v: T) }`, `with H1, H2 { ... }`, `resume(v)`, `[T, effect e]` | `sync`, `abort`, one-shot `ctl`/`resume`, effect polymorphism, `throws E1 \| E2`, `try`, `??`, attenuated handlers |
 | Checked resource scope | `use f = File.open(p)?`, `use f = res on_close { e => ... }`, `for take x in v` | LIFO checked `.close()` cleanup + conditional-`Drop` linearity in `Vec[Must]`/`Option[Must]` |
-| Static contracts & refinements | `requires at + 4 <= buf.len()`, `ensures result > 0`, `{ v: i64 \| v > 0 }` | DBM-verified (3-valued hybrid); `ensures { r => ... }` & `type T = U where ...` post-v0.5 |
+| Static contracts & refinements | `requires at <= buf.len() - 4`, `ensures result > 0`, `{ v: i64 \| v > 0 }` | DBM-verified (3-valued hybrid); `ensures { r => ... }` & `type T = U where ...` post-v0.5 |
 | Guaranteed tail call | `become eval_step(mut vm, next_pc)` | See [tail-call support by target](docs/systems.md) |
 | Modules & imports | `use std.fs`, `use http.{Client, Request}`, `use mod.*` | File = module, `workspace.grace`, manifest-aliased packages |
 | Two-tier FFI & View DSL *(v0.5.5)* | `extern (sandbox: wasm)`, `extern (trusted: native)`, `extern "C"`, `std.ffi`, `html { ... }`, `ui { ... }` | Sandboxed Wasm SFI + direct C ABI + compile-time HTML/UI views |
@@ -562,7 +564,7 @@ Grace is **self-hosted** (`0.5.5`) with its compiler, native runtime, and standa
   - **v0.5.4 Patch Highlights:** Bounded `fs.read_head(path, max_bytes)` prefix reads, `Sqlite.open_snapshot(path)` point-in-time read-only snapshots, faster SQLite B-tree loading, in-place incremental B-tree patching for SQLite `INSERT` commits, deferred WAL publication fsync under `synchronous=NORMAL`, serialized concurrent `PRAGMA journal_mode=WAL` transitions, a fix for plain structs dangling when passed to calls, used as method receivers, or returned from `match` arms, element type checking when indexing `Vec[T]` struct fields, and working heading anchors on the site's spec pages.
   - **v0.5.3 Patch Highlights:** Compile-time `include_bytes("path")` binary embedding, 1..16B C ABI by-value integer struct passing/returning on x86-64 and ARM64, direct ELF-64 `.o`/`.a` static linking and `--emit shared` (`.so`) on Linux x86-64, new `std.term` and `std.sandbox` modules plus extended `std.fs`/`std.sys` process APIs, HTTP body bytes/limits/decompression, SSE helpers, `std.net` private IP checks, SQLite pragmas and `:memory:` WAL mode, `Bytes.pop`, flat `Vec` struct/bool layout inference, cross-module nested generic resolution, user struct/enum shadowing of stdlib handle names, Linux ARM64 varargs & Darwin/Windows env/proc capability fixes, and local cross-build release packaging ([RELEASING.md](RELEASING.md)).
   - **v0.5.1–v0.5.2 Patch Highlights:** ARM64 `MOP_CPUID` leaf-0 zeroing, Apple ARM64 C variadic stack ABI, Darwin `.so.N` -> `.dylib` normalization, bounded blanket trait impl resolution (`impl[T: Bound] Trait for T`), kernel-enforced POSIX `openat(..., O_NOFOLLOW)` `fs.dir`/`DirCap`, advisory `fs.lock_file`/`unlock_file` and POSIX `sys.kill`, `grace.lock` v2 SHA-256 content digests with `grace pkg verify`, `grace audit --strict-ffi`, `grace test --filter` + `// @platform(...)` gates, `bootstrap/SHA256SUMS` seed verification, `.github/workflows/ci.yml`, flat-tape `JsonDoc` cursors, `Regex` literal-alt fast path & `find_all_ends`, `BigInt` divide-and-conquer `to_str`, and large-cache allocator reuse.
-  - **Foundation from v0.4.x:** Self-hosted MIR optimizer, direct x86-64 & ARM64 codegen, direct ELF/Mach-O/PE linkers (Linux, macOS, Windows, iOS/iOS-sim ARM64, Android ARM64 PIE), `--target web` (SIMD128, `return_call`, SSR/RPC), `--supercompile`, Octagon/DBM static verifier, `std.sync`/`std.thread`, `std.prop`/`std.verify`, `std.sqlite`, `std.postgres`, `std.http`/`h2`/`tls`/`ws`, `std.ui`, `std.ann`/`gguf`.
+  - **Foundation from v0.4.x:** Self-hosted MIR optimizer, direct x86-64 & ARM64 codegen, direct ELF/Mach-O/PE linkers (Linux, macOS, Windows, iOS/iOS-sim ARM64, Android ARM64 PIE), `--target web` (SIMD128, `return_call`, SSR/RPC), `--supercompile`, relational (DBM) static verifier, `std.sync`/`std.thread`, `std.prop`/`std.verify`, `std.sqlite`, `std.postgres`, `std.http`/`h2`/`tls`/`ws`, `std.ui`, `std.ann`/`gguf`.
 - **Post-v0.5 Exploration (explicitly diagnosed, never silently degraded):** Folder-as-module & package-private defaults, stackless state-machine `ctl` lowering for Wasm32, `i128`/`u128`/`f16` scalar types (`error[post_v05_scalar_type]`), const generics (`Simd[T, const N]`, `error[post_v05_const_generics]`), associated types/consts (`error[post_v05_associated_types]`), `Box[dyn Trait]` owned fat pointers, and `type T = U where ...` alias syntax. Grace's *Zero Silent Cost, Zero Silent Danger* law requires unimplemented syntax to fail closed with an actionable migration hint; `tests/post_v05_diagnostics_tests.grace` enforces this.
 
 #### Post-v0.5 implementation contracts (pending)

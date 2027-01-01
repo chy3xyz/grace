@@ -865,18 +865,18 @@ Every effect operation carries one of three explicit resumption disciplines:
 
 ## 9. Static Relational Verification
 
-Grace embeds a fast, deterministic, pure-Grace **Relational Abstract Interpreter** (Octagon / Difference-Bound Matrix domain + sign/interval + congruence lattice, zero external SMT) directly inside the IR verification gate:
+Grace embeds a fast, deterministic, pure-Grace **Relational Abstract Interpreter** (intervals plus difference bounds `a - b <= k` over value numbers, zero external SMT) in semantic checking ([compiler/relprove.grace](compiler/relprove.grace)). It is the only component that may remove a bounds, division or contract check:
 
 1. **Static Preconditions & Postconditions:**
-   - `requires P` on a function, trait method, or effect operation is **proved statically at every call site** (compile error if unproved).
-   - `ensures { r => Q }` is proved on every non-throwing return path and exposed to callers as a known fact.
+   - `requires P` on a function, trait method, or effect operation is checked statically at every call site: a proved violation is a compile error, a proved success removes the check, and anything else is checked at run time.
+   - `ensures Q` (over `result`) is proved on every non-throwing return path or checked at run time; either way callers may rely on it.
    - `check cond else throw Err` performs a runtime check at untrusted boundaries and injects `cond` as a proven relational fact for the remainder of the block.
 2. **Relational Invariants Discharged Automatically (Zero Runtime Cost):**
-   - `at <= end && end <= buf.len()` -> `buf[at..end]` emits zero bounds checks.
-   - `at + k <= buf.len()` -> `at + k` emits zero overflow checks and `buf[at..at + k]` emits zero bounds checks.
-   - `while len - at >= 4` (with `at <= len`) -> `len - at` emits zero underflow checks.
-   - `x != 0` -> `a / x` and `a % x` emit zero division-by-zero checks.
-   - `a <= b && b <= c` -> transitivity proved across signed and unsigned widths.
+   - `0 <= a && a <= b && b < v.len()` -> `v[a]` and `v[b]` emit zero bounds checks (transitivity, across signed and unsigned widths).
+   - `0 <= at && at <= buf.len() - k` -> `buf[at]` .. `buf[at + k - 1]` emit zero bounds checks. The form `at + k <= buf.len()` proves nothing, because default arithmetic wraps and `at + k` may overflow.
+   - `v.len() == w.len()`, `mid = lo + (hi - lo) / 2`, `i > 0` -> `v[i - 1]`, and loop invariants such as `lo <= hi` are found without annotations.
+   - `x != 0`, or `x < y` for the divisor `y - x` -> division and remainder emit zero division-by-zero checks.
+   - Facts attach to values rather than names, so shadowing cannot transfer them; they are dropped when the value, the container’s length, or any alias of the container may change.
 3. **Refined Types:**
    - `type Percent = u8 where self <= 100`
    - `Percent(n)` requires a static proof that `n <= 100` (compile error otherwise—never a surprise runtime panic!).
@@ -885,9 +885,10 @@ Grace embeds a fast, deterministic, pure-Grace **Relational Abstract Interpreter
    - Functions with `with {}` are mathematically guaranteed pure and deterministic. Internal stdlib memory mutations (`Vec.push`, `str.clear`) operate strictly on uniquely owned `mut self` storage and are verified pure—never leaking host non-determinism into caller test cacheability.
 
 > **v0.5.5 Status (Static Verification):**
-> - **Implemented:** Octagon/DBM bounds and div-by-zero check elision, `requires`, `ensures` (with implicit `result` binding, e.g. `ensures result > 0`), `check cond else ...`, and inline refined types **`{ v: T | pred }`** (see [docs/verification.md](docs/verification.md)).
+> - **Implemented:** Relational (interval + difference-bound) bounds and div-by-zero check elision with interprocedural resize analysis, `--verify-proofs` (keeps proved checks and traps with `proof_violation` if one fails), `requires`, including on `trait` and `effect` methods, `ensures` (with implicit `result` binding, e.g. `ensures result > 0`), `check cond else ...`, and inline refined types **`{ v: T | pred }`** (see [docs/verification.md](docs/verification.md)).
+> - **Implemented:** `grace opt-check` ([compiler/opt_check.grace](compiler/opt_check.grace)) tests the optimizer on the user’s own functions: generated arguments, `-O0` against `--release`, inside a Linux system call filter. It is differential testing, not translation validation. `f64` results may differ between `-O0` and `-O3` only through fused multiply-add.
 > - **3-valued hybrid enforcement (intentional v0.5.5 model):** Statically proved violations are compile errors (`precondition_violated`, `postcondition_violated`, `refinement_violated`); statically proved valid checks are elided; statically **unknown** cases fail closed to runtime traps (`precondition_failed`, `refinement_failed`) rather than rejecting dynamic values at compile time.
-> - **Proposed (post-v0.5):** `type Percent = u8 where self <= 100` alias syntax and behavioral `requires`/`ensures` contracts on `trait` and `effect` methods.
+> - **Proposed (post-v0.5):** `type Percent = u8 where self <= 100` alias syntax, elision of overflow checks under `--checked-arith`, octagonal (`a + b <= k`) and congruence facts, and behavioral-subtyping rules for contracts on overriding methods.
 
 ---
 
@@ -981,7 +982,7 @@ Parallel Lex & Parse ──▶ @derive, @tag_literal & Concrete comptime (`deriv
   ──▶ Generics, Traits & dyn Trait Mono (`mono.grace`)
   ──▶ Post-Mono Generic `comptime for Type.fields(T)` (`derive.grace`)
   ──▶ Algebraic Effects (`sync`/`abort`/`ctl`), Error Unions & MemFs Lowering (`effects_lower.grace`)
-  ──▶ Semantic Type, Provenance, Polonius, Mut-Hole, Effect, FFI Policy & DBM Verifier (`checker.grace`)
+  ──▶ Semantic Type, Provenance, Polonius, Mut-Hole, Effect, FFI Policy (`checker.grace`) & Relational Prover (`relprove.grace`)
   ──▶ Typed MIR Lowering (`mir_lower.grace`, incl. `.rodata` regex bytecode & `@budget`)
   ──▶ MIR Verifier & CFG Ownership Verifier (`mir_own.grace`)
   ──▶ MIR Optimizer (`mir_opt.grace`)
@@ -1003,10 +1004,11 @@ grace install [--help]
 grace remove <ALIAS>
 grace pkg <add|install|remove|list|lock|verify|update|why> [--help]
 grace check [FILE] [--target TARGET]
-grace test <FILE> [-k|--filter SUBSTR] [--seed N] [--replay TOKEN] [--release | --dev | -O1..-O3] [--checked-arith] [-l LIB]
-grace run [FILE] [--target web] [--port N] [--server] [--release|--dev] [--checked-arith] [-l LIB] [-- ARGS...]
+grace test <FILE> [-k|--filter SUBSTR] [--seed N] [--replay TOKEN] [--release | --dev | -O1..-O3] [--checked-arith] [--verify-proofs] [-l LIB]
+grace run [FILE] [--target web] [--port N] [--server] [--release|--dev] [--checked-arith] [--verify-proofs] [-l LIB] [-- ARGS...]
 grace build [FILE] [--dev|--release|-O0..-O3] [--target TARGET] [--emit exe|shared|cdylib|wasm|component|mir|staticlib]
-                   [--emit-mir] [--test-runner] [--supercompile] [--checked-arith] [-l LIB] [--no-ssr] [--server] [-o PATH]
+                   [--emit-mir] [--test-runner] [--supercompile] [--checked-arith] [--verify-proofs] [-l LIB] [--no-ssr] [--server] [-o PATH]
+grace opt-check <FILE>... [-k SUBSTR] [--runs N] [--seed N] [--keep DRIVER]
 grace bench [FILE_OR_DIR] [-k SUBSTR] [-n N | --iters N]
 grace profile <FILE>
 grace web <build|dev> [DIR] [-o OUT] [--port N] [--server] [--help]
@@ -1050,15 +1052,15 @@ pub struct Header {
     pub body_len: usize
 }
 
-// Static relational precondition: zero bounds checks and zero overflow checks emitted!
+// Static relational precondition, written so that it cannot wrap: zero bounds checks emitted!
 pub fn read_u32_be(buf: [u8], at: usize) -> u32
-    requires at + 4 <= buf.len()
+    requires buf.len() >= 4 && at <= buf.len() - 4
 {
     u32.from_be_bytes(buf[at..at + 4])
 }
 
 pub fn read_u16_be(buf: [u8], at: usize) -> u16
-    requires at + 2 <= buf.len()
+    requires buf.len() >= 2 && at <= buf.len() - 2
 {
     u16.from_be_bytes(buf[at..at + 2])
 }
@@ -1066,11 +1068,11 @@ pub fn read_u16_be(buf: [u8], at: usize) -> u16
 pub fn parse_header(buf: [u8]) -> Header throws ParseError {
     check buf.len() >= 12 else throw .Truncated { need: 12, have: buf.len() }
 
-    let magic = read_u32_be(buf, 0)         // proved: 0 + 4 <= 12 <= buf.len()
+    let magic = read_u32_be(buf, 0)         // proved: 0 <= 12 - 4 <= buf.len() - 4
     if magic != 0x4752_4143 { throw .BadMagic(magic) }
 
-    let version = read_u16_be(buf, 4)       // proved: 4 + 2 <= 12
-    let kind = read_u16_be(buf, 6)          // proved: 6 + 2 <= 12
+    let version = read_u16_be(buf, 4)       // proved: 4 <= 12 - 2
+    let kind = read_u16_be(buf, 6)          // proved: 6 <= 12 - 2
     let body_len = usize.from(read_u32_be(buf, 8))
     Header { version, kind, body_len }
 }

@@ -54,6 +54,7 @@ python3 tools/diff_fuzz.py --grace ./build/grace --crypto-audit --seed 42
 | `--mode MODE` | `all` | Generator profile: `all`, `arith`, `narrow`, `unsigned`, `control`, `aggregates`, `opt` |
 | `--shrink` | off | Automatically delta-shrink failing ASTs to minimal reproducers |
 | `--save-failures DIR` | none | Write minimal `.grace` reproducer + `.diff.txt` summary for each failure |
+| `--proofs` | off | Fuzz the static prover instead, same as running `proof_fuzz.py` |
 | `--regression-seeds` | off | Replay curated regression seeds for known compiler bugs |
 | `--crypto-audit` | off | Audit `std.crypto`, `std.crypto_pure`, and `std.hash` against Python oracles on 0..4096B payloads |
 | `-v`, `--verbose` | off | Print per-case PASS/FAIL lines and timings |
@@ -85,9 +86,34 @@ Compiles a Grace audit binary at both `-O0` and `--release` and runs 80 randomiz
 - `CHECKED_ARITH_FALSE_TRAP` / `CHECKED_ARITH_DIVERGENCE` — Overflow-free program trapped or diverged under `--checked-arith`.
 - `COMPILE_FAIL_*` / `RUNTIME_CRASH_*` — Compiler error/ICE or runtime crash/signal (e.g., `SIGSEGV`) under a given build configuration.
 
+## `proof_fuzz.py` — Attacking the Static Prover
+
+The prover ([`compiler/relprove.grace`](../compiler/relprove.grace)) removes bounds, division and contract checks it can show are redundant. A wrong proof removes a check that was needed, so [`proof_fuzz.py`](proof_fuzz.py) tries to provoke one. It generates functions that index containers behind guards that are *almost* right, and disturbs the facts between the guard and the use: shadowed names, early exits, loops that may not run, aliases, `mut` helpers, closures, `defer`, globals, narrow and unsigned integers.
+
+Each program is built twice, with `--verify-proofs` (proved checks stay and trap with `proof_violation`) and as a normal optimized build. A `proof_violation` or a difference between the two is a compiler bug.
+
+```sh
+python3 tools/proof_fuzz.py --count 200 --seed 1
+python3 tools/proof_fuzz.py --seed 17 --print      # show the program for one seed
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--grace PATH` | `./build/grace` | Path to the Grace compiler binary |
+| `--count N` | `50` | Programs to generate |
+| `--seed S` | `1` | Base seed (program `i` uses `seed + i`) |
+| `--jobs J` | half the CPUs | Parallel workers |
+| `--functions N` | `12` | Functions per program |
+| `--inputs N` | `14` | Argument sets per function |
+| `--save-failures DIR` | none | Keep failing programs |
+| `--print` | off | Print the program for `--seed` and exit |
+| `--show-rejected` | off | Show programs the compiler rejected |
+
+The fixed cases live in `tests/prover_holes.grace` (proofs that must fail), `tests/prover_aliases.txt` (ways to change a container under another name) and `tests/prover_tests.grace` (also proofs that must succeed). `grace opt-check` does the corresponding job for the optimizer, on any Grace file: see [docs/guide-build.md](../docs/guide-build.md).
+
 ## Additional Verification Scripts
 
-- **`ci_check.sh`** — Runs `grace fmt --check`, `grace lint`, `grace audit --strict-ffi`, `lsp_smoke.py`, `diff_fuzz.py`, `security_baseline.sh`, and `release_attest.py selftest` across compiler and stdlib sources.
+- **`ci_check.sh`** — Runs `grace fmt --check`, `grace lint`, `grace audit --strict-ffi`, `lsp_smoke.py`, `diff_fuzz.py`, `proof_fuzz.py`, `grace opt-check`, `security_baseline.sh`, and `release_attest.py selftest` across compiler and stdlib sources. `FUZZ_COUNT` and `PROOF_FUZZ_COUNT` set the number of programs.
 - **`security_baseline.sh`** — Reproducible security gate for TLS/crypto/SQLite/manifest guardrails: runs the focused regression suites, seeded `--crypto-audit` differential fuzzing (1852 checks across `-O0`, `--release` and Python oracles), and `grace audit <file> --strict-ffi --strict-prod` against a full production manifest.
 - **`verify_cross.sh`** — Cross-compiles the compiler across all native targets (Linux/macOS/iOS/Android/Windows x64 & ARM64), standalone `wasm32`, and full-stack `--target web`, verifying output formats with `file`.
 - **`verify_target_run.sh`** — Executes a probe binary on available real runtimes (`macos-arm64`, `macos-x64` via Rosetta 2, `linux-x64`/`linux-arm64`/`android-arm64` via Docker, and `ios-sim` via `xcrun simctl`).

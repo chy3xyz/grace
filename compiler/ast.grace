@@ -636,6 +636,7 @@ pub static mut g_diag_code: StrVec = 0
 pub static mut g_diag_msg: StrVec  = 0
 pub static mut g_diag_help: StrVec = 0
 pub static mut g_diag_file: StrVec = 0
+pub static mut g_diag_quiet: i64 = 0 // 1 = render nothing; `opt-check` reads the errors itself
 
 // Multi-file source span registry (maps global byte offsets -> exact imported file + text)
 pub static mut g_src_base: Vec    = 0
@@ -657,7 +658,9 @@ pub static mut g_proved_preconds: i64   = 0
 pub static mut g_proved_refines: i64    = 0
 pub static mut g_req_unproved_fns: HashSet = 0
 pub static mut g_req_called_fns: HashSet   = 0
-pub static mut g_ens_unproved_fns: HashSet = 0
+pub static mut g_ens_proved_fns: HashSet = 0
+// `--verify-proofs`: proved checks stay in the program and report a wrong proof.
+pub static mut g_verify_proofs: i64     = 0
 pub static mut g_refine_unproved: HashSet  = 0
 pub static mut g_refine_checked: HashSet   = 0
 pub static mut g_chk_f64_vecs: HashSet     = 0
@@ -1691,7 +1694,7 @@ pub fn ast_init() {
         g_proved_refines = 0
         g_req_unproved_fns.clear()
         g_req_called_fns.clear()
-        g_ens_unproved_fns.clear()
+        g_ens_proved_fns.clear()
         g_refine_unproved.clear()
         g_refine_checked.clear()
         g_chk_f64_vecs.clear()
@@ -1840,7 +1843,7 @@ pub fn ast_init() {
     g_proved_refines  = 0
     g_req_unproved_fns = HashSet.with_capacity(8)
     g_req_called_fns   = HashSet.with_capacity(8)
-    g_ens_unproved_fns = HashSet.with_capacity(8)
+    g_ens_proved_fns = HashSet.with_capacity(8)
     g_refine_unproved  = HashSet.with_capacity(8)
     g_refine_checked   = HashSet.with_capacity(8)
     g_chk_f64_vecs     = HashSet.with_capacity(8)
@@ -2735,9 +2738,22 @@ pub fn diag_error_count() -> i64 {
     n
 }
 
+/// 1-based lines of `path` that an error points at
+pub fn diag_error_lines(path: str) -> Vec[i64] {
+    var out: Vec[i64] = Vec.new()
+    for i in 0..g_diag_sev.len() {
+        let st: i64 = g_diag_st[i]
+        let si = source_for_offset(st)
+        if g_diag_sev[i] != 1 || si < 0 || g_src_path.get(si) != path { continue }
+        ensure_line_index(si)
+        out.push(line_for_offset(g_line_offsets, g_src_line_base[si], g_src_line_count[si], st - g_src_base[si]) + 1)
+    }
+    out
+}
+
 pub fn diag_render_all(src: str, file_path: str) -> str {
     let total = g_diag_sev.len()
-    if total == 0 { return "" }
+    if total == 0 || g_diag_quiet != 0 { return "" }
     var sb = StringBuilder.with_capacity(512)
     var fallback = Vec.new()
     var i: i64 = 0

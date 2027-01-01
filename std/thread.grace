@@ -133,7 +133,6 @@ impl Scope {
     }
 
     fn __drop(mut self) {
-        self.join_all()
         __rt.vec_free(self.handles)
         __rt.vec_free(self.callbacks)
     }
@@ -142,11 +141,12 @@ impl Scope {
 /// Executes `body` with a thread `Scope` and joins all threads spawned on it
 /// before returning (including on early exit / throw).
 pub fn scope(body: fn(Scope)) {
-    let s = Scope {
+    var s = Scope {
         lock: 0,
         handles: Vec[i64].with_capacity(8),
         callbacks: Vec[i64].with_capacity(8),
     }
+    defer s.join_all()
     body(s)
 }
 

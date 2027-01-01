@@ -187,7 +187,7 @@ fn program_cache_path(
     key_field(mut key, triple)
     key.push_u64_le(target)
     key.push_u64_le(level)
-    key.push(if checked { 1 } else { 0 })
+    key.push((if checked { 1 } else { 0 }) | (g_verify_proofs << 1))
     key.push(if tests { 1 } else { 0 })
     if !check_only && str.len(g_cache_link_libs) > 0 {
         key_field(mut key, g_cache_link_libs)
@@ -366,7 +366,7 @@ fn fast_manifest_path(
     key_field(mut key, triple)
     key.push_u64_le(target)
     key.push_u64_le(level)
-    key.push(if checked { 1 } else { 0 })
+    key.push((if checked { 1 } else { 0 }) | (g_verify_proofs << 1))
     key.push(if tests { 1 } else { 0 })
     if !check_only && str.len(g_cache_link_libs) > 0 {
         key_field(mut key, g_cache_link_libs)

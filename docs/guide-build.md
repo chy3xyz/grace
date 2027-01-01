@@ -39,11 +39,14 @@ grace build main.grace --release --emit-mir -o app.mir
 | `-O1`, `-O2` | Intermediate optimization levels |
 | `--release` or `-O3` | Highest standard optimization level |
 | `--checked-arith` | Enable signed integer overflow traps |
+| `--verify-proofs` | Keep every check the prover removed, and trap with `proof_violation` if one fails. See [checking the prover](./verification.md#checking-the-prover---verify-proofs). |
 | `--emit-mir` or `--emit-ir` | Write the compiler's verified intermediate representation as text and stop before linking |
 | `--emit shared` or `--emit cdylib` | Emit a Linux x86-64 `ET_DYN` shared library (`.so`) exporting `@export` functions with `DT_INIT` runtime initialization |
 | `-l <lib>` or `--link-lib <lib>` | Link a shared library (`DT_NEEDED` / `LC_LOAD_DYLIB`) or, on Linux x86-64, statically link an ELF-64 `.o` object or GNU `ar` `.a` archive directly |
 | `--test-runner` | Build an executable for the source file's test blocks |
 | `--backend native` | Select the built-in backend explicitly. This is already the default. |
+
+`-O3` may compute `a * b + c` on floating-point values with one rounding instead of two (a fused multiply-add). Results can then differ from `-O0` in the last bit.
 
 The compiler selects the instruction set for the target architecture. `--cpu=native` prints a note and does not select a separate host-tuned mode. Code that uses CPU-specific instructions, including some SIMD operations, needs a compatible processor.
 
@@ -53,7 +56,7 @@ The compiler selects the instruction set for the target architecture. `--cpu=nat
 
 Every native build parses the reachable sources and runs semantic checks. The compiler then looks for a complete executable at `native/<key>.gexe` under the cache root. A hit skips lowering, optimization and linking. Grace verifies the cached checksum and publishes an independent executable at the requested path.
 
-The executable key also includes the target triple, optimization level, checked arithmetic and test mode. Editing a private function body or replacing an `include_str` file with different text of the same length invalidates both kinds of entry. Changing only `-o` allows executable reuse.
+The executable key also includes the target triple, optimization level, checked arithmetic, proof verification and test mode. Editing a private function body or replacing an `include_str` file with different text of the same length invalidates both kinds of entry. Changing only `-o` allows executable reuse.
 
 | Variable | Use |
 | --- | --- |
@@ -129,6 +132,35 @@ grace lint --fix src/main.grace
 ```
 
 `grace bench` builds at `-O3`, runs warmup + measured iterations, and reports timing. `grace profile` breaks down every compiler phase (`parse`, `derive`, `mono`, `eff`, `check`, `lower`, `own`, `opt`, `cg`) alongside binary runtime.
+
+## Checking the optimizer on your code (`grace opt-check`)
+
+`grace opt-check` looks for functions whose meaning changes between `-O0` and `--release`. It calls each function in a file with generated arguments in both builds, and compares results, changed `mut` arguments, printed output and traps. A difference is a compiler bug, with the exceptions listed below.
+
+```sh
+grace opt-check src/parser.grace
+grace opt-check src/parser.grace -k parse_header --runs 5000
+```
+
+```text
+src/parser.grace: 23 functions, 4127 calls compared, 0 mismatches (7 functions cannot be generated for, 0 gave nothing to compare)
+```
+
+| Option | Effect |
+| --- | --- |
+| `-k SUBSTR` | Only functions whose name contains the text |
+| `--runs N` | Inputs per function (default 200) |
+| `--seed N` | First input number. A mismatch prints the command that repeats it. |
+| `--keep FILE` | Write the generated driver program to a file |
+
+Arguments can be integers, floats, `bool`, `str`, `Bytes`, `Vec`, `StrVec`, `Option`, tuples, and structs and enums declared in the same file. Generic functions, functions with effects and functions taking closures are counted as “cannot be generated for”. The exit status is 0 without a mismatch, 1 with one, and 2 when the file could not be checked.
+
+The functions run in a process that can only compute. The kernel stops it on any attempt to open a file, use the network or start a program, so calling a delete function with random arguments does no harm. This needs Linux.
+
+This is a test, not a proof: it finds a wrong optimization only if an input it tried shows it. Fused multiply-add is turned off in the compared build, so it is not checked. Two kinds of mismatch are not compiler bugs:
+
+- a function that returns an address or its command line arguments;
+- raw memory code (`__mem`) that relies on a promise random arguments break, such as a length field that fits its buffer.
 
 ## Effect-verified supercompiler (`--supercompile`)
 

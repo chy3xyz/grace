@@ -794,6 +794,7 @@ pub struct MlCtx {
     pub cur_mod: i64,
     pub elided_bounds: i64,
     pub elided_div0: i64,
+    proof_trap: i64,
     pub overflow_mode: i64,
     pub budget_steps_slot: i64,
     pub budget_steps_limit: i64,
@@ -995,6 +996,7 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         cur_mod: 0,
         elided_bounds: 0,
         elided_div0: 0,
+        proof_trap: 0,
         overflow_mode: 0,
         budget_steps_slot: -1,
         budget_steps_limit: 0,
@@ -1163,6 +1165,7 @@ fn ml_ctx_stub() -> MlCtx {
         cur_mod: 0,
         elided_bounds: 0,
         elided_div0: 0,
+        proof_trap: 0,
         overflow_mode: 0,
         budget_steps_slot: -1,
         budget_steps_limit: 0,
@@ -2382,6 +2385,25 @@ fn ml_emit_trap_call(mut ml: MlCtx, mut m: MirMod, kv: i64, mv: i64, node: i64) 
     ml.terminated = 1
 }
 
+// Whether the prover showed that the bounds check of `id` cannot fail.
+//
+// Under `--verify-proofs` the answer is always no, so the check is emitted,
+// and `ml.proof_trap` makes the next trap report a wrong proof instead of an
+// ordinary failure.
+fn ml_bounds_proved(mut ml: MlCtx, id: i64) -> bool {
+    ml.proof_trap = 0
+    if !g_proved_bounds.contains(ast_span_key(id)) { return false }
+    ml.elided_bounds += 1
+    if g_verify_proofs == 0 { return true }
+    ml.proof_trap = 1
+    false
+}
+
+fn ml_emit_trap_proof(mut ml: MlCtx, mut m: MirMod, msg: str) {
+    ml.proof_trap = 0
+    ml_emit_trap(mut ml, mut m, "proof_violation", str.concat("the compiler proved this check cannot fail, but it did: ", msg))
+}
+
 fn ml_emit_trap_ro_at(mut ml: MlCtx, mut m: MirMod, kro: i64, mro: i64, node: i64) {
     if ml.terminated != 0 { return }
     let kv = ml_emit_const_str_ro(mut ml, mut m, kro)
@@ -2395,6 +2417,10 @@ fn ml_emit_trap_ro(mut ml: MlCtx, mut m: MirMod, kro: i64, mro: i64) {
 
 fn ml_emit_trap_oob_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
+    if ml.proof_trap != 0 {
+        ml_emit_trap_proof(mut ml, mut m, "index out of bounds")
+        return
+    }
     if ml.ro_oob_k < 0 {
         ml.ro_oob_k = mir_intern_str(mut m, "index_oob")
         ml.ro_oob_m = mir_intern_str(mut m, "index out of bounds")
@@ -2417,6 +2443,10 @@ fn ml_emit_trap_ovf_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
 
 fn ml_emit_trap_div0_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
+    if ml.proof_trap != 0 {
+        ml_emit_trap_proof(mut ml, mut m, "division by zero")
+        return
+    }
     if ml.ro_div_k < 0 {
         ml.ro_div_k = mir_intern_str(mut m, "div_by_zero")
         ml.ro_div_m = mir_intern_str(mut m, "division by zero")
@@ -2862,7 +2892,8 @@ fn ml_emit_arena_pops(mut ml: MlCtx, mut m: MirMod, count: i64) {
 
 fn ml_emit_refined_check(mut ml: MlCtx, mut m: MirMod, ty: i64, val: i64, kind: i64, mt: i64, sub: i64, st: i64, tk: i64, ve: i64, ft: i64, is_ref: i64) {
     if ty < 0 || g_n_kind[ty] != NK_TY_REFINED || ml.terminated != 0 { return }
-    if g_chk_ran != 0 && g_refine_checked.contains(ty) && !g_refine_unproved.contains(ty) { return }
+    let ty_proved = g_chk_ran != 0 && g_refine_checked.contains(ty) && !g_refine_unproved.contains(ty)
+    if ty_proved && g_verify_proofs == 0 { return }
     let base_ty: i64 = g_n_i0[ty]
     if base_ty >= 0 && g_n_kind[base_ty] == NK_TY_REFINED {
         ml_emit_refined_check(mut ml, mut m, base_ty, val, kind, mt, sub, st, tk, ve, ft, is_ref)
@@ -2890,7 +2921,8 @@ fn ml_emit_refined_check(mut ml: MlCtx, mut m: MirMod, ty: i64, val: i64, kind: 
         ml_emit_br(mut ml, mut m, cond, ok_bb, fail_bb)
         ml_switch_bb(mut ml, fail_bb)
         let msg = str.concat("refinement predicate failed for `", str.concat(ml_sym_str(ml, bsym), str.concat("` at ", ast_format_loc_ro(g_n_start[ty]))))
-        ml_emit_trap(mut ml, mut m, "refinement_failed", msg)
+        if ty_proved { ml_emit_trap_proof(mut ml, mut m, msg) }
+        else { ml_emit_trap(mut ml, mut m, "refinement_failed", msg) }
         ml_switch_bb(mut ml, ok_bb)
         ml_emit_drops_from_sym(mut ml, mut m, dm, 0)
     }
@@ -2948,7 +2980,8 @@ fn ml_emit_ret_ok(mut ml: MlCtx, mut m: MirMod, val: i64) {
                         ml_emit_br(mut ml, mut m, cond, ok_bb, fail_bb)
                         ml_switch_bb(mut ml, fail_bb)
                         let msg = str.concat("postcondition failed in `", str.concat(ast_str0(f), str.concat("` at ", ast_format_loc_ro(g_n_start[ch]))))
-                        ml_emit_trap(mut ml, mut m, "postcondition_failed", msg)
+                        if g_chk_ran != 0 && g_ens_proved_fns.contains(f) { ml_emit_trap_proof(mut ml, mut m, msg) }
+                        else { ml_emit_trap(mut ml, mut m, "postcondition_failed", msg) }
                         ml_switch_bb(mut ml, ok_bb)
                     }
                 }
@@ -6812,9 +6845,10 @@ fn ml_emit_arith_op(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64) -> 
 fn ml_emit_div_or_mod_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64, span_key: i64, ft: i64) -> i64 {
     let l = ml_ensure_ty(mut ml, mut m, l0, MT_I64)
     let r = ml_ensure_ty(mut ml, mut m, r0, MT_I64)
-    if g_proved_div0.contains(span_key) {
-        ml.elided_div0 += 1
-    } else {
+    let div_proved = g_proved_div0.contains(span_key)
+    if div_proved { ml.elided_div0 += 1 }
+    if !div_proved || g_verify_proofs != 0 {
+        ml.proof_trap = if div_proved { 1 } else { 0 }
         let z = ml_const_i64(mut ml, mut m, 0)
         let trap_bb = mir_add_bb(mut m, ml.fid)
         let ok_bb = mir_add_bb(mut m, ml.fid)
@@ -7988,7 +8022,8 @@ fn ml_emit_span_bounds_check(mut ml: MlCtx, mut m: MirMod, vp: i64, off: i64, ne
     let _ = mir_emit(mut m, ml.cur_bb, MOP_SUB, MT_I64, 0, remain, lv, off, -1, 0)
     ml_emit_br_icmp(mut ml, mut m, CC_ULE, need_v, remain, ok_bb, oob_bb)
     ml_switch_bb(mut ml, oob_bb)
-    ml_emit_trap(mut ml, mut m, "bounds_check", msg)
+    if ml.proof_trap != 0 { ml_emit_trap_proof(mut ml, mut m, msg) }
+    else { ml_emit_trap(mut ml, mut m, "bounds_check", msg) }
     ml_switch_bb(mut ml, ok_bb)
 }
 
@@ -8086,9 +8121,7 @@ fn ml_emit_simd_static(mut ml: MlCtx, mut m: MirMod, sk: i64, mth: str, call_e: 
         }
         let from_vec = str.eq(mth, "load_vec")
         let need = if from_vec { lk_simd_lanes(sk) } else { lk_simd_byte_width(sk) }
-        if g_proved_bounds.contains(ast_span_key(call_e)) {
-            ml.elided_bounds += 1
-        } else {
+        if !ml_bounds_proved(mut ml, call_e) {
             ml_emit_span_bounds_check(mut ml, mut m, bv, ov, need, "SIMD load out of bounds")
         }
         let dp = mir_new_vreg(mut m, MT_PTR)
@@ -8107,9 +8140,7 @@ fn ml_emit_simd_static(mut ml: MlCtx, mut m: MirMod, sk: i64, mth: str, call_e: 
         if ml.terminated != 0 { return ml_zero_val(mut ml, mut m, vty, vsub) }
         let eb = if str.eq(mth, "load_i16") || str.eq(mth, "load_u16") { 2 } else { 1 }
         let need = lk_simd_lanes(sk) * eb
-        if g_proved_bounds.contains(ast_span_key(call_e)) {
-            ml.elided_bounds += 1
-        } else {
+        if !ml_bounds_proved(mut ml, call_e) {
             ml_emit_span_bounds_check(mut ml, mut m, bv, ov, need, "SIMD widening load out of bounds")
         }
         let dp = mir_new_vreg(mut m, MT_PTR)
@@ -8373,9 +8404,7 @@ fn ml_emit_simd_instance(mut ml: MlCtx, mut m: MirMod, rk: i64, rv: i64, mth: st
         let bv = ml_ensure_ty(mut ml, mut m, av[0], MT_PTR)
         let ov = ml_ensure_ty(mut ml, mut m, av[1], MT_I64)
         let need = if to_vec { lk_simd_lanes(rk) } else { lk_simd_byte_width(rk) }
-        if g_proved_bounds.contains(ast_span_key(call_e)) {
-            ml.elided_bounds += 1
-        } else {
+        if !ml_bounds_proved(mut ml, call_e) {
             ml_emit_span_bounds_check(mut ml, mut m, bv, ov, need, "SIMD store out of bounds")
         }
         let dp = mir_new_vreg(mut m, MT_PTR)
@@ -8403,9 +8432,7 @@ fn ml_emit_index_addr(mut ml: MlCtx, mut m: MirMod, id: i64, base: i64, index: i
     ml.idx_is_byte = is_byte
     let vp = ml_ensure_ty(mut ml, mut m, bv, MT_PTR)
 
-    if g_proved_bounds.contains(ast_span_key(id)) {
-        ml.elided_bounds += 1
-    } else {
+    if !ml_bounds_proved(mut ml, id) {
         let lv = mir_new_vreg(mut m, MT_I64)
         let _ = mir_emit(mut m, ml.cur_bb, MOP_LOAD, MT_I64, MW_I64, lv, vp, -1, -1, 8)
         let ok_bb = mir_add_bb(mut m, ml.fid)
@@ -8431,9 +8458,7 @@ fn ml_emit_flat_vec_elem_ptr(mut ml: MlCtx, mut m: MirMod, id: i64, base: i64, i
     if ml.terminated != 0 { return -1 }
     let vp = ml_ensure_ty(mut ml, mut m, bv, MT_PTR)
 
-    if g_proved_bounds.contains(ast_span_key(id)) {
-        ml.elided_bounds += 1
-    } else {
+    if !ml_bounds_proved(mut ml, id) {
         let lv = mir_new_vreg(mut m, MT_I64)
         let _ = mir_emit(mut m, ml.cur_bb, MOP_LOAD, MT_I64, MW_I64, lv, vp, -1, -1, 8)
         let ok_bb = mir_add_bb(mut m, ml.fid)
@@ -10294,9 +10319,7 @@ fn ml_emit_inline_arr_elem_ptr(mut ml: MlCtx, mut m: MirMod, e: i64, base_e: i64
     let alen = g_ml_struct_f_arr_len.get_or(afkey, 0)
     let aft = g_ml_struct_f_arr_ftag.get_or(afkey, FT_I64)
     let esz = if aft < 0 { g_ml_struct_size.get_or(0 - aft, 8) } else { ml_ftag_size(aft) }
-    if g_proved_bounds.contains(ast_span_key(e)) {
-        ml.elided_bounds += 1
-    } else {
+    if !ml_bounds_proved(mut ml, e) {
         let ok_bb = mir_add_bb(mut m, ml.fid)
         let oob_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, ml_const_i64(mut ml, mut m, alen), ok_bb, oob_bb)
@@ -12967,7 +12990,7 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
             }
             j += 1
         } else if pk == NK_CLAUSE_ENS {
-            if g_chk_ran == 0 || g_ens_unproved_fns.contains(f) { has_ens = 1 }
+            if g_chk_ran == 0 || g_verify_proofs != 0 || !g_ens_proved_fns.contains(f) { has_ens = 1 }
         }
         i += 1
     }
@@ -12994,7 +13017,7 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
     if !test_body && (g_n_i0[f] & FN_HAS_REQ) != 0 {
         let is_pub = (g_n_i0[f] & (FN_PUB | FN_EXPORT)) != 0
         let need_rt_req = is_pub || g_req_unproved_fns.contains(f) || !g_req_called_fns.contains(f)
-        if need_rt_req {
+        if need_rt_req || g_verify_proofs != 0 {
             i = 0
             while i < fcl && ml.terminated == 0 {
                 let ch = ast_child(f, i)
@@ -13006,7 +13029,8 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
                         ml_emit_br(mut ml, mut m, cond, ok_bb, fail_bb)
                         ml_switch_bb(mut ml, fail_bb)
                         let msg = str.concat("precondition failed in `", str.concat(ast_str0(f), "`"))
-                        ml_emit_trap_at(mut ml, mut m, "precondition_failed", msg, ch)
+                        if need_rt_req { ml_emit_trap_at(mut ml, mut m, "precondition_failed", msg, ch) }
+                        else { ml_emit_trap_proof(mut ml, mut m, str.concat(msg, str.concat(" at ", ast_format_loc_ro(g_n_start[ch])))) }
                         ml_switch_bb(mut ml, ok_bb)
                     }
                 }
@@ -15046,8 +15070,7 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
                 let width = if str.find(method, "16") >= 0 { 2 } else if str.find(method, "32") >= 0 { 4 } else { 8 }
                 let be = str.ends_with(method, "_be")
                 let fp = str.find(method, "_f") >= 0
-                let proved = g_proved_bounds.contains(ast_span_key(e))
-                if proved { ml.elided_bounds += 1 }
+                let proved = ml_bounds_proved(mut ml, e)
                 if str.starts_with(method, "read_") && nargs == 1 {
                     let a0: i64 = ml.arg_stk[mark]
                     ml.arg_stk.set_len(mark)
@@ -16995,9 +17018,18 @@ fn ml_bin_value(mut ml: MlCtx, mut m: MirMod, e: i64, op: i64, lhs: i64, lk: i64
 fn ml_emit_proved_byte(mut ml: MlCtx, mut m: MirMod, base: i64, idx: i64) -> i64 {
     let bv = ml_emit_expr(mut ml, mut m, base)
     let iv = ml_emit_expr(mut ml, mut m, idx)
+    ml.elided_bounds += 1
+    if g_verify_proofs != 0 {
+        let lv = ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_LEN, MT_I64, bv)
+        let ok_bb = mir_add_bb(mut m, ml.fid)
+        let oob_bb = mir_add_bb(mut m, ml.fid)
+        ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, lv, ok_bb, oob_bb)
+        ml_switch_bb(mut ml, oob_bb)
+        ml_emit_trap_proof(mut ml, mut m, "string index out of bounds")
+        ml_switch_bb(mut ml, ok_bb)
+    }
     let dst = mir_new_vreg(mut m, MT_I64)
     let _ = mir_emit(mut m, ml.cur_bb, MOP_LOAD_IDX, MT_I64, MW_U8, dst, bv, iv, 1, 0)
-    ml.elided_bounds += 1
     dst
 }
 
@@ -17012,9 +17044,7 @@ fn ml_indexed(mut ml: MlCtx, mut m: MirMod, e: i64, aop: i64, val: i64, rk: i64)
         let alen = g_ml_const_arr_len.get_or(casym, 0)
         let aft = g_ml_const_arr_ftag.get_or(casym, FT_I64)
         let esz = ml_ftag_size(aft)
-        if g_proved_bounds.contains(ast_span_key(e)) {
-            ml.elided_bounds += 1
-        } else {
+        if !ml_bounds_proved(mut ml, e) {
             let ok_bb = mir_add_bb(mut m, ml.fid)
             let oob_bb = mir_add_bb(mut m, ml.fid)
             ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, ml_const_i64(mut ml, mut m, alen), ok_bb, oob_bb)

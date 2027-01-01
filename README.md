@@ -71,6 +71,7 @@ grace build examples/wasm_math.grace --target wasm32 -o build/math.wasm
 grace build examples/wasm_math.grace --emit component -o build/math.component.wasm
 grace bench bench/grace/mandelbrot_4k.grace -n 3
 grace profile examples/deterministic_sim.grace
+grace opt-check examples/wasm_math.grace
 ```
 
 Use `grace test` on the host. For a cross-build, run the generated test executable on the target or under an appropriate emulator. Native desktop UI uses GTK 4 on Linux and AppKit on macOS. Windows desktop UI is deferred. Browser UI uses `--target web` and a JavaScript host.

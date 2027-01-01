@@ -1,12 +1,13 @@
 #!/bin/sh
-# Quality gate for PRs and local runs: fmt --check, lint, strict FFI audit and
-# differential fuzzing. Intended to be run alongside `bootstrap/build.sh --verify`.
+# Quality gate for PRs and local runs: fmt --check, lint, strict FFI audit,
+# differential fuzzing of programs and proofs, and opt-check. Intended to be run alongside `bootstrap/build.sh --verify`.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 GRACE="${GRACE:-$ROOT/build/grace}"
 FUZZ_COUNT="${FUZZ_COUNT:-200}"
+PROOF_FUZZ_COUNT="${PROOF_FUZZ_COUNT:-100}"
 if [ ! -x "$GRACE" ]; then
     echo "error: $GRACE not found; run 'sh bootstrap/build.sh' first" >&2
     exit 1
@@ -65,6 +66,14 @@ python3 "$ROOT/tools/lsp_smoke.py"
 
 echo "==> diff_fuzz (--count $FUZZ_COUNT)"
 python3 "$ROOT/tools/diff_fuzz.py" --grace "$GRACE" --count "$FUZZ_COUNT" --seed 42 --jobs 4
+echo "==> proof_fuzz (--count $PROOF_FUZZ_COUNT)"
+python3 "$ROOT/tools/diff_fuzz.py" --proofs --grace "$GRACE" --count "$PROOF_FUZZ_COUNT" --seed 42 --jobs 4
+if [ "$(uname -s)" = Linux ]; then
+    # Not every std module: a few return addresses or read raw memory (docs/guide-build.md)
+    echo "==> opt-check"
+    "$GRACE" opt-check tests/opt_check_sample.grace std/str.grace std/math.grace std/json_pure.grace \
+        std/collections.grace std/time.grace examples/simd_toml_parser.grace
+fi
 
 echo "==> security_baseline"
 sh "$ROOT/tools/security_baseline.sh"

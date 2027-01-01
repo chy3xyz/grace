@@ -1,15 +1,69 @@
 # Static Verification, DBM Prover & Contracts
 
-Grace’s compiler uses an Octagon / Difference-Bound Matrix (DBM) verifier to track relationships between values. It runs as part of semantic checking and needs no external solver.
+Grace’s compiler includes a relational prover ([compiler/relprove.grace](../compiler/relprove.grace)). For every integer value and container length it tracks a range and a set of difference bounds (`a - b <= k`), the kind of fact a Difference-Bound Matrix (DBM) holds. It runs as part of semantic checking and needs no external solver and no annotations.
 
-The verifier records where it has proved an index is in bounds or a divisor is nonzero. When the compiler lowers those expressions to Grace’s intermediate representation (MIR), it can omit the corresponding runtime branches and traps. Other checks remain in place.
+The prover records where an index is certainly in bounds or a divisor is certainly nonzero. When the compiler lowers those expressions to Grace’s intermediate representation (MIR), it omits the corresponding runtime branches and traps. Anything the prover cannot show keeps its check, so a missing proof costs a compare-and-branch, never safety.
 
 ## 1. What the DBM Verifier Proves Automatically
 
-1. **Index bounds** can follow from loop ranges, branch conditions and preconditions. For `v[i]`, the verifier looks for `0 <= i < v.len()`.
-2. **Nonzero divisors** can follow from comparisons such as `d != 0` or `d > 0`. These facts apply to `a / d` and `a % d`.
-3. **Function contracts** express preconditions with `requires` and postconditions with `ensures`. See `std.math` and `std.mem` for examples.
-4. **Guard facts** come from supported comparisons in `check cond else ...` or `assert cond`. They apply on paths where the condition holds. Later mutations can invalidate them.
+1. **Index bounds** follow from loop ranges, branch conditions, preconditions and arithmetic. For `v[i]` the prover needs `0 <= i < v.len()`. This covers `Vec`, `Bytes`, `str` bytes, `const` tables, `Bytes.read_*`/`write_*`, and SIMD loads and stores.
+2. **Nonzero divisors** follow from comparisons such as `d != 0` or `d > 0`, and from relations: `x < y` makes `y - x` a safe divisor. These facts apply to `a / d` and `a % d`.
+3. **Function contracts** express preconditions with `requires` and postconditions with `ensures`. A caller may rely on a callee’s `ensures`, because it is either proved or checked at run time. See `std.math` and `std.mem` for examples.
+4. **Guard facts** come from comparisons in `if`, `while`, `match` guards, `check cond else ...` and `assert cond`. They apply on paths where the condition holds.
+
+Facts combine. All of these are proved:
+
+```grace
+fn gap(v: Vec[i64], a: i64, b: i64) -> i64 {
+    if a >= 0 && a <= b && b < v.len() { return v[b] - v[a] } // a <= b < len
+    0
+}
+
+fn lower_bound(v: Vec[i64], x: i64) -> i64 {
+    var lo: i64 = 0
+    var hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2   // lo <= mid < hi
+        if v[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn dot(a: Vec[i64], b: Vec[i64]) -> i64 {
+    if a.len() != b.len() { return 0 }
+    var sum: i64 = 0
+    for i in 0..a.len() { sum += a[i] * b[i] } // equal lengths
+    sum
+}
+
+fn main() -> i64 {
+    let v: Vec[i64] = [1, 3, 5, 7]
+    assert gap(v, 1, 3) == 4
+    assert lower_bound(v, 5) == 2
+    assert dot(v, v) == 84
+    0
+}
+```
+
+### Write offsets so they cannot wrap
+
+Integer arithmetic wraps by default, and the prover respects that. `at + 4 <= v.len()` does **not** make `v[at + 3]` safe: with `at` near the top of `i64`, `at + 4` wraps to a negative number and the test passes. Move the constant to the side that is known to be small:
+
+```grace
+fn record(v: Vec[i64], at: i64) -> i64 {
+    if at >= 0 && at <= v.len() - 4 {
+        return v[at] + v[at + 3] // both proved
+    }
+    0
+}
+
+fn main() -> i64 {
+    let v: Vec[i64] = [1, 2, 3, 4]
+    assert record(v, 0) == 5
+    assert record(v, 1) == 0
+    0
+}
+```
 
 ## 2. Inspecting Proofs Live (`grace check` & `grace build`)
 
@@ -106,16 +160,33 @@ fn main() -> i64 {
 }
 ```
 
-## 4. Sound Flow-Sensitive Proof Invalidation
+## 4. When a Proof Stops Holding
 
-A proof depends on the values and collection lengths used to establish it. The verifier invalidates affected facts when control flow or mutations can change them.
+Facts belong to *values*, not to names. Shadowing `v` or `i` with a new `let` starts from nothing, and the old binding’s facts stay with the old binding. Facts are dropped when control flow or a mutation can change what they describe.
 
-1. **Length-shrinking mutations:** Calling `v.clear()`, `v.pop()`, or a `mut self` method immediately invalidates any prior `i < v.len()` fact.
-2. **Variable & compound mutations:** Writing `d = 0` or `d -= 5` inside `if d != 0 { ... }` immediately invalidates `d != 0`.
-3. **Mutable aliases (`var &r = mut d`):** Mutating `r = 0` invalidates DBM facts on the aliased variable `d`.
-4. **Branch joins (`if` / `else` / `match` / `catch`):** Facts and constant values after branches are the **intersection** of all paths — a fact invalidated or assigned conflicting constants across branches is never resurrected after the join.
-5. **Loop back-edges (`for` / `while` / `loop`):** Before checking a loop body, Grace pre-scans mutations inside the body so `v.clear()` after `v[i]` in a loop never produces a stale bounds proof on the next iteration, and only preserves non-negative index facts across small bounded increments (`i += k` inside a length-bounded loop).
-6. **Integer width, signedness & cast soundness:** Preconditions (`requires`), postconditions (`ensures`), and refinement predicates respect each integer type’s bit width and signedness (`i8`–`i64`, `u8`–`u64`), apply explicit `as` cast truncation/extension, and refuse to fold overflowing arithmetic or narrow/sign-changing value assumptions. Whenever a condition cannot be proved soundly, the verifier falls back to unknown and retains the runtime trap (`precondition_failed`, `refinement_failed`, `index_oob`, or `div_by_zero`).
+1. **Length changes:** `v.pop()`, `v.clear()`, reassignment and the like replace the length of `v`. `v.push(x)` keeps every index that was valid before.
+2. **Variable & compound mutations:** `d = 0` or `d -= 5` gives `d` a new value; what was known about the old one no longer applies to `d`.
+3. **Aliases and callees:** A `Vec` is a handle, so a resize is visible through every other name for it. The prover works out which functions can resize a container they did not create, including through closures, effect handlers, trait objects, globals and destructors, and drops the lengths those calls could change. A struct field that only ever holds a fresh container, and is never handed out, cannot be affected through another name.
+4. **Closures, `defer` and `var &r = mut d`:** Variables they change are not tracked at all, and their bodies start with no facts about values that can change before they run.
+5. **Branch joins (`if` / `else` / `match` / `catch`):** Only what holds on every path survives. A loop body may run zero times, so a check inside it proves nothing after it.
+6. **Loops (`for` / `while` / `loop`):** The prover guesses relations that hold on entry and keeps those that still hold after the body, until the set is stable.
+7. **Integer width, signedness & cast soundness:** Preconditions (`requires`), postconditions (`ensures`), and refinement predicates respect each integer type’s bit width and signedness (`i8`–`i64`, `u8`–`u64`), apply explicit `as` cast truncation/extension, and refuse to fold overflowing arithmetic or narrow/sign-changing value assumptions. Whenever a condition cannot be proved soundly, the verifier falls back to unknown and retains the runtime trap (`precondition_failed`, `refinement_failed`, `index_oob`, or `div_by_zero`).
+
+### What is trusted
+
+Raw memory code (`std.mem`, `__mem`) is outside the language’s guarantees. The prover assumes it does not change a container’s length by writing to its header. A container shared between threads must be protected by a lock, as it must be anyway.
+
+### Checking the prover (`--verify-proofs`)
+
+`grace build`, `run` and `test` accept `--verify-proofs`. It keeps every check the prover would have removed, and makes those checks trap with `proof_violation` if one ever fails. That would be a compiler bug: please report it.
+
+```bash
+grace test app_tests.grace --verify-proofs
+```
+
+`tools/proof_fuzz.py` uses this mode to attack the prover with random programs. See [tools/README.md](../tools/README.md).
+
+The prover only decides which checks are needed. To look for mistakes in the optimizer that runs after it, use [`grace opt-check`](./guide-build.md#checking-the-optimizer-on-your-code-grace-opt-check).
 
 ## 5. Checked Integer Arithmetic (`--checked-arith`)
 

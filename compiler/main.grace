@@ -29,6 +29,7 @@ use compiler.native_target.*
 use compiler.build_pipe.*
 use compiler.fmt_lint_lsp.*
 use compiler.docgen.*
+use compiler.opt_check.{opt_check_file}
 use compiler.pkg.*
 
 fn print_version() {
@@ -55,6 +56,8 @@ fn print_help() {
     println("  pkg <add|install|rm|ls>  Manage package dependencies")
     println("  check [file] [--target T] Parse, type/borrow/effect check & DBM verify")
     println("  test <file>              Compile & run all `test \"...\"` blocks natively")
+    println("  opt-check <file>... [-k STR] [--runs N] [--seed N]")
+    println("                           Call functions with generated inputs at -O0 and --release, compare results")
     println("  run [file] [flags]       Compile & run a Grace program natively (or `--target web`)")
     println("  build [file] [flags]     Compile to native binary, web bundle, cross-target, MIR, or Wasm32")
     println("    --backend native         Use the built-in code generator (default)")
@@ -68,6 +71,7 @@ fn print_help() {
     println("                             windows-arm64, ios-arm64, ios-sim, android-arm64,")
     println("                             wasm32, or a matching target triple")
     println("    --checked-arith          Enable signed integer overflow traps")
+    println("    --verify-proofs          Keep every check the prover removed and report a wrong proof")
     println("    -l, --link-lib <lib>     Link a native shared library (adds DT_NEEDED / LC_LOAD_DYLIB)")
     println("    --no-ssr                 Skip static HTML SSR prerendering for `--target web`")
     println("    --server                 Emit native live SSR + `@server` RPC server binary (`--target web`)")
@@ -257,6 +261,7 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         else if str.eq(a, "-O1") { level = 1 }
         else if str.eq(a, "-O2") { level = 2 }
         else if str.eq(a, "--checked-arith") { checked = true }
+        else if str.eq(a, "--verify-proofs") { g_verify_proofs = 1 }
         else if str.eq(a, "-k") || str.eq(a, "--filter") {
             i += 1
             if i >= argc { io.eprintln("error: missing test filter substring"); return 1 }
@@ -281,7 +286,7 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         i += 1
     }
     if !valid_backend(backend) { return 1 }
-    if str.len(path) == 0 { io.eprintln("usage: grace test <file> [-k SUBSTR] [--seed N] [--replay TOKEN] [--release] [--checked-arith]"); return 1 }
+    if str.len(path) == 0 { io.eprintln("usage: grace test <file> [-k SUBSTR] [--seed N] [--replay TOKEN] [--release] [--checked-arith] [--verify-proofs]"); return 1 }
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
@@ -317,6 +322,43 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         io.eprintln(str.concat("replay failing seed with: grace test ", str.concat(path, str.concat(" --replay ", seed_str))))
     }
     if str.len(seed_str) > 0 { let _ = sys.unset_env("GRACE_TEST_SEED") }
+    rc
+}
+
+fn cmd_opt_check(argc: i64) -> i64 with fs.Read + fs.Write {
+    let usage = "usage: grace opt-check <file>... [-k SUBSTR] [--runs N] [--seed N] [--keep DRIVER.grace]"
+    var files = StrVec.new()
+    var only = ""
+    var keep = ""
+    var runs: i64 = 200
+    var seed: i64 = 0
+    var i: i64 = 2
+    while i < argc {
+        let a = sys.arg(i)
+        let takes = str.eq(a, "-k") || str.eq(a, "--runs") || str.eq(a, "--seed") || str.eq(a, "--keep")
+        if takes {
+            i += 1
+            if i >= argc { io.eprintln("error: missing value for $a"); return 1 }
+            let v = sys.arg(i)
+            if str.eq(a, "-k") { only = v }
+            else if str.eq(a, "--keep") { keep = v }
+            else {
+                let n = str.parse_i64_or(v, -1)
+                if n < 0 { io.eprintln("error: $a takes a number, not `$v`"); return 1 }
+                if str.eq(a, "--runs") { runs = n } else { seed = n }
+            }
+        }
+        else if str.starts_with(a, "-") { io.eprintln("error: unexpected opt-check argument $a"); io.eprintln(usage); return 1 }
+        else if !fs.is_file(a) { io.eprintln("error: cannot read `$a`"); return 1 }
+        else { files.push(a) }
+        i += 1
+    }
+    if files.len() == 0 { io.eprintln(usage); return 1 }
+    var rc: i64 = 0
+    for f in files {
+        let r = opt_check_file(f, bp_cache_dir(), runs, seed, only, keep)
+        if r > rc { rc = r }
+    }
     rc
 }
 
@@ -569,6 +611,8 @@ fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
             opt_level = 2
         } else if str.eq(a, "--checked-arith") {
             checked_arith = true
+        } else if str.eq(a, "--verify-proofs") {
+            g_verify_proofs = 1
         } else if str.eq(a, "-l") || str.eq(a, "--link-lib") {
             if i + 1 >= argc { io.eprintln("error: missing library name"); return 1 }
             i += 1
@@ -744,6 +788,7 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
         }
         else if str.eq(a, "--test-runner") || str.eq(a, "--test") { tests = true }
         else if str.eq(a, "--checked-arith") { checked_arith = true }
+        else if str.eq(a, "--verify-proofs") { g_verify_proofs = 1 }
         else if str.eq(a, "-l") || str.eq(a, "--link-lib") {
             if i + 1 >= argc { io.eprintln("error: missing library name"); return 1 }
             i += 1
@@ -868,7 +913,7 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
         }
         let is_single_html = str.ends_with(out_path, ".html") || str.ends_with(out_path, ".htm")
         let spawn_ssr = !no_ssr && !force_server
-        let spawn_srv = force_server && !is_single_html && !checked_arith
+        let spawn_srv = force_server && !is_single_html && !checked_arith && g_verify_proofs == 0
         let bg_pre = if spawn_ssr || spawn_srv { native_tmp(bp_cache_dir()) } else { "" }
         let bg_opt = if spawn_srv { opt_level } else if opt_level >= 1 { 1 } else { 0 }
         var bg_job: Thread = if spawn_ssr || spawn_srv {
@@ -1516,6 +1561,7 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
         if str.len(fpath) == 0 { io.eprintln("usage: grace audit <file> [--strict-ffi] [--strict-prod]"); return 1 }
         return cmd_audit(fpath, strict, strict_prod)
     }
+    if str.eq(cmd, "opt-check") { return cmd_opt_check(argc) }
     if str.eq(cmd, "repl") { return cmd_repl() }
     if str.eq(cmd, "lsp") { return cmd_lsp() }
 

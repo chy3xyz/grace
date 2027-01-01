@@ -1,0 +1,165 @@
+// Ways to give a vector a second name, and ways to empty it through that name.
+// `tests/prover_tests.grace` turns every row into programs that check an index, empty the
+// vector under the other name, and index again. Each of them must trap.
+//
+// Helpers come first. Then one row per case, columns separated by ` ## `:
+//   local ## name ## setup ## change      a local `v` gets another name, then shrinks
+//   field ## name ## setup ## helpers     `w` becomes another name for the field `b.FIELD`
+//                                         (`OWNER` and `FIELD` are unique per program)
+use std.prelude.{Option}
+use std.sys
+struct Bag { items: Vec[i64] }
+struct Deep { bag: Bag }
+impl Bag {
+    @noinline
+    fn wipe(mut self) { self.items.clear() }
+    @noinline
+    fn view(self) -> ref Vec[i64] { self.items }
+}
+trait Wiper { fn go(mut self) }
+impl Wiper for Bag { fn go(mut self) { self.items.clear() } }
+@noinline
+fn wipe(mut v: Vec[i64]) { v.clear() }
+@noinline
+fn wipe_all(mut o: Vec[Vec[i64]]) { var w: Vec[i64] = o[0]; w.clear() }
+@noinline
+fn gwipe[T](mut v: Vec[T]) { v.clear() }
+@noinline
+fn dwipe(mut w: dyn Wiper) { w.go() }
+@noinline
+fn pick(a: Vec[i64], b: Vec[i64]) -> ref Vec[i64] { if a.len() > 0 { a } else { b } }
+@noinline
+fn apply(f: fn() -> i64) -> i64 { f() }
+@noinline
+fn apply_to(v: Vec[i64], f: fn(Vec[i64]) -> i64) -> i64 { f(v) }
+@noinline
+fn apply_mut(mut v: Vec[i64], f: fn(mut Vec[i64]) -> i64) -> i64 { f(mut v) }
+@noinline
+fn wipe1(mut v: Vec[i64]) -> i64 { v.clear(); 0 }
+@noinline
+fn yes() -> bool { true }
+static mut g_v: Vec[i64] = 0
+@noinline
+fn pass(mut v: Vec[i64]) -> ref Vec[i64] { v }
+@noinline
+fn passr(v: Vec[i64]) -> ref Vec[i64] { v }
+struct Holder { kept: Vec[i64] }
+@noinline
+fn wipe_g() { g_v.clear() }
+@noinline
+fn zapper() with { Zap } { Zap.zap() }
+effect Zap { sync fn zap() }
+@noinline
+fn touch(mut v: Vec[i64]) -> ref Vec[i64] { v.clear(); v }
+// ---
+local ## let ## var w = v ## w.clear()
+local ## assign ## var w: Vec[i64] = Vec.new(); w = v ## w.clear()
+local ## ifx ## var w = if yes() { v } else { Vec.new() } ## w.clear()
+local ## matchx ## var w = match i { 0 => Vec.new(), _ => v } ## w.clear()
+local ## block ## var w = { let q: i64 = 1; v } ## w.clear()
+local ## lit ## var b = Bag { items: v } ## b.items.clear()
+local ## lit_m ## var b = Bag { items: v } ## b.wipe()
+local ## lit_f ## var b = Bag { items: v } ## wipe(mut b.items)
+local ## deep ## var b = Deep { bag: Bag { items: v } } ## b.bag.items.clear()
+local ## deep_m ## var b = Deep { bag: Bag { items: v } } ## b.bag.wipe()
+local ## fassign ## var b = Bag { items: Vec.new() }; b.items = v ## b.items.clear()
+local ## fassign_m ## var b = Bag { items: Vec.new() }; b.items = v ## b.wipe()
+local ## nest ## var o: Vec[Vec[i64]] = Vec.new(); o.push(v) ## var w: Vec[i64] = o[0]; w.clear()
+local ## nest_f ## var o: Vec[Vec[i64]] = Vec.new(); o.push(v) ## wipe_all(mut o)
+local ## nest_w ## var o: Vec[Vec[i64]] = Vec.new(); o.push(v) ## wipe(mut o[0])
+local ## nest_for ## var o: Vec[Vec[i64]] = Vec.new(); o.push(v) ## for w in o { var x: Vec[i64] = w; x.clear() }
+local ## nest_set ## var o: Vec[Vec[i64]] = Vec.new(); o.push(Vec.new()); o[0] = v ## var w: Vec[i64] = o[0]; w.clear()
+local ## arr ## var o = [v] ## var w: Vec[i64] = o[0]; w.clear()
+local ## tuple ## var t = (v, 1) ## t.0.clear()
+local ## tuple_d ## let (a, _) = (v, 1); var w = a ## w.clear()
+local ## opt ## let o = Option[Vec[i64]].Some(v) ## match o { .Some(w) => { var x = w; x.clear() }, .None => {} }
+local ## coal ## let o: Option[Vec[i64]] = .None; var w = o ?? v ## w.clear()
+local ## cl ## let g = || { v.clear() } ## g()
+local ## cl_f ## let g = || { wipe(mut v) } ## g()
+local ## cl_arg ## let g = || { v.clear(); 0 } ## let _ = apply(g)
+local ## cl_direct ##  ## let _ = apply(|| { v.clear(); 0 })
+local ## cl_bag ## var b = Bag { items: v }; let g = || { b.items.clear() } ## g()
+local ## cl_cl ## let g = || { let h = || { v.clear() }; h() } ## g()
+local ## pick ## var w = pick(v, v) ## w.clear()
+local ## view ## let b = Bag { items: v }; var w = b.view() ## w.clear()
+local ## gen ##  ## gwipe(mut v)
+local ## gen_f ## var b = Bag { items: v } ## gwipe(mut b.items)
+local ## dyn ## var b = Bag { items: v } ## dwipe(mut b)
+local ## dyn2 ## var b = Bag { items: v }; var d: dyn Wiper = b ## d.go()
+local ## fnp ## let f = wipe1 ## let _ = f(mut v)
+local ## fnp2 ##  ## let _ = apply_mut(mut v, wipe1)
+local ## fnp3 ##  ## let _ = apply_mut(mut v, |mut x| { x.clear(); 0 })
+local ## fnp4 ##  ## let _ = apply_to(v, |x| { var y = x; y.clear(); 0 })
+local ## take ##  ## var w = take v; w.clear(); v = w
+local ## byval ## var o: Vec[Vec[i64]] = Vec.new(); o.push(v); let u = o ## var w: Vec[i64] = u[0]; w.clear()
+local ## rm ## var w = pass(mut v) ## w.clear()
+local ## rmi ## var w = if yes() { pass(mut v) } else { Vec.new() } ## w.clear()
+local ## rr ## var w = passr(v) ## w.clear()
+local ## rmq ## let f = pass; var w = f(mut v) ## w.clear()
+local ## rmb ## var b = Bag { items: v }; var w = pass(mut b.items) ## w.clear()
+local ## rmx ## var b = Bag { items: v }; var w = b.view() ## w.push(1); w.clear()
+local ## asif ## var w: Vec[i64] = Vec.new(); if yes() { w = v } else { } ## w.clear()
+local ## hdrg ## g_v = take v; v = [1, 2]; g_v = take v; v = g_v ## wipe_g()
+local ## globf ## g_v = take v; v = g_v ## wipe_g()
+local ## clret ## let g = || { let q = v; q.len() }; var w = v ## w.clear(); let _ = g()
+local ## hdl ##  ## handle { Zap.zap() } with Zap { sync fn zap() { v.clear() } }
+local ## hdl_f ##  ## handle { zapper() } with Zap { sync fn zap() { v.clear() } }
+local ## hdl_b ##  ## handle { zapper() } with Zap { sync fn zap() { wipe(mut v) } }
+local ## strbld ## var ws: Vec[Vec[i64]] = [v, v] ## var w: Vec[i64] = ws[1]; w.clear()
+local ## setlen ##  ## v.set_len(0)
+local ## glob ## g_v = take v; v = g_v ## g_v.clear()
+local ## ptr ## let p = v as i64; var w = p as Vec[i64] ## w.clear()
+local ## match_bind ##  ## match v { w => { var x = w; x.clear() } }
+local ## for_bind ##  ## for w in [v] { var x: Vec[i64] = w; x.clear() }
+local ## handle ##  ## handle { v.clear() } with Zap { sync fn zap() { } }
+local ## retm ##  ## touch(mut v)[0] = 5
+local ## deferm ##  ## { defer { v.clear() } }
+local ## deferf ##  ## { defer wipe(mut v) }
+local ## ifcond ##  ## if wipe1(mut v) == 0 { }
+local ## chain ##  ## let _ = wipe1(mut v) + v.len()
+local ## whilec ##  ## while wipe1(mut v) != 0 { }
+field ## let ## let w = b.FIELD
+field ## letty ## let w: Vec[i64] = b.FIELD
+field ## assign ## var w: Vec[i64] = Vec.new(); w = b.FIELD
+field ## ift ## let w = if yes() { b.FIELD } else { Vec.new() }
+field ## ife ## let w = if !yes() { Vec.new() } else { b.FIELD }
+field ## ifn ## let w = if yes() { if yes() { b.FIELD } else { Vec.new() } } else { Vec.new() }
+field ## block ## let w = { let q: i64 = 1; b.FIELD }
+field ## match ## let w = match i { 0 => Vec.new(), _ => b.FIELD }
+field ## matchb ## let w = match i { 0 => Vec.new(), _ => { let q: i64 = 1; b.FIELD } }
+field ## coal ## let o: Option[Vec[i64]] = .None; let w = o ?? b.FIELD
+field ## tuple ## let t = (b.FIELD, 1); let w = t.0
+field ## tupled ## let (w, _) = (b.FIELD, 1)
+field ## opt ## let o = Option[Vec[i64]].Some(b.FIELD); let w = o ?? Vec.new()
+field ## optm ## let o = Option[Vec[i64]].Some(b.FIELD); let w = match o { .Some(x) => x, .None => Vec.new() }
+field ## arr ## let o = [b.FIELD]; let w: Vec[i64] = o[0]
+field ## push ## var o: Vec[Vec[i64]] = Vec.new(); o.push(b.FIELD); let w: Vec[i64] = o[0]
+field ## idx ## var o: Vec[Vec[i64]] = Vec.new(); o.push(Vec.new()); o[0] = b.FIELD; let w: Vec[i64] = o[0]
+field ## lit ## let h = Holder { kept: b.FIELD }; let w = h.kept
+field ## fset ## var h = Holder { kept: Vec.new() }; h.kept = b.FIELD; let w = h.kept
+field ## cast ## let p = b.FIELD as i64; let w = p as Vec[i64]
+field ## get ## let w = get_FIELD(b) ## @noinline fn get_FIELD(b: OWNER) -> ref Vec[i64] { b.FIELD }
+field ## getr ## let w = get_FIELD(b) ## @noinline fn get_FIELD(b: OWNER) -> ref Vec[i64] { return b.FIELD }
+field ## getif ## let w = get_FIELD(b) ## @noinline fn get_FIELD(b: OWNER) -> ref Vec[i64] { if yes() { return b.FIELD }; b.FIELD }
+field ## meth ## let w = b.get() ## impl OWNER { @noinline fn get(self) -> ref Vec[i64] { self.FIELD } }
+field ## getw ## let w = get_FIELD(b) ## @noinline fn get_FIELD(b: OWNER) -> ref Vec[i64] { let q = b.FIELD; q }
+field ## become ## let w = get_FIELD(b) ## @noinline fn g1_FIELD(v: Vec[i64]) -> ref Vec[i64] { v }; @noinline fn get_FIELD(b: OWNER) -> ref Vec[i64] { become g1_FIELD(b.FIELD) }
+field ## passid ## let w = g1_FIELD(b.FIELD) ## @noinline fn g1_FIELD(v: Vec[i64]) -> ref Vec[i64] { v }
+field ## deep ## let d = D_FIELD { inner: b }; let w = d.inner.FIELD ## struct D_FIELD { inner: OWNER }
+field ## alias ## let c = b; let w = c.FIELD
+field ## closure ## let g = || b.FIELD; let w = g()
+field ## forin ## var w: Vec[i64] = Vec.new(); for x in [b.FIELD] { w = x }
+field ## global ## gl_FIELD = b.FIELD; let w = gl_FIELD ## static mut gl_FIELD: Vec[i64] = 0
+field ## try ## let w = th_FIELD(b) catch { Vec.new() } ## @noinline fn th_FIELD(b: OWNER) -> ref Vec[i64] throws str { b.FIELD }
+field ## catch ## let w = (nope_FIELD() catch { b.FIELD }) ## @noinline fn nope_FIELD() -> ref Vec[i64] throws str { throw "x" }
+field ## handle ## let w = handle { b.FIELD } with Zap { sync fn zap() { } }
+field ## arg ## return rd_FIELD(mut b, b.FIELD, i) ## @noinline fn rd_FIELD(mut b: OWNER, w: Vec[i64], i: i64) -> i64 { if i >= 0 && i < w.len() { b.FIELD.clear(); return w[i] }; 0 }
+field ## argm ## return b.rd(b.FIELD, i) ## impl OWNER { @noinline fn rd(mut self, w: Vec[i64], i: i64) -> i64 { if i >= 0 && i < w.len() { self.FIELD.clear(); return w[i] }; 0 } }
+field ## argw ## return rd_FIELD(mut b, b.FIELD, i) ## @noinline fn rd_FIELD(mut b: OWNER, w: Vec[i64], i: i64) -> i64 { if i >= 0 && i < w.len() { b.wipe(); return w[i] }; 0 }
+field ## argfn ## let f = rd_FIELD; return f(mut b, b.FIELD, i) ## @noinline fn rd_FIELD(mut b: OWNER, w: Vec[i64], i: i64) -> i64 { if i >= 0 && i < w.len() { b.wipe(); return w[i] }; 0 }
+field ## argcl ## let f = |w: Vec[i64]| { if i >= 0 && i < w.len() { b.wipe(); return w[i] }; 0 }; return f(b.FIELD)
+field ## init ## let src = [1, 2, 3]; b.FIELD = src; let w = src
+field ## initl ## let src: Vec[i64] = [1, 2, 3]; b = OWNER { FIELD: src }; let w = src
+field ## initif ## let src: Vec[i64] = [1, 2, 3]; b = OWNER { FIELD: if yes() { src } else { Vec.new() } }; let w = src
+field ## initp ## var src: Vec[i64] = [1, 2, 3]; b = mk_FIELD(src); let w = b.FIELD ## @noinline fn mk_FIELD(take v: Vec[i64]) -> OWNER { OWNER { FIELD: v } }
+field ## swap ## var c = OWNER { FIELD: [7, 8] }; let w = c.FIELD; b.FIELD = c.FIELD

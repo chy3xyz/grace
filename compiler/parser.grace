@@ -3147,7 +3147,8 @@ fn is_trailing_closure_ahead(p: ParseCtx) -> bool {
     var limit: i64 = 0
     while limit < 12 {
         let k = p_peek_kind(p, i)
-        if k == TK_EOF || k == TK_RBRACE || k == TK_SEMI { return false }
+        // A closure's parameters hold no `{`: in `{ match x { 1 => ... } }` the arrow is an arm's
+        if k == TK_EOF || k == TK_LBRACE || k == TK_RBRACE || k == TK_SEMI { return false }
         if k == TK_FATARROW { return true }
         i += 1
         limit += 1

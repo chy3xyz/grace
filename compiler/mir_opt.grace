@@ -132,6 +132,9 @@ fn build_fn_kind(m: MirMod) -> Vec[i64] {
     kind
 }
 
+// 1 = keep `a * b + c` as two roundings (set by `opt-check`, see `opt_fuse_fma`)
+pub static mut g_opt_no_fma: i64 = 0
+
 // Reusable module-wide scratch buffers for scalar/CFG/GVN/SCCP/dom/alloca_fwd passes.
 // Allocated ONCE per `mir_optimize` invocation so per-function passes do zero heap churn.
 struct OptCtx {
@@ -15378,9 +15381,11 @@ fn opt_sink_cmp_for_select_fast(mut m: MirMod, fid: i64, mut fcfg: MirFastCfg, m
 ///                       -> SSA scalar/loop/vector optimization rounds -> `analyze_leaf`
 /// Contracts single-use `fadd(fmul(a, b), c)` -> `MOP_FFMA(a, b, c)` and
 /// `vadd(vmul(a, b), c)` -> `MOP_VFMA(a, b, c)` on `f64`/`f32` and float SIMD vectors
-/// inside hot functions at `-O3`.
+/// inside hot functions at `-O3`. A fused operation rounds once instead of twice, so this is the
+/// pass that lets `f64` results differ from `-O0` in the last bit; `opt-check` turns it off.
 @cold
 pub fn opt_fuse_fma(mut m: MirMod, fid: i64) -> i64 {
+    if g_opt_no_fma != 0 { return 0 }
     if fid < 0 || fid >= m.fn_entry_bb.len() || m.fn_entry_bb[fid] < 0 { return 0 }
     // Fast pre-check: find candidate FADD/VADD whose operand is same-block FMUL/VMUL (zero allocs if none!)
     var has_cand = false

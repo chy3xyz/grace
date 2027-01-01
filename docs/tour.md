@@ -322,7 +322,7 @@ fn main() -> i64 {
 
 Grace uses deterministic cleanup for owned containers. Within `with Arena.new() { ... }`, allocations use a bump pointer and the runtime releases the arena’s slabs together on scope exit.
 
-Grace’s **Octagon/DBM prover** checks index bounds, nonzero divisors and `requires` preconditions. MIR lowering uses these proofs to omit redundant runtime checks. See [Static Verification & DBM](./verification.html).
+Grace’s **relational (DBM) prover** checks index bounds, nonzero divisors and `requires` preconditions. MIR lowering uses these proofs to omit redundant runtime checks. See [Static Verification & DBM](./verification.html).
 
 ```grace
 enum Tree {
