@@ -2246,6 +2246,7 @@ fn http_conn_reserve(s: i64, max_conn: i64) -> bool {
         if cur >= max_conn { return false }
         if __atomic.cas(addr, cur, cur + 1) != 0 { return true }
     }
+    return false
 }
 
 pub fn grace_http_conn_release(s: i64) {
