@@ -317,6 +317,7 @@ fn __http_tls_conn_entry(app: HttpServer, fd: i64, remote_ip: str, scfg: TlsServ
         conn.close_and_recycle()
         return 0
     }
+    if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
 
     // 1. Multiplexed HTTP/2 over TLS 1.3 (ALPN "h2")
     if str.eq(conn.alpn(), "h2") {
@@ -343,6 +344,7 @@ fn __http_tls_conn_entry(app: HttpServer, fd: i64, remote_ip: str, scfg: TlsServ
                 }
                 break
             }
+            if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
             if hreq.reject_status == 431 {
                 __rt.http_limit_diag(app, "max_header_bytes exceeded (HTTP/2)")
                 let _ = h2s.send_response(hreq.stream_id, 431, "text/plain; charset=utf-8", "", Bytes.from_str("Request Header Fields Too Large\n"))
@@ -400,6 +402,7 @@ fn __http_tls_conn_entry(app: HttpServer, fd: i64, remote_ip: str, scfg: TlsServ
             continue
         }
         if rc == 1 {
+            if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
             if !conn.write_all(out_wire) { break }
             if rx.len() == 0 {
                 req_deadline = 0
@@ -410,6 +413,7 @@ fn __http_tls_conn_entry(app: HttpServer, fd: i64, remote_ip: str, scfg: TlsServ
             continue
         }
         if rc == 2 {
+            if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
             let _ = conn.write_all(out_wire)
             break
         }

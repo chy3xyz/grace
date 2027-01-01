@@ -1723,7 +1723,10 @@ fn h2s_pump_one(mut s: H2ServerConn) -> bool {
 }
 
 fn h2s_handshake(mut s: H2ServerConn) -> bool {
-    if !h2s_ensure_rx(mut s, 24) { s.err = "h2s_preface_eof"; return false }
+    if !h2s_ensure_rx(mut s, 24) {
+        if str.len(s.err) == 0 { s.err = "h2s_preface_eof" }
+        return false
+    }
     if !s.rx.slice_eq_str(0, 24, H2_PREFACE) {
         s.err = "h2s_bad_client_preface"
         return false

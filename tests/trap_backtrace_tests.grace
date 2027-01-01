@@ -25,74 +25,61 @@ fn run_src_mode(
     if str.len(manifest) > 0 {
         let _ = fs.write_text(fs.path_join(dir, "package.grace"), manifest)
     }
+    let bin = fs.path_join(dir, if release { "prog_rel" } else { "prog_dev" })
+    let _ = fs.remove(bin)
+    let _ = fs.remove(bin + ".exe")
+    let cache_dir = fs.path_join(dir, "cache")
+    let _ = fs.mkdir_all(cache_dir)
+
     var argv = StrVec.new()
     argv.push(gbin)
-    if release {
-        let bin = fs.path_join(dir, "prog_rel")
-        argv.push("build")
-        argv.push("--release")
-        argv.push("--checked-arith")
-        argv.push(path)
-        argv.push("-o")
-        argv.push(bin)
-        var bcmd = sys.Command.from_argv(argv)
-        bcmd.env_clear()
-        bcmd.env("GRACE_NO_CACHE", "1")
-        bcmd.stdout(sys.STDIO_NULL)
-        bcmd.stderr(sys.STDIO_PIPE)
-        var bchild = bcmd.spawn()
-        assert bchild.is_valid()
-        var bout = Bytes.new()
-        while true {
-            let _ = bchild.poll_stderr(5000)
-            let chunk = bchild.read_stderr(4096)
-            if chunk.len() == 0 { break }
-            bout.push_bytes(chunk)
-        }
-        let brc = bchild.wait()
-        bchild.close_pipes()
-        if brc != 0 { return RunRes { exit_code: brc, stderr: bout.to_str() } }
-        var rargv = StrVec.new()
-        rargv.push(bin)
-        var rcmd = sys.Command.from_argv(rargv)
-        rcmd.env_clear()
-        if str.len(bt) > 0 { rcmd.env("GRACE_BACKTRACE", bt) }
-        rcmd.stdout(sys.STDIO_NULL)
-        rcmd.stderr(sys.STDIO_PIPE)
-        var rchild = rcmd.spawn()
-        assert rchild.is_valid()
-        var rout = Bytes.new()
-        while true {
-            let _ = rchild.poll_stderr(5000)
-            let chunk = rchild.read_stderr(4096)
-            if chunk.len() == 0 { break }
-            rout.push_bytes(chunk)
-        }
-        let rrc = rchild.wait()
-        rchild.close_pipes()
-        return RunRes { exit_code: rrc, stderr: rout.to_str() }
-    }
-    argv.push("run")
+    argv.push("build")
+    if release { argv.push("--release") }
     argv.push("--checked-arith")
     argv.push(path)
-    var cmd = sys.Command.from_argv(argv)
-    cmd.env_clear()
-    cmd.env("GRACE_NO_CACHE", "1")
-    if str.len(bt) > 0 { cmd.env("GRACE_BACKTRACE", bt) }
-    cmd.stdout(sys.STDIO_NULL)
-    cmd.stderr(sys.STDIO_PIPE)
-    var child = cmd.spawn()
-    assert child.is_valid()
-    var out = Bytes.new()
+    argv.push("-o")
+    argv.push(bin)
+    // Build with inherited OS environment (preserving TEMP/LOCALAPPDATA/USERPROFILE
+    // on Windows so grace never falls back to C:\WINDOWS\grace-cache) plus an explicit
+    // writable cache directory, and only clear the environment when running the binary.
+    var bcmd = sys.Command.from_argv(argv)
+    bcmd.env("GRACE_NO_CACHE", "1")
+    bcmd.env("GRACE_CACHE_DIR", cache_dir)
+    bcmd.stdout(sys.STDIO_NULL)
+    bcmd.stderr(sys.STDIO_PIPE)
+    var bchild = bcmd.spawn()
+    assert bchild.is_valid()
+    var bout = Bytes.new()
     while true {
-        let _ = child.poll_stderr(5000)
-        let chunk = child.read_stderr(4096)
+        let _ = bchild.poll_stderr(5000)
+        let chunk = bchild.read_stderr(4096)
         if chunk.len() == 0 { break }
-        out.push_bytes(chunk)
+        bout.push_bytes(chunk)
     }
-    let rc = child.wait()
-    child.close_pipes()
-    RunRes { exit_code: rc, stderr: out.to_str() }
+    let brc = bchild.wait()
+    bchild.close_pipes()
+    if brc != 0 { return RunRes { exit_code: brc, stderr: bout.to_str() } }
+
+    let run_bin = if fs.is_file(bin + ".exe") { bin + ".exe" } else { bin }
+    var rargv = StrVec.new()
+    rargv.push(run_bin)
+    var rcmd = sys.Command.from_argv(rargv)
+    rcmd.env_clear()
+    if str.len(bt) > 0 { rcmd.env("GRACE_BACKTRACE", bt) }
+    rcmd.stdout(sys.STDIO_NULL)
+    rcmd.stderr(sys.STDIO_PIPE)
+    var rchild = rcmd.spawn()
+    assert rchild.is_valid()
+    var rout = Bytes.new()
+    while true {
+        let _ = rchild.poll_stderr(5000)
+        let chunk = rchild.read_stderr(4096)
+        if chunk.len() == 0 { break }
+        rout.push_bytes(chunk)
+    }
+    let rrc = rchild.wait()
+    rchild.close_pipes()
+    RunRes { exit_code: rrc, stderr: rout.to_str() }
 }
 
 fn run_src(gbin: str, dir: str, name: str, code: str, bt: str, manifest: str) -> RunRes with fs.Read + fs.Write {
