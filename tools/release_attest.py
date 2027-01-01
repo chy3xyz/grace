@@ -152,18 +152,25 @@ def run_cmd_template(
         sig_path = Path(f"{target}.sig")
     if digest is None:
         digest = sha256_file(target)
+    values = {
+        "file": str(target),
+        "sig": str(sig_path),
+        "digest": digest,
+    }
     has_file_placeholder = False
+
+    def _subst(m: re.Match) -> str:
+        nonlocal has_file_placeholder
+        key = m.group(1)
+        if key == "file":
+            has_file_placeholder = True
+        return values[key]
+
     cmd = []
     for tok in raw_tokens:
         if os.name == "nt" and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
             tok = tok[1:-1]
-        if "{file}" in tok:
-            has_file_placeholder = True
-            tok = tok.replace("{file}", str(target))
-        if "{sig}" in tok:
-            tok = tok.replace("{sig}", str(sig_path))
-        if "{digest}" in tok:
-            tok = tok.replace("{digest}", digest)
+        tok = PLACEHOLDER_RE.sub(_subst, tok)
         cmd.append(tok)
     if not has_file_placeholder:
         cmd.append(str(target))
@@ -181,31 +188,38 @@ def run_cmd_template(
 
 
 def find_signature_files(dist: Path) -> set[str]:
+    """Return all `.sig` files in `dist` root and recursively under `dist/signatures/`."""
     found = set()
-    if (dist / "SHA256SUMS.txt.sig").is_file():
-        found.add("SHA256SUMS.txt.sig")
+    for p in dist.iterdir():
+        if p.is_file() and p.name.endswith(".sig"):
+            found.add(p.name)
     sig_dir = dist / "signatures"
     if sig_dir.is_dir():
-        for p in sig_dir.iterdir():
-            if p.is_file() and p.name.endswith(".sig"):
-                found.add(f"signatures/{p.name}")
+        for p in sig_dir.rglob("*.sig"):
+            if p.is_file():
+                found.add(p.relative_to(dist).as_posix())
     return found
 
 
 def clean_stale_signatures(dist: Path) -> None:
-    """Remove leftover signature files so unsigned or failed runs never ship stale signatures."""
-    primary_sig = dist / "SHA256SUMS.txt.sig"
-    if primary_sig.is_file():
-        primary_sig.unlink()
+    """Remove leftover `.sig` files in dist root and under signatures/ so unsigned or failed runs never ship stale signatures."""
+    for p in dist.iterdir():
+        if p.is_file() and p.name.endswith(".sig"):
+            p.unlink()
     sig_dir = dist / "signatures"
     if sig_dir.is_dir():
-        for p in sig_dir.iterdir():
-            if p.is_file() and p.name.endswith(".sig"):
+        for p in sig_dir.rglob("*.sig"):
+            if p.is_file():
                 p.unlink()
-        try:
-            sig_dir.rmdir()
-        except OSError:
-            pass
+        for d in sorted(
+            [sig_dir, *(p for p in sig_dir.rglob("*") if p.is_dir())],
+            key=lambda x: len(x.parts),
+            reverse=True,
+        ):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
 
 
 def generate(args) -> int:
@@ -231,9 +245,13 @@ def generate(args) -> int:
     if not dist.is_dir():
         print(f"error: {dist} is not a directory", file=sys.stderr)
         return 1
+    clean_stale_signatures(dist)
     files = sorted(
         p.name for p in dist.iterdir()
-        if p.is_file() and p.name not in GENERATED_FILES and not p.name.startswith(".")
+        if p.is_file()
+        and p.name not in GENERATED_FILES
+        and not p.name.startswith(".")
+        and not p.name.endswith(".sig")
     )
     if not files:
         print(f"error: no release artifacts found in {dist}", file=sys.stderr)
@@ -292,7 +310,6 @@ def generate(args) -> int:
 
     signature = None
     sig_path = dist / "SHA256SUMS.txt.sig"
-    clean_stale_signatures(dist)
 
     if args.sign_cmd:
         targets = [("SHA256SUMS.txt", sums_path, sig_path)]
@@ -307,6 +324,7 @@ def generate(args) -> int:
                 args.sign_cmd, target_path, out_sig, digest=digest, label="sign-cmd"
             ):
                 print(f"error: signing command failed for {name}", file=sys.stderr)
+                clean_stale_signatures(dist)
                 return 1
             if not out_sig.is_file() or out_sig.stat().st_size == 0:
                 print(
@@ -314,6 +332,7 @@ def generate(args) -> int:
                     f"{name} at {out_sig.relative_to(dist).as_posix()}",
                     file=sys.stderr,
                 )
+                clean_stale_signatures(dist)
                 return 1
             if args.verify_cmd and not run_cmd_template(
                 args.verify_cmd, target_path, out_sig, digest=digest, label="verify-cmd"
@@ -323,7 +342,7 @@ def generate(args) -> int:
                     "(invalid, tampered or stale signature)",
                     file=sys.stderr,
                 )
-                out_sig.unlink()
+                clean_stale_signatures(dist)
                 return 1
             entries[name] = {
                 "sig": out_sig.relative_to(dist).as_posix(),
@@ -472,6 +491,13 @@ def verify(args) -> int:
         return 1
     need_sig = args.require_signature or args.verify_cmd or prov_sig is not None
     if not need_sig:
+        stray_sigs = find_signature_files(dist)
+        if stray_sigs:
+            print(
+                f"error: unexpected signature files in unsigned dist: {sorted(stray_sigs)}",
+                file=sys.stderr,
+            )
+            return 1
         print(f"verified {len(checksums)} artifact(s): checksums, SPDX SBOM and provenance consistent (unsigned)")
         return 0
 
@@ -482,8 +508,15 @@ def verify(args) -> int:
         print("error: provenance does not record a valid signature", file=sys.stderr)
         return 1
 
+    has_scoped_fields = any(k in prov_sig for k in ("signatures", "scope", "covered_files"))
     entries = prov_sig.get("signatures")
-    if isinstance(entries, dict):
+    if has_scoped_fields:
+        if not isinstance(entries, dict):
+            print(
+                "error: malformed provenance signatures record (scoped provenance requires a signatures map)",
+                file=sys.stderr,
+            )
+            return 1
         scope = prov_sig.get("scope")
         if scope not in ("sums", "all"):
             print(f"error: invalid signature scope in provenance: {scope!r}", file=sys.stderr)
@@ -507,32 +540,47 @@ def verify(args) -> int:
                 file=sys.stderr,
             )
             return 1
-        listed_sigs = {
-            entry["sig"] for entry in entries.values()
-            if isinstance(entry, dict) and isinstance(entry.get("sig"), str)
+        expected_sigs = {
+            "SHA256SUMS.txt.sig" if name == "SHA256SUMS.txt" else f"signatures/{name}.sig"
+            for name in expected
         }
-        found_sigs = find_signature_files(dist)
-        if found_sigs != listed_sigs:
+        sums_sha = sha256_file(sums_path)
+        if prov_sig.get("signed_file") != "SHA256SUMS.txt":
             print(
-                f"error: stray or missing signature files in dist: "
-                f"unexpected {sorted(found_sigs - listed_sigs)}, missing {sorted(listed_sigs - found_sigs)}",
+                f"error: provenance signed_file mismatch: expected 'SHA256SUMS.txt', got {prov_sig.get('signed_file')!r}",
                 file=sys.stderr,
             )
             return 1
-        sums_sha = sha256_file(sums_path)
+        if prov_sig.get("signed_sha256") != sums_sha:
+            print(
+                "error: stale signature: provenance top-level signed_sha256 does not match SHA256SUMS.txt",
+                file=sys.stderr,
+            )
+            return 1
+        seen_sig_paths = set()
         for name in sorted(expected):
             entry = entries[name]
             if not isinstance(entry, dict):
                 print(f"error: malformed signature entry for {name}", file=sys.stderr)
                 return 1
+            canonical_rel = "SHA256SUMS.txt.sig" if name == "SHA256SUMS.txt" else f"signatures/{name}.sig"
+            rel_sig = entry.get("sig")
+            if rel_sig != canonical_rel or rel_sig in seen_sig_paths:
+                print(
+                    f"error: non-canonical or aliased signature path for {name}: "
+                    f"expected {canonical_rel!r}, got {rel_sig!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            seen_sig_paths.add(rel_sig)
             try:
-                out_sig = resolve_signature_path(dist, entry.get("sig"))
+                out_sig = resolve_signature_path(dist, rel_sig)
             except ValueError as e:
                 print(f"error: invalid signature path for {name}: {e}", file=sys.stderr)
                 return 1
             if not out_sig.is_file() or out_sig.stat().st_size == 0:
                 print(
-                    f"error: missing or empty signature file {entry.get('sig')} for {name}",
+                    f"error: missing or empty signature file {rel_sig} for {name}",
                     file=sys.stderr,
                 )
                 return 1
@@ -565,6 +613,14 @@ def verify(args) -> int:
                     file=sys.stderr,
                 )
                 return 1
+        found_sigs = find_signature_files(dist)
+        if found_sigs != expected_sigs:
+            print(
+                f"error: stray or missing signature files in dist: "
+                f"unexpected {sorted(found_sigs - expected_sigs)}, missing {sorted(expected_sigs - found_sigs)}",
+                file=sys.stderr,
+            )
+            return 1
     else:
         # Backward-compatible single-signature record (legacy releases).
         if prov_sig.get("file") != sig_path.name:
@@ -580,6 +636,12 @@ def verify(args) -> int:
         sums_sha = sha256_file(sums_path)
         if find_signature_files(dist) != {"SHA256SUMS.txt.sig"}:
             print("error: unexpected signature files in dist for single-signature provenance", file=sys.stderr)
+            return 1
+        if "signed_file" in prov_sig and prov_sig.get("signed_file") != "SHA256SUMS.txt":
+            print(
+                f"error: provenance signed_file mismatch: {prov_sig.get('signed_file')!r}",
+                file=sys.stderr,
+            )
             return 1
         if "signed_sha256" in prov_sig and prov_sig.get("signed_sha256") != sums_sha:
             print(
@@ -819,7 +881,88 @@ def selftest(_args) -> int:
         assert ver(dist) == 1, "expected malformed SBOM rejection"
         (dist / "sbom.spdx.json").write_text(orig_sbom, encoding="utf-8")
 
-    print("ok: release_attest selftest (generate, verify, SPDXRef-DOCUMENT, --commit, {file}/{sig}/{digest}, signed, unsigned-with-require, tampered/stale signature, batch coverage, tamper, traversal, empty/dup sums, malformed SBOM)")
+        # 12. Hardening checks (all 7 defects):
+        # 12a. Legacy downgrade (`signatures: null` or missing when `scope: "all"`) rejected.
+        assert gen(dist, sign_cmd=sign_cmd, require_signature=True, verify_cmd=verify_cmd, sign_targets="all") == 0
+        full_prov = json.loads((dist / "PROVENANCE.json").read_text(encoding="utf-8"))
+        for bad_sigs in (None, [], "bad"):
+            downgraded = json.loads(json.dumps(full_prov))
+            downgraded["signature"]["signatures"] = bad_sigs
+            (dist / "PROVENANCE.json").write_text(json.dumps(downgraded, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            assert ver(dist, require_signature=True, verify_cmd=verify_cmd) == 1, f"expected downgrade rejection for signatures={bad_sigs!r}"
+        missing_sigs = json.loads(json.dumps(full_prov))
+        del missing_sigs["signature"]["signatures"]
+        (dist / "PROVENANCE.json").write_text(json.dumps(missing_sigs, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert ver(dist, require_signature=True, verify_cmd=verify_cmd) == 1, "expected rejection when scope=all lacks signatures"
+        (dist / "PROVENANCE.json").write_text(json.dumps(full_prov, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        # 12b. Stray `.sig` in dist root or nested under signatures/ rejected on signed AND unsigned releases.
+        (dist / "stray.sig").write_bytes(b"stray\n")
+        assert ver(dist, require_signature=True, verify_cmd=verify_cmd) == 1, "expected stray root .sig rejection on signed release"
+        (dist / "stray.sig").unlink()
+        nested_dir = dist / "signatures" / "nested"
+        nested_dir.mkdir(parents=True, exist_ok=True)
+        (nested_dir / "sneaky.sig").write_bytes(b"sneaky\n")
+        assert ver(dist, require_signature=True, verify_cmd=verify_cmd) == 1, "expected nested stray .sig rejection on signed release"
+        (nested_dir / "sneaky.sig").unlink()
+        nested_dir.rmdir()
+        assert ver(dist, require_signature=True, verify_cmd=verify_cmd) == 0
+
+        # 12c. Aliasing / non-canonical signature paths rejected.
+        aliased = json.loads(json.dumps(full_prov))
+        aliased["signature"]["signatures"][tar_name]["sig"] = "SHA256SUMS.txt.sig"
+        aliased["signature"]["signatures"][tar_name]["sig_sha256"] = aliased["signature"]["sha256"]
+        (dist / "PROVENANCE.json").write_text(json.dumps(aliased, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert ver(dist, require_signature=True, verify_cmd=verify_cmd) == 1, "expected aliased sig path rejection"
+        (dist / "PROVENANCE.json").write_text(json.dumps(full_prov, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        # 12d. Tampered top-level `signed_file` or `signed_sha256` rejected.
+        bad_sf = json.loads(json.dumps(full_prov))
+        bad_sf["signature"]["signed_file"] = tar_name
+        (dist / "PROVENANCE.json").write_text(json.dumps(bad_sf, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert ver(dist, require_signature=True, verify_cmd=verify_cmd) == 1, "expected tampered signed_file rejection"
+        bad_ss = json.loads(json.dumps(full_prov))
+        bad_ss["signature"]["signed_sha256"] = "0" * 64
+        (dist / "PROVENANCE.json").write_text(json.dumps(bad_ss, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert ver(dist, require_signature=True, verify_cmd=verify_cmd) == 1, "expected tampered top-level signed_sha256 rejection"
+        (dist / "PROVENANCE.json").write_text(json.dumps(full_prov, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        # 12e. Stray `.sig` in unsigned dist rejected; leftover root `*.sig` cleaned by `generate` (never hashed into SHA256SUMS.txt).
+        (dist / "leftover.tar.gz.sig").write_bytes(b"leftover\n")
+        assert gen(dist) == 0, "unsigned generate must clean leftover root *.sig"
+        assert not (dist / "leftover.tar.gz.sig").exists(), "leftover root .sig should be cleaned"
+        assert "leftover.tar.gz.sig" not in (dist / "SHA256SUMS.txt").read_text(encoding="utf-8")
+        assert ver(dist) == 0
+        (dist / "unsigned_stray.sig").write_bytes(b"stray\n")
+        assert ver(dist) == 1, "expected stray root .sig rejection on unsigned release"
+        (dist / "unsigned_stray.sig").unlink()
+        (dist / "signatures" / "deep").mkdir(parents=True, exist_ok=True)
+        (dist / "signatures" / "deep" / "stray.sig").write_bytes(b"stray\n")
+        assert ver(dist) == 1, "expected nested stray .sig rejection on unsigned release"
+        clean_stale_signatures(dist)
+        assert ver(dist) == 0
+
+        # 12f. Mid-batch signing failure cleans up partial signatures cleanly.
+        fail_on_zip_code = (
+            "import hashlib,hmac,pathlib,sys;"
+            f"key=b'{_TEST_HMAC_KEY}';"
+            "p=pathlib.Path(sys.argv[1]);sig=pathlib.Path(sys.argv[2]);digest=sys.argv[3];"
+            f"sys.exit(1) if p.name=='{zip_name}' else None;"
+            "sig.parent.mkdir(parents=True,exist_ok=True);"
+            "sig.write_text(hmac.new(key,(p.name+':'+digest).encode(),hashlib.sha256).hexdigest()+'\\n')"
+        )
+        fail_mid_cmd = f'"{py}" -c "{fail_on_zip_code}" {{file}} {{sig}} {{digest}}'
+        assert gen(dist, sign_cmd=fail_mid_cmd, sign_targets="all") == 1, "expected mid-batch signing failure"
+        assert find_signature_files(dist) == set(), f"partial signatures leaked on mid-batch failure: {find_signature_files(dist)}"
+
+    # 12g. Single-pass template substitution preserves literal `{sig}` / `{file}` in paths.
+    with tempfile.TemporaryDirectory(prefix="grace_{sig}_{file}_") as td_lit:
+        dist_lit = Path(td_lit)
+        (dist_lit / "artifact.tar.gz").write_bytes(b"literal placeholder path test\n")
+        assert gen(dist_lit, sign_cmd=sign_cmd, require_signature=True, verify_cmd=verify_cmd, sign_targets="all") == 0
+        assert ver(dist_lit, require_signature=True, verify_cmd=verify_cmd) == 0
+
+    print("ok: release_attest selftest (generate, verify, SPDXRef-DOCUMENT, --commit, {file}/{sig}/{digest}, signed, unsigned-with-require, tampered/stale signature, batch coverage, downgrade/stray/aliasing/mid-batch/literal-placeholder hardening, tamper, traversal, empty/dup sums, malformed SBOM)")
     return 0
 
 

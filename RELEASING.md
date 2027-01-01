@@ -245,7 +245,7 @@ python3 tools/release_attest.py generate --dist "${DIST_DIR}" --version "${TAG}"
   --verify-cmd "gpg --verify {sig} {file}"
 python3 tools/release_attest.py verify --dist "${DIST_DIR}" --require-signature \
   --verify-cmd "gpg --verify {sig} {file}"
-# gh release create/upload does not recurse into directories; publish the .sig files explicitly:
+# gh release create/upload flattens asset paths (no subdirectories); publish the .sig files explicitly:
 gh release create "${TAG}" "${DIST_DIR}"/*.tar.gz "${DIST_DIR}"/*.zip \
   "${DIST_DIR}"/SHA256SUMS.txt "${DIST_DIR}"/SHA256SUMS.txt.sig \
   "${DIST_DIR}"/sbom.spdx.json "${DIST_DIR}"/PROVENANCE.json \
@@ -253,7 +253,19 @@ gh release create "${TAG}" "${DIST_DIR}"/*.tar.gz "${DIST_DIR}"/*.zip \
   --title "Grace ${TAG}" --generate-notes
 ```
 
-`verify` then checks that every artifact in `SHA256SUMS.txt` plus `SHA256SUMS.txt` itself has a signature, that each signature's recorded digest matches the current target file and signature file, that no stray `.sig` files exist, and that `--verify-cmd` succeeds for every target — rejecting missing, tampered, stale, or partial-coverage signatures.
+Because GitHub Releases serves all assets in a flat namespace, consumers downloading a `--sign-targets all` release must move the per-archive `.sig` files (every `.sig` except `SHA256SUMS.txt.sig`) back into `signatures/` before running `verify`:
+
+```sh
+mkdir -p "${DL_DIR}/signatures"
+for s in "${DL_DIR}"/*.sig; do
+  [ "$(basename "$s")" = "SHA256SUMS.txt.sig" ] && continue
+  mv "$s" "${DL_DIR}/signatures/"
+done
+python3 tools/release_attest.py verify --dist "${DL_DIR}" --require-signature \
+  --verify-cmd "gpg --verify {sig} {file}"
+```
+
+`verify` then checks that every artifact in `SHA256SUMS.txt` plus `SHA256SUMS.txt` itself has a canonical signature (`SHA256SUMS.txt.sig` and `signatures/<archive>.sig`), that each signature's recorded digest and top-level `signed_file`/`signed_sha256` match the current files, that no stray `.sig` files exist in the root or under `signatures/`, and that `--verify-cmd` succeeds for every target — rejecting missing, aliased, downgraded, tampered, stale, or partial-coverage signatures.
 
 ## Release Asset Naming
 
