@@ -1,8 +1,11 @@
 // Strings: `str` is shared, not owned, so it is freed only where nothing else can refer to it. A `var` frees what
 // it replaces, and a function that builds its result hands it over.
 
+use std.collections.{Dict}
 use std.fs
+use std.json
 use std.str
+use std.sync.{Mutex, Shared}
 use std.sys
 
 @noinline fn mk(n: i64) -> str { str.repeat("abcdefgh", n) }
@@ -84,3 +87,75 @@ test "strings and closures do not leak" {
     assert(t > 0)
     assert(resident_kb() - base < 6000)
 }
+
+// Functions that keep the text they are given, directly, through another name and through other functions
+struct In { items: Vec[str], s: str }
+struct Queue { inner: Shared[Mutex[In]] }
+impl Queue {
+    fn push(self, s: str) { var g = self.inner.get().lock(); g.get_mut().items.push(s); g.get_mut().s = s; g.unlock() }
+    fn ok(self) -> bool { var g = self.inner.get().lock(); let yes = same(g.get().items[0]) && same(g.get().s); g.unlock(); yes }
+}
+fn k_field(mut n: N, s: str) { n.s = s }
+fn k_push(mut v: In, s: str) { v.items.push(s) }
+fn k_deep(mut v: In, s: str) { k_push(mut v, s) }
+fn k_alias(mut v: In, s: str) { let p = s; var q = ""; q = p; v.items.push(q) }
+fn k_branch(mut v: In, a: str, b: str, c: bool) { k_push(mut v, if c { a } else { b }) }
+fn keep_all(mut n: N, mut v: In, q: Queue) {
+    let a = mk(8); k_field(mut n, a)
+    let b = mk(8); k_push(mut v, b)
+    let c = mk(8); k_deep(mut v, c)
+    let d = mk(8); k_alias(mut v, d)
+    let e = mk(8); let f = mk(8); k_branch(mut v, e, f, true); k_branch(mut v, e, f, false)
+    var g = ""; g = mk(8); k_push(mut v, g)
+    let h = mk(8); let i = h; k_push(mut v, i)
+    k_push(mut v, mk(8)); k_push(mut v, mk(4) + mk(4))
+    let j = mk(8); q.push(j)
+}
+
+test "a function may keep the text it was given" {
+    for round in 0..3 {
+        var n = N { s: "" }; var v = In { items: Vec.new(), s: "" }
+        let q = Queue { inner: Shared.new(Mutex.new(In { items: Vec.new(), s: "" })) }
+        keep_all(mut n, mut v, q)
+        assert(same(n.s))
+        assert(v.items.len() == 9)
+        for s in v.items { assert(same(s)) }
+        assert(q.ok())
+    }
+}
+
+fn m1(c: bool) -> str { if c { return "" } mk(8) }
+fn m2(c: bool) -> str { if c { "lit" } else { mk(8) } }
+fn m3(k: i64) -> str { if k == 0 { return "zero" } if k == 1 { return "one" } let t = mk(7); t + "abcdefgh" }
+fn m4() -> str { var s = "never assigned"; s }
+fn m5(c: bool) -> str { if c { return mk(1) } let s = "a name for a literal"; let t = s; t }
+
+test "a function that returns text it made or a literal hands both over" {
+    for i in 0..3 {
+        assert(m1(true) == "" && same(m1(false)) && m2(true) == "lit" && same(m2(false)))
+        assert(m3(0) == "zero" && m3(1) == "one" && same(m3(2)) && m4() == "never assigned" && m5(false) == "a name for a literal" && m5(true) == "abcdefgh")
+        let a = if i > 0 { mk(8) } else { "first" }
+        churn(); assert(if i > 0 { same(a) } else { a == "first" })
+        let b = mk(8); var c = "x"; c = b; if i > 0 { c = b }; c += "y"; assert(same(b) && str.len(c) == 65)
+    }
+}
+
+fn len2(a: str, b: str) -> i64 { str.len(a) + str.len(b) }
+fn upto(s: str, n: i64) -> str { if str.len(s) <= n { return s + "" } str.slice(s, 0, n) }
+fn put(mut sb: StringBuilder, s: str) { sb.push_str(s) }
+fn pairs(k: str) -> Dict { var d = Dict.new(); d.set(k + "k", mk(20000)); d.set("other", d.get(k + "k")); d }
+
+test "text made for a call is freed after it" {
+    let before = resident_kb()
+    var n = 0
+    for i in 0..400 {
+        n += len2(mk(20000), mk(20000) + "x") + str.len(upto(upto(mk(20000), 150000), 140000)) + str.len(m1(i < 0)) // 160 KB each
+        var sb = StringBuilder.new(); put(mut sb, mk(20000)); n += sb.len()
+        n += Bytes.from_str(mk(20000)).len() + json.parse("[\"" + mk(20000) + "\"]").root_kind() + pairs("k").len()
+        let a = if i >= 0 { mk(20000) } else { "" }
+        var c = ""; c = a; n += str.len(c)
+    }
+    assert(n > 0)
+    if before > 0 { assert(resident_kb() - before < 30000) } // 800 MB were asked for
+}
+

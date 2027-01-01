@@ -25,6 +25,7 @@ extern "C" {
     fn GetFileAttributesExW(path: i64, level: i64, info: i64) -> i64
     fn GetFileInformationByHandle(h: i64, info: i64) -> i64
     fn GetFullPathNameW(path: i64, size: i64, buf: i64, part: i64) -> i64
+    fn GetFinalPathNameByHandleW(h: i64, buf: i64, size: i64, flags: i64) -> i64
     fn DeleteFileW(path: i64) -> i64
     fn RemoveDirectoryW(path: i64) -> i64
     fn CreateDirectoryW(path: i64, security: i64) -> i64
@@ -47,6 +48,13 @@ extern "C" {
     fn GetTempPathW(size: i64, buf: i64) -> i64
     fn GetStdHandle(id: i64) -> i64
     fn GetConsoleMode(h: i64, mode: i64) -> i64
+    fn SetConsoleMode(h: i64, mode: i64) -> i64
+    fn GetConsoleOutputCP() -> i64
+    fn SetConsoleOutputCP(cp: i64) -> i64
+    fn SetStdHandle(id: i64, h: i64) -> i64
+    fn ReadConsoleInputW(h: i64, records: i64, size: i64, count: i64) -> i64
+    fn GetNumberOfConsoleInputEvents(h: i64, count: i64) -> i64
+    fn SetConsoleCtrlHandler(handler: i64, add: i64) -> i64
     fn GetConsoleScreenBufferInfo(h: i64, info: i64) -> i64
     fn ReadConsoleW(h: i64, data: i64, size: i64, count: i64, control: i64) -> i64
     fn CreatePipe(reader: i64, writer: i64, security: i64, size: i64) -> i64
@@ -58,6 +66,10 @@ extern "C" {
     fn CreateProcessW(app: i64, cmd: i64, process_sa: i64, thread_sa: i64, inherit: i64, flags: i64, env: i64, cwd: i64, startup: i64, info: i64) -> i64
     fn OpenProcess(access: i64, inherit: i64, pid: i64) -> i64
     fn TerminateProcess(h: i64, code: i64) -> i64
+    fn ResumeThread(h: i64) -> i64
+    fn CreateJobObjectW(security: i64, name: i64) -> i64
+    fn AssignProcessToJobObject(job: i64, process: i64) -> i64
+    fn TerminateJobObject(job: i64, code: i64) -> i64
     fn WaitForSingleObject(h: i64, millis: i64) -> i64
     fn WaitForMultipleObjects(count: i64, handles: i64, all: i64, millis: i64) -> i64
     fn GetExitCodeProcess(h: i64, code: i64) -> i64
@@ -93,6 +105,7 @@ const ERROR_INVALID_HANDLE: i64 = 6
 const ERROR_NO_MORE_FILES: i64 = 18
 const ERROR_NOT_SUPPORTED: i64 = 50
 const ERROR_ALREADY_EXISTS: i64 = 183
+const ERROR_OPERATION_ABORTED: i64 = 995
 const ERROR_ENVVAR_NOT_FOUND: i64 = 203
 const FILETIME_UNIX_EPOCH: i64 = 116444736000000000
 const IO_CHUNK: i64 = 65536
@@ -224,7 +237,59 @@ fn full_path(wide: i64) -> i64 {
     0
 }
 
+// Where the file or directory `path` really is, or "" if it cannot be opened. Junctions, symbolic links,
+// 8.3 names, `\\?\` prefixes and stream suffixes all lead to the same answer.
+fn final_path(path: str) -> str {
+    let p = wide_path(path)
+    if p == 0 { return dup_str("") }
+    let h = CreateFileW(p, 0, SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    grace_free(p)
+    if h == -1 { return dup_str("") }
+    let buf = grace_alloc(65538)
+    let n = win_u32(GetFinalPathNameByHandleW(h, buf, 32768, 0))
+    close_handle(h)
+    if n == 0 || n >= 32768 { grace_free(buf); return dup_str("") }
+    let found = utf8(buf)
+    grace_free(buf)
+    if str.starts_with(found, "\\\\?\\UNC\\") { return str.concat("\\\\", str.slice(found, 8, str.len(found))) }
+    if str.starts_with(found, "\\\\?\\") { return str.slice(found, 4, str.len(found)) }
+    found
+}
+
+// As on other systems, links are resolved for as much of the path as exists.
 pub fn grace_fs_abs_path(path: str) -> str {
+    let full = lexical_abs(path)
+    let root = root_len(full)
+    var end = str.len(full)
+    while end > 0 {
+        let found = final_path(str.slice(full, 0, end))
+        if str.len(found) > 0 { return if end >= str.len(full) { found } else { grace_fs_path_join(found, str.slice(full, end + 1, str.len(full))) } }
+        if end <= root { break }
+        end -= 1
+        while end > root && !sep(str.byte_at(full, end)) { end -= 1 }
+    }
+    full
+}
+
+/// `[volume, file index, hard links]` of what `path` leads to
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool {
+    let p = wide_path(path)
+    if p == 0 || out.len() < 3 { return false }
+    let h = CreateFileW(p, 0, SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    grace_free(p)
+    if h == -1 { return false }
+    let info = __mem.stack_alloc(56) // BY_HANDLE_FILE_INFORMATION
+    let ok = win_u32(GetFileInformationByHandle(h, info)) != 0
+    close_handle(h)
+    if !ok { return false }
+    out[0] = __mem.load_u32(info, 28) & 0xFFFFFFFF
+    out[1] = ((__mem.load_u32(info, 44) & 0xFFFFFFFF) << 32) | (__mem.load_u32(info, 48) & 0xFFFFFFFF)
+    out[2] = __mem.load_u32(info, 40) & 0xFFFFFFFF
+    true
+}
+
+// An absolute path without `.` and `..`, as written
+fn lexical_abs(path: str) -> str {
     if str.len(path) == 0 { return grace_sys_cwd() }
     let raw = win_utf8_to_utf16(__mem.ptr_of(path))
     if raw == 0 { return dup_str("") }
@@ -462,6 +527,12 @@ pub fn sql_read_into(fd: i64, off: i64, n: i64, mut out: Bytes) -> bool {
     if !sql_transfer(fd, off, bytes_data(out), n, false) { return false }
     out.set_len(n)
     true
+}
+
+pub fn sql_read_at(fd: i64, off: i64, dst: i64, n: i64) -> bool {
+    if n == 0 { return true }
+    if fd < 0 || off < 0 || n < 0 || dst == 0 || off > RT_I64_MAX - n { return false }
+    sql_transfer(fd, off, dst, n, false)
 }
 
 pub fn sql_write(fd: i64, off: i64, data: Bytes) -> bool {
@@ -1065,6 +1136,9 @@ fn read_console(h: i64, dst: i64) -> i64 {
     // At most 3075 UTF-8 bytes can result, fitting in the 4096-byte buffer.
     let console = Bytes.zeroed(2052)
     let wide = bytes_data(console)
+    let control = Bytes.zeroed(16) // CONSOLE_READCONSOLE_CONTROL: wake up on ctrl+d
+    __mem.store_i32(bytes_data(control), 0, 16)
+    __mem.store_i32(bytes_data(control), 8, 1 << 4)
     while true {
         var count = 0
         if g_stdin_surrogate != 0 {
@@ -1073,9 +1147,19 @@ fn read_console(h: i64, dst: i64) -> i64 {
             count = 1
         }
         var units: i64 = 0
-        let ok = win_u32(ReadConsoleW(h, wide + 2 * count, 1024, __mem.addr_of(units), 0))
-        if ok == 0 || win_u32(units) == 0 { return 0 }
+        let ok = win_u32(ReadConsoleW(h, wide + 2 * count, 1024, __mem.addr_of(units), bytes_data(control)))
+        if win_u32(units) == 0 {
+            // A handler took ctrl+c: the line is gone, the input is not over
+            if win_u32(GetLastError()) == ERROR_OPERATION_ABORTED { continue }
+            return 0
+        }
+        if ok == 0 { return 0 }
         count += win_u32(units)
+        // Ctrl+D on an empty line ends the input. After other text it only sends the line.
+        if __mem.load_u16(wide, 2 * (count - 1)) == 4 {
+            count -= 1
+            if count == 0 { return 0 }
+        }
         let last = __mem.load_u16(wide, 2 * (count - 1))
         if last >= 0xD800 && last <= 0xDBFF {
             g_stdin_surrogate = last
@@ -1213,8 +1297,10 @@ pub fn grace_time_sleep_ns(ns: i64) {
 // Child processes. Construct the mutable command line expected by
 // CreateProcessW, without invoking a shell or interpreting metacharacters.
 const STARTF_USESTDHANDLES: i64 = 0x100
+const CREATE_SUSPENDED: i64 = 0x4
 const CREATE_NEW_PROCESS_GROUP: i64 = 0x200
 const CREATE_UNICODE_ENVIRONMENT: i64 = 0x400
+const CREATE_NO_WINDOW: i64 = 0x8000000
 const EXTENDED_STARTUPINFO_PRESENT: i64 = 0x80000
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: i64 = 0x20002
 const DUPLICATE_SAME_ACCESS: i64 = 2
@@ -1549,31 +1635,106 @@ pub fn grace_fs_unlock_lock(fd: i64) {
     sql_close(fd)
 }
 
-pub fn grace_sys_kill(pid: i64, sig: i64) -> bool {
-    if pid <= 0 { return false }
-    if sig == 0 {
-        if pid == win_u32(GetCurrentProcessId()) { return true }
-        var code: i64 = 0
-        if pid <= 0xFFFFFFFF {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-            if h != 0 && h != -1 {
-                let alive = win_u32(GetExitCodeProcess(h, __mem.addr_of(code))) != 0 && win_u32(code) == STILL_ACTIVE
-                close_handle(h)
-                return alive
-            }
-        }
-        return win_u32(GetExitCodeProcess(pid, __mem.addr_of(code))) != 0 && win_u32(code) == STILL_ACTIVE
+// `spawn_ex` hands out process handles as pids. Remember which numbers are
+// handles, so a real process with the same id is never mistaken for a child,
+// and keep the job that holds everything a new session starts.
+const CHILD_NEXT: i64 = 0
+const CHILD_PROC: i64 = 8
+const CHILD_JOB: i64 = 16
+static mut g_children_lock: i64 = 0
+static mut g_children: i64 = 0
+static mut g_close_handler: i64 = 0
+
+// A new session has a console of its own, so closing ours does not reach it. End it here.
+// Windows runs this on a thread of its own, which has no Grace thread state.
+extern "C" fn console_close_handler(event: i64) -> i64 {
+    if win_u32(event) <= 1 { return 0 } // ctrl+c and ctrl+break
+    // Waiting for a lock needs the thread state, so only try
+    var tries: i64 = 0
+    while rt_core.grace_mutex_try_lock(__mem.addr_of(g_children_lock)) == 0 {
+        tries += 1
+        if tries > 200 { return 0 }
+        let _ = os_sleep_ns(1_000_000)
     }
-    if pid <= 0xFFFFFFFF {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid)
-        if h != 0 && h != -1 {
-            let ok = win_u32(TerminateProcess(h, 1)) != 0
-            close_handle(h)
-            return ok
-        }
+    var c = g_children
+    while c != 0 {
+        let job = __mem.load_i64(c, CHILD_JOB)
+        if job != 0 { let _ = TerminateJobObject(job, 1) }
+        c = __mem.load_i64(c, CHILD_NEXT)
     }
-    win_u32(TerminateProcess(pid, 1)) != 0
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_children_lock))
+    0
 }
+
+fn child_add(proc: i64, job: i64) {
+    if job != 0 && __atomic.xchg(__mem.addr_of(g_close_handler), 1) == 0 {
+        let fp: extern "C" fn(i64) -> i64 = console_close_handler
+        let _ = SetConsoleCtrlHandler(fp as i64, 1)
+    }
+    let c = grace_alloc(24)
+    __mem.store_i64(c, CHILD_PROC, proc)
+    __mem.store_i64(c, CHILD_JOB, job)
+    rt_core.grace_mutex_lock(__mem.addr_of(g_children_lock))
+    __mem.store_i64(c, CHILD_NEXT, g_children)
+    g_children = c
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_children_lock))
+}
+
+// Closes the handle under the lock, before Windows can give its number to
+// another child or a concurrent kill can use it.
+fn child_close(proc: i64) {
+    rt_core.grace_mutex_lock(__mem.addr_of(g_children_lock))
+    var prev: i64 = 0
+    var c = g_children
+    while c != 0 && __mem.load_i64(c, CHILD_PROC) != proc {
+        prev = c
+        c = __mem.load_i64(c, CHILD_NEXT)
+    }
+    if c != 0 {
+        let next = __mem.load_i64(c, CHILD_NEXT)
+        if prev == 0 { g_children = next } else { __mem.store_i64(prev, CHILD_NEXT, next) }
+        close_handle(__mem.load_i64(c, CHILD_JOB))
+        grace_free(c)
+    }
+    close_handle(proc)
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_children_lock))
+}
+
+fn handle_alive(h: i64) -> bool {
+    var code: i64 = 0
+    win_u32(GetExitCodeProcess(h, __mem.addr_of(code))) != 0 && win_u32(code) == STILL_ACTIVE
+}
+
+// 1 or 0 for a child, -1 when `pid` is not one
+fn signal_child(pid: i64, sig: i64, group: bool) -> i64 {
+    rt_core.grace_mutex_lock(__mem.addr_of(g_children_lock))
+    var c = g_children
+    while c != 0 && __mem.load_i64(c, CHILD_PROC) != pid { c = __mem.load_i64(c, CHILD_NEXT) }
+    var res: i64 = -1
+    if c != 0 {
+        let job = __mem.load_i64(c, CHILD_JOB)
+        res = if sig == 0 { if handle_alive(pid) { 1 } else { 0 } }
+              else if group && job != 0 { success(TerminateJobObject(job, 1)) }
+              else { success(TerminateProcess(pid, 1)) }
+    }
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_children_lock))
+    res
+}
+
+fn signal_process(pid: i64, sig: i64, group: bool) -> bool {
+    if pid <= 0 { return false }
+    let child = signal_child(pid, sig, group)
+    if child >= 0 { return child == 1 }
+    if sig == 0 && pid == win_u32(GetCurrentProcessId()) { return true }
+    if pid > 0xFFFFFFFF { return false }
+    let h = OpenProcess(if sig == 0 { PROCESS_QUERY_LIMITED_INFORMATION } else { PROCESS_TERMINATE }, 0, pid)
+    if h == 0 || h == -1 { return false }
+    let ok = if sig == 0 { handle_alive(h) } else { win_u32(TerminateProcess(h, 1)) != 0 }
+    close_handle(h)
+    ok
+}
+
+pub fn grace_sys_kill(pid: i64, sig: i64) -> bool { signal_process(pid, sig, false) }
 
 // DirCap fd isolation is POSIX-only; Windows falls back to lexical path checks.
 pub fn grace_fs_dir_open(root: str) -> i64 { let _ = root; -1 }
@@ -1646,11 +1807,34 @@ pub fn grace_sys_env_entries() -> StrVec {
 
 pub fn grace_sys_setsid() -> i64 { -1 }
 pub fn grace_sys_ignore_sigpipe() {}
-pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool { grace_sys_kill(pid, sig) }
+pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool { signal_process(pid, sig, true) }
 pub fn grace_sys_suspend_self() {}
-pub fn grace_sys_sigint_enable() -> i64 { 0 }
-pub fn grace_sys_sigint_poll() -> i64 { 0 }
-pub fn grace_sys_sigint_disable() {}
+static mut g_sigint_flag: i64 = 0
+
+// Windows runs this on a thread of its own, which has no Grace thread state
+extern "C" fn console_ctrl_handler(event: i64) -> i64 {
+    if win_u32(event) > 1 { return 0 } // closing the window or logging off still ends the program
+    __atomic.store(__mem.addr_of(g_sigint_flag), 1)
+    1
+}
+
+pub fn grace_sys_sigint_enable() -> i64 {
+    __atomic.store(__mem.addr_of(g_sigint_flag), 0)
+    let fp: extern "C" fn(i64) -> i64 = console_ctrl_handler
+    let _ = SetConsoleCtrlHandler(fp as i64, 0) // never twice
+    let _ = SetConsoleCtrlHandler(0, 0) // a parent such as Git Bash may have left ctrl+c ignored
+    success(SetConsoleCtrlHandler(fp as i64, 1))
+}
+
+pub fn grace_sys_sigint_poll() -> i64 {
+    if __atomic.xchg(__mem.addr_of(g_sigint_flag), 0) != 0 { 1 } else { 0 }
+}
+
+pub fn grace_sys_sigint_disable() {
+    let fp: extern "C" fn(i64) -> i64 = console_ctrl_handler
+    let _ = SetConsoleCtrlHandler(fp as i64, 0)
+    __atomic.store(__mem.addr_of(g_sigint_flag), 0)
+}
 pub fn grace_sys_exec_replace(argv: StrVec) -> i64 { let _ = argv; -1 }
 
 fn find_in_custom_path(path_val: str, bin: str) -> str {
@@ -1751,7 +1935,19 @@ fn spawn_redirected_ex(app: i64, cmd: i64, env_ptr: i64, cwd_ptr: i64, flags: i6
         __mem.store_i64(si, 104, list)
         if win_u32(CreateProcessW(app, cmd, 0, 0, 1, flags | EXTENDED_STARTUPINFO_PRESENT, env_ptr, cwd_ptr, si, pi)) != 0 {
             proc = __mem.load_i64(pi, 0)
-            close_handle(__mem.load_i64(pi, 8))
+            let main_thread = __mem.load_i64(pi, 8)
+            var job: i64 = 0
+            if (flags & CREATE_SUSPENDED) != 0 {
+                // Join the job before the first instruction, so nothing it starts is left out
+                job = CreateJobObjectW(0, 0)
+                if job != 0 && win_u32(AssignProcessToJobObject(job, proc)) == 0 {
+                    close_handle(job)
+                    job = 0
+                }
+                let _ = ResumeThread(main_thread)
+            }
+            close_handle(main_thread)
+            child_add(proc, job)
         }
     }
     DeleteProcThreadAttributeList(list)
@@ -1832,7 +2028,9 @@ pub fn grace_sys_spawn_ex(
         if duplicate_stdio(in_src, si + 80, GENERIC_READ) &&
            duplicate_stdio(out_src, si + 88, GENERIC_WRITE) &&
            duplicate_stdio(err_src, si + 96, GENERIC_WRITE) {
-            var flags: i64 = if new_session != 0 { CREATE_NEW_PROCESS_GROUP } else { 0 }
+            // A new session has no terminal: its programs get an unseen console of their own, so
+            // they cannot take our keys, change our console or draw on it
+            var flags: i64 = if new_session != 0 { CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_SUSPENDED } else { 0 }
             var env_blk = Bytes.new()
             var env_ptr: i64 = 0
             if use_custom_env != 0 {
@@ -1866,8 +2064,10 @@ pub fn grace_sys_spawn_ex(
     proc
 }
 
-pub fn grace_sys_fd_write(fd: i64, data: Bytes) -> i64 {
-    if fd <= 0 { return -1 }
+pub fn grace_sys_fd_write(fd0: i64, data: Bytes) -> i64 {
+    if fd0 <= 0 { return -1 }
+    let tty = tty_find(fd0)
+    let fd = if tty != 0 { __mem.load_i64(tty, TTY_OUT) } else { fd0 }
     let total = data.len()
     if total == 0 { return 0 }
     var written: i64 = 0
@@ -1887,20 +2087,25 @@ pub fn grace_sys_fd_write(fd: i64, data: Bytes) -> i64 {
 
 pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
     if fd <= 0 || max_bytes <= 0 { return Bytes.new() }
+    let tty = tty_find(fd)
+    if tty != 0 { return tty_read(tty, max_bytes) }
     let want = if max_bytes > 1048576 { 1048576 } else { max_bytes }
     var buf = Bytes.with_capacity(want)
     var n: i64 = 0
-    if win_u32(ReadFile(fd, bytes_data(buf), want, __mem.addr_of(n), 0)) == 0 {
+    let ok = win_u32(ReadFile(fd, bytes_data(buf), want, __mem.addr_of(n), 0)) != 0
+    let got = win_u32(n)
+    if !ok || got <= 0 {
+        rt_core.grace_bytes_free(__mem.ptr_of(buf))
         return Bytes.new()
     }
-    let got = win_u32(n)
-    if got <= 0 { return Bytes.new() }
     buf.set_len(got)
     buf
 }
 
 pub fn grace_sys_fd_poll_read(fd: i64, timeout_ms: i64) -> i64 {
     if fd <= 0 { return -1 }
+    let tty = tty_find(fd)
+    if tty != 0 { return tty_poll(tty, timeout_ms) }
     let deadline = if timeout_ms > 0 { os_monotonic_ns() + timeout_ms * 1_000_000 } else { 0 }
     while true {
         var avail: i64 = 0
@@ -1922,7 +2127,7 @@ pub fn grace_sys_fd_poll_read(fd: i64, timeout_ms: i64) -> i64 {
 }
 
 pub fn grace_sys_fd_close(fd: i64) {
-    if fd > 0 { close_handle(fd) }
+    if fd > 0 && !tty_close(fd) { close_handle(fd) }
 }
 
 pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 {
@@ -1933,7 +2138,7 @@ pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 {
     if w != 0 { return -1 }
     var code: i64 = 0
     let ok = win_u32(GetExitCodeProcess(pid, __mem.addr_of(code))) != 0
-    close_handle(pid)
+    child_close(pid)
     if ok { win_u32(code) } else { -1 }
 }
 
@@ -1968,7 +2173,8 @@ pub fn grace_term_color_enabled(fd: i64) -> i64 {
 }
 
 pub fn grace_term_size(fd: i64) -> i64 {
-    let h = win_term_handle(if fd >= 0 { fd } else { 2 })
+    let tty = tty_find(fd)
+    let h = if tty != 0 { __mem.load_i64(tty, TTY_OUT) } else { win_term_handle(if fd >= 0 { fd } else { 2 }) }
     if h != 0 && h != -1 {
         let info = Bytes.zeroed(24)
         if win_u32(GetConsoleScreenBufferInfo(h, bytes_data(info))) != 0 {
@@ -1986,10 +2192,239 @@ pub fn grace_term_size(fd: i64) -> i64 {
     (80 << 32) | 24
 }
 
-pub fn grace_term_open_tty() -> i64 { -1 }
-pub fn grace_term_enter_raw(fd: i64, mut saved: Bytes) -> i64 { let _ = fd; saved.clear(); 0 }
-pub fn grace_term_restore(fd: i64, saved: Bytes) -> i64 { let _ = fd; let _ = saved; 0 }
-pub fn grace_term_capture_start(mut fds: Vec[i64]) -> i64 { fds.clear(); 0 }
-pub fn grace_term_capture_stop(read_fd: i64, saved_out: i64, saved_err: i64) { let _ = read_fd; let _ = saved_out; let _ = saved_err }
+// The console has one handle for input and one for output. An open terminal is known by its
+// input handle, and this record holds the rest.
+const CP_UTF8: i64 = 65001
+const TTY_NEXT: i64 = 0
+const TTY_IN: i64 = 8
+const TTY_OUT: i64 = 16
+const TTY_RAW: i64 = 24 // the input mode to keep, 0 when not raw
+const TTY_HIGH: i64 = 32 // first half of a surrogate pair
+const TTY_LEN: i64 = 40
+const TTY_OUT_RAW: i64 = 48 // the output mode to keep
+const TTY_BUF: i64 = 56
+const TTY_BUF_SIZE: i64 = 1024
+const TTY_EVENTS: i64 = 64 // at most this many events, of 20 bytes, at once
+const ENABLE_EXTENDED_FLAGS: i64 = 0x80 // without quick edit, which keeps the mouse from us
+const ENABLE_VIRTUAL_TERMINAL_INPUT: i64 = 0x200
+const DISABLE_NEWLINE_AUTO_RETURN: i64 = 8
+static mut g_ttys_lock: i64 = 0
+static mut g_ttys: i64 = 0
+
+fn tty_find(fd: i64) -> i64 {
+    if __atomic.load(__mem.addr_of(g_ttys)) == 0 { return 0 }
+    rt_core.grace_mutex_lock(__mem.addr_of(g_ttys_lock))
+    var t = g_ttys
+    while t != 0 && __mem.load_i64(t, TTY_IN) != fd { t = __mem.load_i64(t, TTY_NEXT) }
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_ttys_lock))
+    t
+}
+
+fn open_console(name: str) -> i64 {
+    let p = win_utf8_to_utf16(__mem.ptr_of(name))
+    if p == 0 { return -1 }
+    let h = CreateFileW(p, GENERIC_READ | GENERIC_WRITE, SHARE_READ_WRITE, 0, OPEN_EXISTING, 0, 0)
+    grace_free(p)
+    h
+}
+
+pub fn grace_term_open_tty() -> i64 {
+    let input = open_console("CONIN$")
+    if input == -1 { return -1 }
+    let output = open_console("CONOUT$")
+    if output == -1 || !os_console_utf8(output) {
+        close_handle(output)
+        close_handle(input)
+        return -1
+    }
+    let t = grace_calloc(1, TTY_BUF + TTY_BUF_SIZE)
+    __mem.store_i64(t, TTY_IN, input)
+    __mem.store_i64(t, TTY_OUT, output)
+    rt_core.grace_mutex_lock(__mem.addr_of(g_ttys_lock))
+    __mem.store_i64(t, TTY_NEXT, g_ttys)
+    __atomic.store(__mem.addr_of(g_ttys), t)
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_ttys_lock))
+    input
+}
+
+fn tty_close(fd: i64) -> bool {
+    let tty = tty_find(fd)
+    if tty == 0 { return false }
+    rt_core.grace_mutex_lock(__mem.addr_of(g_ttys_lock))
+    if g_ttys == tty {
+        __atomic.store(__mem.addr_of(g_ttys), __mem.load_i64(tty, TTY_NEXT))
+    } else {
+        var t = g_ttys
+        while __mem.load_i64(t, TTY_NEXT) != tty { t = __mem.load_i64(t, TTY_NEXT) }
+        __mem.store_i64(t, TTY_NEXT, __mem.load_i64(tty, TTY_NEXT))
+    }
+    rt_core.grace_mutex_unlock(__mem.addr_of(g_ttys_lock))
+    close_handle(__mem.load_i64(tty, TTY_OUT))
+    close_handle(fd)
+    grace_free(tty)
+    true
+}
+
+pub fn grace_term_enter_raw(fd: i64, mut saved: Bytes) -> i64 {
+    saved.clear()
+    let tty = tty_find(fd)
+    if tty == 0 { return 0 }
+    let out = __mem.load_i64(tty, TTY_OUT)
+    var im: i64 = 0
+    var om: i64 = 0
+    if win_u32(GetConsoleMode(fd, __mem.addr_of(im))) == 0 || win_u32(GetConsoleMode(out, __mem.addr_of(om))) == 0 { return 0 }
+    im = win_u32(im)
+    om = win_u32(om)
+    // Keys and the mouse arrive as the escape sequences other systems send. Ctrl+C is a key.
+    let raw = ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT
+    if win_u32(SetConsoleMode(fd, raw)) == 0 { return 0 }
+    let _ = SetConsoleMode(out, om | 5 | DISABLE_NEWLINE_AUTO_RETURN)
+    __mem.store_i64(tty, TTY_OUT_RAW, om | 5 | DISABLE_NEWLINE_AUTO_RETURN)
+    __mem.store_i64(tty, TTY_RAW, raw)
+    saved.push_u32_le(im)
+    saved.push_u32_le(om)
+    1
+}
+
+pub fn grace_term_restore(fd: i64, saved: Bytes) -> i64 {
+    let tty = tty_find(fd)
+    if tty == 0 || saved.len() != 8 { return 0 }
+    __mem.store_i64(tty, TTY_RAW, 0)
+    let p = bytes_data(saved)
+    let _ = SetConsoleMode(__mem.load_i64(tty, TTY_OUT), win_u32(__mem.load_i32(p, 4)))
+    success(SetConsoleMode(fd, win_u32(__mem.load_i32(p, 0)) | ENABLE_EXTENDED_FLAGS))
+}
+
+fn tty_push(tty: i64, b: i64) {
+    let n = __mem.load_i64(tty, TTY_LEN)
+    __mem.store_u8(tty, TTY_BUF + n, b)
+    __mem.store_i64(tty, TTY_LEN, n + 1)
+}
+
+fn tty_push_char(tty: i64, unit: i64) {
+    let high = __mem.load_i64(tty, TTY_HIGH)
+    __mem.store_i64(tty, TTY_HIGH, 0)
+    var c = unit
+    if unit >= 0xD800 && unit <= 0xDBFF {
+        __mem.store_i64(tty, TTY_HIGH, unit)
+        return
+    }
+    if unit >= 0xDC00 && unit <= 0xDFFF {
+        if high == 0 { return }
+        c = 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00)
+    }
+    if c < 0x80 { tty_push(tty, c); return }
+    if c < 0x800 { tty_push(tty, 0xC0 | (c >> 6)) }
+    else {
+        if c < 0x10000 { tty_push(tty, 0xE0 | (c >> 12)) }
+        else {
+            tty_push(tty, 0xF0 | (c >> 18))
+            tty_push(tty, 0x80 | ((c >> 12) & 63))
+        }
+        tty_push(tty, 0x80 | ((c >> 6) & 63))
+    }
+    tty_push(tty, 0x80 | (c & 63))
+}
+
+// Takes waiting events and keeps the text in them. Returns false when the console is gone.
+fn tty_take_events(tty: i64) -> bool {
+    let input = __mem.load_i64(tty, TTY_IN)
+    let records = Bytes.zeroed(TTY_EVENTS * 20)
+    let p = bytes_data(records)
+    while __mem.load_i64(tty, TTY_LEN) == 0 {
+        var waiting: i64 = 0
+        if win_u32(GetNumberOfConsoleInputEvents(input, __mem.addr_of(waiting))) == 0 { return false }
+        if win_u32(waiting) == 0 { return true }
+        var got: i64 = 0
+        if win_u32(ReadConsoleInputW(input, p, TTY_EVENTS, __mem.addr_of(got))) == 0 { return false }
+        var i: i64 = 0
+        while i < win_u32(got) {
+            let e = p + i * 20
+            i += 1
+            if __mem.load_u16(e, 0) != 1 { continue } // KEY_EVENT
+            let unit = __mem.load_u16(e, 14)
+            // Alt and digits on the number pad give their character when alt is let go
+            let down = __mem.load_i32(e, 4) != 0
+            if unit == 0 || (!down && __mem.load_u16(e, 10) != 18) { continue }
+            var times = if down { __mem.load_u16(e, 8) } else { 1 }
+            // A held key repeats; 4 bytes for every event always fit
+            if times > 3 { times = 3 }
+            while times > 0 { tty_push_char(tty, unit); times -= 1 }
+        }
+    }
+    true
+}
+
+fn tty_poll(tty: i64, timeout_ms: i64) -> i64 {
+    let input = __mem.load_i64(tty, TTY_IN)
+    let deadline = if timeout_ms > 0 { os_monotonic_ns() + timeout_ms * 1_000_000 } else { 0 }
+    while true {
+        // Programs started in the same console may leave it in another mode
+        let raw = __mem.load_i64(tty, TTY_RAW)
+        var mode: i64 = 0
+        if raw != 0 && win_u32(GetConsoleMode(input, __mem.addr_of(mode))) != 0 && win_u32(mode) != raw {
+            let _ = SetConsoleMode(input, raw)
+        }
+        let out = __mem.load_i64(tty, TTY_OUT)
+        let out_raw = __mem.load_i64(tty, TTY_OUT_RAW)
+        if raw != 0 && win_u32(GetConsoleMode(out, __mem.addr_of(mode))) != 0 && win_u32(mode) != out_raw {
+            let _ = SetConsoleMode(out, out_raw)
+        }
+        if raw != 0 && win_u32(GetConsoleOutputCP()) != CP_UTF8 { let _ = SetConsoleOutputCP(CP_UTF8) }
+        if raw == 0 {
+            // Lines are read by ReadConsoleW, which waits by itself
+            return 1
+        }
+        if !tty_take_events(tty) { return 1 }
+        if __mem.load_i64(tty, TTY_LEN) > 0 { return 1 }
+        var wait = INFINITE
+        if timeout_ms >= 0 {
+            let rest = if timeout_ms > 0 { deadline - os_monotonic_ns() } else { 0 }
+            if rest <= 0 { return 0 }
+            wait = (rest + 999_999) / 1_000_000
+        }
+        let w = win_u32(WaitForSingleObject(input, wait))
+        if w != 0 && w != WAIT_TIMEOUT { return 1 }
+    }
+    0
+}
+
+fn tty_read(tty: i64, max_bytes: i64) -> Bytes {
+    if __mem.load_i64(tty, TTY_RAW) == 0 {
+        let line = Bytes.zeroed(4096)
+        let n = read_console(__mem.load_i64(tty, TTY_IN), bytes_data(line))
+        var text = Bytes.new()
+        text.push_bytes_slice(line, 0, if n < max_bytes { n } else { max_bytes })
+        return text
+    }
+    let _ = tty_poll(tty, -1)
+    let have = __mem.load_i64(tty, TTY_LEN)
+    let n = if have < max_bytes { have } else { max_bytes }
+    var out = Bytes.with_capacity(n)
+    var i: i64 = 0
+    while i < n { out.push(__mem.load_u8(tty, TTY_BUF + i)); i += 1 }
+    while i < have { __mem.store_u8(tty, TTY_BUF + i - n, __mem.load_u8(tty, TTY_BUF + i)); i += 1 }
+    __mem.store_i64(tty, TTY_LEN, have - n)
+    out
+}
+
+pub fn grace_term_capture_start(mut fds: Vec[i64]) -> i64 {
+    fds.clear()
+    var r: i64 = 0
+    var w: i64 = 0
+    if win_u32(CreatePipe(__mem.addr_of(r), __mem.addr_of(w), 0, IO_CHUNK)) == 0 { return 0 }
+    fds.push(r); fds.push(GetStdHandle(-11)); fds.push(GetStdHandle(-12))
+    let _ = SetStdHandle(-11, w)
+    let _ = SetStdHandle(-12, w)
+    1
+}
+
+pub fn grace_term_capture_stop(read_fd: i64, saved_out: i64, saved_err: i64) {
+    let w = GetStdHandle(-11)
+    let _ = SetStdHandle(-11, saved_out)
+    let _ = SetStdHandle(-12, saved_err)
+    close_handle(w)
+    close_handle(read_fd)
+}
 pub fn grace_sandbox_landlock_abi() -> i64 { 0 }
 pub fn grace_sandbox_landlock_apply(write_roots: StrVec, allow_net: i64) -> str { let _ = write_roots; let _ = allow_net; dup_str("Landlock is Linux-only") }

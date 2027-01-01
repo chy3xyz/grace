@@ -52,9 +52,16 @@ fn cli_slab_push(mut slab: Bytes, s: str) -> i64 {
 }
 
 fn cli_slab_push_slice(mut slab: Bytes, s: str, start: i64, end: i64) -> i64 {
-    if end <= start { return 0 }
-    let sub = str.slice(s, start, end)
-    cli_slab_push(mut slab, sub)
+    let slen = str.len(s)
+    var i: i64 = if start < 0 { 0 } else { start }
+    let lim = if end > slen { slen } else { end }
+    if lim <= i { return 0 }
+    let off = slab.len()
+    while i < lim {
+        slab.push(s[i])
+        i += 1
+    }
+    cli_pack(off, slab.len() - off)
 }
 
 fn cli_slab_str(slab: Bytes, w: i64) -> str {
@@ -80,6 +87,36 @@ fn cli_slab_eq_seg(slab: Bytes, w: i64, s: str, start: i64, slen: i64) -> bool {
         i += 1
     }
     true
+}
+
+fn cli_str_eq_seg(s: str, start: i64, slen: i64, lit: str) -> bool {
+    if slen != str.len(lit) { return false }
+    var i: i64 = 0
+    while i < slen {
+        if s[start + i] != lit[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn cli_utf8_next(s: str, k: i64, alen: i64) -> i64 {
+    if k >= alen { return alen }
+    let b0 = s[k]
+    var width: i64 = 1
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        width = 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+        width = 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+        width = 4
+    }
+    var lim = k + width
+    if lim > alen { lim = alen }
+    var nk = k + 1
+    while nk < lim && (s[nk] & 0xC0) == 0x80 {
+        nk += 1
+    }
+    nk
 }
 
 // ===========================================================================
@@ -109,6 +146,8 @@ pub struct PureCli {
     vl_next: Vec,
     // Positionals (cleared on each parse)
     pos_str: Vec,
+    error_str: Vec,
+    strict_mode: bool,
     wants_help_flag: i64,
     wants_ver_flag: i64,
 }
@@ -191,11 +230,36 @@ fn cli_record_val(mut c: PureCli, sp: i64, vw: i64) {
     }
 }
 
+fn cli_record_error(mut c: PureCli, message: str) {
+    var slab = c.dyn_slab
+    let entry = cli_slab_push(mut slab, message)
+    var errors = c.error_str
+    errors.push(entry)
+}
+
+fn cli_record_error_seg(mut c: PureCli, prefix: str, s: str, start: i64, end: i64) {
+    var slab = c.dyn_slab
+    let off = slab.len()
+    slab.push_str(prefix)
+    let slen = str.len(s)
+    var i: i64 = if start < 0 { 0 } else { start }
+    let lim = if end > slen { slen } else { end }
+    while i < lim {
+        slab.push(s[i])
+        i += 1
+    }
+    let entry = cli_pack(off, slab.len() - off)
+    var errors = c.error_str
+    errors.push(entry)
+}
+
 fn cli_reset_parsed(mut c: PureCli) {
     var dsl = c.dyn_slab
     dsl.clear()
     var p = c.pos_str
     p.clear()
+    var errors = c.error_str
+    errors.clear()
     var vls = c.vl_str
     vls.clear()
     var vln = c.vl_next
@@ -215,6 +279,14 @@ fn cli_reset_parsed(mut c: PureCli) {
         vt[i] = -1
         i += 1
     }
+}
+
+fn cli_append_version(c: PureCli, mut sb: StringBuilder) {
+    let nlen = cli_len(c.app_name)
+    let vlen = cli_len(c.app_ver)
+    if nlen > 0 { sb.push_bytes_slice(c.slab, cli_off(c.app_name), nlen) }
+    if nlen > 0 && vlen > 0 { sb.push_byte(32) }
+    if vlen > 0 { sb.push_bytes_slice(c.slab, cli_off(c.app_ver), vlen) }
 }
 
 impl PureCli {
@@ -238,6 +310,8 @@ impl PureCli {
             vl_str: Vec.new(),
             vl_next: Vec.new(),
             pos_str: Vec.with_capacity(8),
+            error_str: Vec.new(),
+            strict_mode: false,
             wants_help_flag: 0,
             wants_ver_flag: 0,
         }
@@ -263,6 +337,29 @@ impl PureCli {
         __rt.vec_free(self.vl_str)
         __rt.vec_free(self.vl_next)
         __rt.vec_free(self.pos_str)
+        __rt.vec_free(self.error_str)
+    }
+
+    /// Returns the application name.
+    pub fn name(self) -> str {
+        cli_slab_str(self.slab, self.app_name)
+    }
+
+    /// Returns the version string.
+    pub fn version(self) -> str {
+        cli_slab_str(self.slab, self.app_ver)
+    }
+
+    /// Returns the application description.
+    pub fn description(self) -> str {
+        cli_slab_str(self.slab, self.app_desc)
+    }
+
+    /// Returns the application name and version, separated by a space only when both are non-empty, without a trailing newline.
+    pub fn version_text(self) -> str {
+        var sb = StringBuilder.with_capacity(cli_len(self.app_name) + cli_len(self.app_ver) + 1)
+        cli_append_version(self, mut sb)
+        sb.finish()
     }
 
     /// Registers a boolean flag (`--long_name`, optional `-short_name`).
@@ -274,6 +371,36 @@ impl PureCli {
     /// Options can be passed multiple times and inspected via `get_list`.
     pub fn opt(mut self, long_name: str, short_name: str, default_val: str, help: str) {
         cli_add_spec(mut self, long_name, short_name, 1, default_val, help)
+    }
+
+    /// Enables strict argument validation for subsequent parses. Off by default.
+    pub fn strict(mut self, enabled: bool) {
+        self.strict_mode = enabled
+    }
+
+    /// Returns newline-separated diagnostics from the last parse, or `""` on success.
+    pub fn errors(self) -> str {
+        if self.error_str.len() == 0 { return str.concat("", "") }
+        var sb = StringBuilder.with_capacity(64)
+        var i: i64 = 0
+        while i < self.error_str.len() {
+            if i > 0 { sb.push_byte(10) }
+            let entry = self.error_str[i]
+            sb.push_bytes_slice(self.dyn_slab, cli_off(entry), cli_len(entry))
+            i += 1
+        }
+        sb.finish()
+    }
+
+    /// Returns the number of diagnostics from the last parse.
+    pub fn error_count(self) -> i64 {
+        self.error_str.len()
+    }
+
+    /// Returns the diagnostic at zero-based index `idx`, or `""` if out of range.
+    pub fn error(self, idx: i64) -> str {
+        if idx < 0 || idx >= self.error_str.len() { return str.concat("", "") }
+        cli_slab_str(self.dyn_slab, self.error_str[idx])
     }
 
     /// Parses process command-line arguments from `std.sys.argc()` / `std.sys.arg(...)`.
@@ -310,12 +437,12 @@ impl PureCli {
                 i += 1
                 continue
             }
-            if str.eq(arg, "-h") || str.eq(arg, "--help") {
+            if !self.strict_mode && (str.eq(arg, "-h") || str.eq(arg, "--help")) {
                 self.wants_help_flag = 1
                 i += 1
                 continue
             }
-            if str.eq(arg, "-V") || str.eq(arg, "--version") {
+            if !self.strict_mode && (str.eq(arg, "-V") || str.eq(arg, "--version")) {
                 self.wants_ver_flag = 1
                 i += 1
                 continue
@@ -347,7 +474,29 @@ impl PureCli {
                             var dsl = self.dyn_slab
                             let vw = cli_slab_push(mut dsl, next_arg)
                             cli_record_val(mut self, sp, vw)
+                        } else if self.strict_mode {
+                            cli_record_error_seg(mut self, "missing value for ", arg, 0, alen)
                         }
+                    } else if self.strict_mode && eq_pos >= 0 {
+                        cli_record_error_seg(mut self, "flag takes no value: ", arg, 0, eq_pos)
+                    }
+                } else if self.strict_mode {
+                    if cli_str_eq_seg(arg, 2, nlen, "help") {
+                        if eq_pos < 0 {
+                            self.wants_help_flag = 1
+                        } else {
+                            cli_record_error_seg(mut self, "flag takes no value: ", arg, 0, eq_pos)
+                        }
+                    } else if cli_str_eq_seg(arg, 2, nlen, "version") {
+                        if eq_pos < 0 {
+                            self.wants_ver_flag = 1
+                        } else {
+                            cli_record_error_seg(mut self, "flag takes no value: ", arg, 0, eq_pos)
+                        }
+                    } else if nlen == 0 {
+                        cli_record_error(mut self, "missing option name before '='")
+                    } else {
+                        cli_record_error_seg(mut self, "unknown option: ", arg, 0, 2 + nlen)
                     }
                 }
                 i += 1
@@ -357,7 +506,16 @@ impl PureCli {
             if alen >= 2 && arg[0] == 45 {
                 var k: i64 = 1
                 while k < alen {
-                    let sp = cli_find_short(self, arg[k])
+                    let ch = arg[k]
+                    if ch >= 128 {
+                        let nk = cli_utf8_next(arg, k, alen)
+                        if self.strict_mode {
+                            cli_record_error_seg(mut self, "unknown option: -", arg, k, nk)
+                        }
+                        k = nk
+                        continue
+                    }
+                    let sp = cli_find_short(self, ch)
                     if sp >= 0 {
                         var spi = self.sp_is_set
                         spi[sp] = 1
@@ -372,8 +530,18 @@ impl PureCli {
                                 var dsl = self.dyn_slab
                                 let vw = cli_slab_push(mut dsl, next_arg)
                                 cli_record_val(mut self, sp, vw)
+                            } else if self.strict_mode {
+                                cli_record_error_seg(mut self, "missing value for -", arg, k, k + 1)
                             }
                             break
+                        }
+                    } else if self.strict_mode {
+                        if ch == 104 { // h
+                            self.wants_help_flag = 1
+                        } else if ch == 86 { // V
+                            self.wants_ver_flag = 1
+                        } else {
+                            cli_record_error_seg(mut self, "unknown option: -", arg, k, k + 1)
                         }
                     }
                     k += 1
@@ -388,7 +556,7 @@ impl PureCli {
             pos.push(pw)
             i += 1
         }
-        true
+        self.error_str.len() == 0
     }
 
     /// Returns `true` if flag or option `name` was supplied on the command line.
@@ -469,9 +637,7 @@ impl PureCli {
     /// Renders formatted usage & option help text.
     pub fn help_text(self) -> str {
         var sb = StringBuilder.with_capacity(512)
-        sb.push_bytes_slice(self.slab, cli_off(self.app_name), cli_len(self.app_name))
-        sb.push_byte(32)
-        sb.push_bytes_slice(self.slab, cli_off(self.app_ver), cli_len(self.app_ver))
+        cli_append_version(self, mut sb)
         sb.push_byte(10)
         if cli_len(self.app_desc) > 0 {
             sb.push_bytes_slice(self.slab, cli_off(self.app_desc), cli_len(self.app_desc))

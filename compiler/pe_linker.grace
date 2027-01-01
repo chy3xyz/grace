@@ -128,7 +128,7 @@ fn set_thread_ptr(mut a: X64Asm) {
     a.code.push(0x0c); a.code.push(0x25); a.code.push_u32_le(0x28)
 }
 
-fn emit_start(mut a: X64Asm, entry: i64, init: i64, exit_imp_id: i64) {
+fn emit_start(mut a: X64Asm, entry: i64, init: i64, exit: i64, exit_imp_id: i64) {
     xor_rr(mut a, RBP, RBP)
     and_ri(mut a, RSP, -64)
     sub_ri(mut a, RSP, 64)
@@ -144,9 +144,15 @@ fn emit_start(mut a: X64Asm, entry: i64, init: i64, exit_imp_id: i64) {
     set_thread_ptr(mut a)
     if init >= 0 { call_fn(mut a, init) }
     call_fn(mut a, entry)
-    mov_rr32(mut a, RCX, RAX)
-    sub_ri(mut a, RSP, 32)
-    call_iat(mut a, exit_imp_id)
+    if exit >= 0 {
+        // The runtime puts the console back first
+        mov_rr32(mut a, RDI, RAX)
+        call_fn(mut a, exit)
+    } else {
+        mov_rr32(mut a, RCX, RAX)
+        sub_ri(mut a, RSP, 32)
+        call_iat(mut a, exit_imp_id)
+    }
     ud2(mut a)
 }
 
@@ -1131,7 +1137,8 @@ pub fn pe_link_bytes_link(
     //    COFF Win64 IAT jump stubs, and static COFF RX sections into `.text`.
     x64_align(mut a, 16)
     let start = PAGE + a.code.len()
-    emit_start(mut a, entry_fn, init_fn, exit_imp_id)
+    let exit_fn = mir_find_fn(m, "grace_rt_exit")
+    emit_start(mut a, entry_fn, init_fn, if exit_fn >= 0 && valid_fn(a, exit_fn, text_len) { exit_fn } else { -1 }, exit_imp_id)
 
     i = 0
     while i < n {

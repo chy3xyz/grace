@@ -29,7 +29,7 @@ fn startup_args(mut a: Arm64Asm) {
     a64_mem(mut a, true, MW_I64, 3, 18, 0x28)
 }
 
-fn emit_start(mut a: Arm64Asm, entry: i64, init: i64, returns_void: bool) {
+fn emit_start(mut a: Arm64Asm, entry: i64, init: i64, exit: i64, returns_void: bool) {
     a64_emit(mut a, 0xA9BF7BFD) // stp fp, lr, [sp, #-16]!
     a64_addr(mut a, 29, 31, 0)
     a64_addr(mut a, 3, 31, -64)
@@ -47,7 +47,8 @@ fn emit_start(mut a: Arm64Asm, entry: i64, init: i64, returns_void: bool) {
     startup_args(mut a)
     a64_call(mut a, entry, false, false)
     if returns_void { a64_mov_imm(mut a, 0, 0) }
-    a64_call(mut a, A64_PE_EXIT, true, false) // ExitProcess consumes w0
+    if exit >= 0 { a64_call(mut a, exit, false, false) } // the runtime puts the console back first
+    else { a64_call(mut a, A64_PE_EXIT, true, false) } // ExitProcess consumes w0
     a64_emit(mut a, 0xD4200000) // brk #0
 }
 
@@ -262,7 +263,9 @@ pub fn arm64_pe_link_bytes_link(
 
     // 3. Emit `_start`, Grace import stubs, COFF import stubs, and static COFF RX sections into `.text`.
     let start = PAGE + text_len
-    emit_start(mut a, entry_fn, init_fn, m.fn_ret_ty[entry_fn] == MT_VOID)
+    let exit_fn = mir_find_fn(m, "grace_rt_exit")
+    let exit_ok = exit_fn >= 0 && exit_fn < a.fn_offs.len() && a.fn_offs[exit_fn] >= 0
+    emit_start(mut a, entry_fn, init_fn, if exit_ok { exit_fn } else { -1 }, m.fn_ret_ty[entry_fn] == MT_VOID)
     let exit_thunk_rva = PAGE + a.code.len()
     emit_import(mut a, exit_imp_id)
 

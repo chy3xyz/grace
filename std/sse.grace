@@ -538,7 +538,7 @@ pub fn request(method: str, url: str, body: str, headers_raw: str, tls_cfg: TlsC
     }
     sb.push_str("Cache-Control: no-cache\r\n")
     if !str.contains(lower_hdrs, "user-agent:") {
-        sb.push_str("User-Agent: Grace/0.5.5\r\n")
+        sb.push_str("User-Agent: Grace/0.5.7\r\n")
     }
     sb.push_str("Connection: close\r\n")
     if str.len(body) > 0 {

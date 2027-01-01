@@ -9,6 +9,14 @@ pub struct Cli
 impl Cli {
     /// Creates a new CLI parser with application `name`, `version`, and `description`.
     pub fn new(name: str, version: str, desc: str) -> Cli
+    /// Returns the application name.
+    pub fn name(self) -> str
+    /// Returns the version string.
+    pub fn version(self) -> str
+    /// Returns the application description.
+    pub fn description(self) -> str
+    /// Returns the application name and version, separated by a space only when both are non-empty, without a trailing newline.
+    pub fn version_text(self) -> str
     /// Registers a boolean flag (`--long_name`, optional `-short_name`).
     pub fn flag(mut self, long_name: str, short_name: str, help: str)
     /// Registers a value-taking option (`--long_name <val>`) with `default_val`.
@@ -35,6 +43,14 @@ impl Cli {
     pub fn wants_version(self) -> bool
     /// Renders formatted usage & option help text.
     pub fn help_text(self) -> str
+    /// Enables strict argument validation for subsequent parses. Off by default.
+    pub fn strict(mut self, enabled: bool)
+    /// Returns newline-separated diagnostics from the last parse, or `""` on success.
+    pub fn errors(self) -> str
+    /// Returns the number of diagnostics from the last parse.
+    pub fn error_count(self) -> i64
+    /// Returns the diagnostic at zero-based index `idx`, or `""` if out of range.
+    pub fn error(self, idx: i64) -> str
 }
 
 /// Returns `true` if stdout is attached to an interactive terminal (TTY).

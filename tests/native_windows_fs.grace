@@ -23,8 +23,9 @@ fn check_paths() {
 }
 
 fn check_files(root: str) with fs.Read + fs.Write {
-    let dir = fs.path_join(root, "子目录\\🌏")
-    assert(fs.mkdir_all(dir) && fs.mkdir_all(dir), "recursive mkdir")
+    let made = fs.path_join(root, "子目录\\🌏")
+    assert(fs.mkdir_all(made) && fs.mkdir_all(made), "recursive mkdir")
+    let dir = fs.abs_path(made) // the temp directory may have an 8.3 name
     let file = fs.path_join(dir, "a b.txt")
     assert(fs.write_text(file, "one\r\n"), "create text")
     assert(fs.append_text(file, "two\n"), "append text")
@@ -33,7 +34,7 @@ fn check_files(root: str) with fs.Read + fs.Write {
     let lines = fs.read_lines(file)
     assert(lines.len() == 2 && lines.get(0) == "one" && lines.get(1) == "two", "CRLF lines")
     let old = sys.cwd()
-    assert(sys.chdir(dir) && sys.cwd() == fs.abs_path(dir), "Unicode cwd")
+    assert(sys.chdir(dir) && fs.abs_path(sys.cwd()) == dir, "Unicode cwd")
     assert(fs.abs_path(".\\a b.txt") == file && fs.read_text("a b.txt") == "one\r\ntwo\n", "relative path")
     assert sys.chdir(old)
     let link = fs.path_join(dir, "hard")
@@ -93,6 +94,13 @@ fn run_child() -> i64 {
         print("CWD=" + sys.cwd() + "|ENV=" + sys.env("GRACE_SPAWN_EX_VAR") + "|IN=" + line)
         eprint("|ERR_MERGED")
         return 0
+    }
+    if sys.arg(1) == "--spawn-tree" {
+        var cmd = sys.Command.new(sys.arg(0))
+        cmd.arg("--sleep-long")
+        var grandchild = cmd.spawn()
+        print("ready")
+        return grandchild.wait()
     }
     if sys.arg(1) == "--sleep-long" {
         time.sleep_ms(30000)
@@ -209,6 +217,21 @@ fn check_extended(root: str) with fs.Read + fs.Write {
     assert(kchild.kill(9), "kill sleeper")
     let krc = kchild.wait()
     assert(krc != 0, "killed child non-zero exit")
+
+    // kill_group reaches the grandchild, which holds the other end of the pipe
+    var tcmd = sys.Command.new(self_exe)
+    tcmd.arg("--spawn-tree")
+    tcmd.stdin(sys.STDIO_NULL)
+    tcmd.stdout(sys.STDIO_PIPE)
+    tcmd.stderr(sys.STDIO_NULL)
+    tcmd.new_session(true)
+    var tchild = tcmd.spawn()
+    assert(tchild.is_valid() && sys.kill(tchild.pid, 0), "spawn tree")
+    assert(tchild.poll_stdout(5000) && tchild.read_stdout(64).to_str() == "ready", "grandchild started")
+    assert(tchild.kill_group(9), "kill tree")
+    assert(tchild.wait() != 0, "killed tree non-zero exit")
+    assert(tchild.poll_stdout(5000) && tchild.read_stdout(64).len() == 0, "grandchild killed")
+    tchild.close_pipes()
 }
 
 fn main() -> i64 with fs.Read + fs.Write {
@@ -225,7 +248,7 @@ fn main() -> i64 with fs.Read + fs.Write {
     assert time.format_iso8601(-1) == "1969-12-31T23:59:59Z"
     assert time.format_http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
     check_paths()
-    let root = fs_temp_dir_create("grace fs 测试 ")
+    let root = fs.abs_path(fs_temp_dir_create("grace fs 测试 ")) // may have an 8.3 name
     assert(str.len(root) > 0 && fs.is_dir(root), "create temp directory")
     check_files(root)
     check_exec(root)

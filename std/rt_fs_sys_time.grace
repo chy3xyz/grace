@@ -6,7 +6,7 @@
 
 use std.str
 use std.rt_alloc.*
-use std.rt_core.{grace_cap_env_check, grace_cap_proc_check}
+use std.rt_core.{grace_bytes_free, grace_cap_env_check, grace_cap_proc_check}
 use std.rt_linux.*
 use std.rt_linux_abi.*
 use std.rt_posix_paths.*
@@ -565,13 +565,23 @@ fn read_dir_entries_fd(fd: i64, mut names: StrVec, mut types: Vec) -> bool {
         if nread == 0 { break }
         var pos: i64 = 0
         while pos + 19 <= nread {
-            let reclen = __mem.load_u16(bytes_data(buf), pos + 16)
+            let reclen = __mem.load_u16(bptr, pos + 16)
             if reclen < 20 || pos + reclen > nread { return false }
             let dtype = buf[pos + 18]
-            let name = read_cstr_in_bytes(buf, pos + 19, pos + reclen)
-            if !str.eq(name, ".") && !str.eq(name, "..") && str.len(name) > 0 {
-                names.push(name)
-                types.push(dtype)
+            let noff = pos + 19
+            let nlim = pos + reclen
+            var nend = noff
+            while nend < nlim && __mem.load_u8(bptr, nend) != 0 {
+                nend += 1
+            }
+            let nlen = nend - noff
+            if nend < nlim && nlen > 0 {
+                let is_dot = (nlen == 1 && __mem.load_u8(bptr, noff) == 46) ||
+                             (nlen == 2 && __mem.load_u8(bptr, noff) == 46 && __mem.load_u8(bptr, noff + 1) == 46)
+                if !is_dot {
+                    names.push(__mem.str_from_ptr(bptr + noff))
+                    types.push(dtype)
+                }
             }
             pos += reclen
         }
@@ -981,6 +991,14 @@ pub fn sql_read_into(fd: i64, off: i64, n: i64, mut out: Bytes) -> bool {
     true
 }
 
+/// Reads exactly n bytes directly into caller-provided memory `dst` with zero allocation.
+pub fn sql_read_at(fd: i64, off: i64, dst: i64, n: i64) -> bool {
+    if n == 0 { return true }
+    if fd < 0 || off < 0 || n < 0 || dst == 0 || off > RT_I64_MAX - n { return false }
+    let pread64 = if LINUX_ARM64 == 1 { 67 } else { 17 }
+    sql_transfer(pread64, fd, off, dst, n)
+}
+
 pub fn sql_write(fd: i64, off: i64, data: Bytes) -> bool {
     let n = data.len()
     if fd < 0 || off < 0 || off > RT_I64_MAX - n { return false }
@@ -1024,6 +1042,7 @@ pub fn sql_sync_parent(path: str) -> bool {
     let parent = grace_fs_path_parent(path)
     let dir = if str.is_empty(parent) { "." } else { parent }
     let fd = sys_openat_str(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    grace_free(__mem.ptr_of(parent))
     if fd < 0 { return false }
     let synced = sql_sync(fd)
     let closed = sys_close(fd)
@@ -3475,6 +3494,19 @@ pub fn grace_fs_is_executable(path: str) -> i64 {
     if __sys.call3(SYS_FACCESSAT, AT_FDCWD, __mem.ptr_of(path), X_OK) == 0 { 1 } else { 0 }
 }
 
+/// `[device, inode, hard links]` of what `path` leads to
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool {
+    if str.len(path) == 0 || out.len() < 3 { return false }
+    var st = Bytes.zeroed(STAT_SIZE)
+    if sys_stat_path(path, 0, mut st) != 0 { return false }
+    let p = bytes_data(st)
+    out[0] = __mem.load_i64(p, STAT_OFF_DEV)
+    out[1] = __mem.load_i64(p, STAT_OFF_INO)
+    // st_nlink: a 64-bit field before st_mode on x86-64, 32 bits after it elsewhere
+    out[2] = if STAT_OFF_MODE == 24 { __mem.load_i64(p, 16) } else { __mem.load_u32(p, STAT_OFF_MODE + 4) & 0xFFFFFFFF }
+    true
+}
+
 pub fn grace_fs_mtime_ns(path: str) -> i64 {
     if str.len(path) == 0 { return 0 }
     var st = Bytes.zeroed(STAT_SIZE)
@@ -3663,7 +3695,11 @@ pub fn grace_sys_spawn_ex(
             ei += 1
         }
         exe = find_in_path_str(custom_path, argv.get(0))
-        if str.len(exe) == 0 { exe = resolve_exec_path(argv.get(0)) }
+        if str.len(custom_path) > 0 { grace_free(__mem.ptr_of(custom_path)) }
+        if str.len(exe) == 0 {
+            grace_free(__mem.ptr_of(exe))
+            exe = resolve_exec_path(argv.get(0))
+        }
     } else {
         exe = resolve_exec_path(argv.get(0))
     }
@@ -3756,6 +3792,7 @@ pub fn grace_sys_spawn_ex(
     out_fds[0] = in_w
     out_fds[1] = out_r
     out_fds[2] = err_r
+    grace_free(__mem.ptr_of(exe))
     pid
 }
 
@@ -3772,7 +3809,10 @@ pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
     if fd < 0 || max_bytes <= 0 { return Bytes.new() }
     var buf = Bytes.with_capacity(max_bytes)
     let n = linux_read_retry(fd, bytes_data(buf), max_bytes)
-    if n <= 0 { return Bytes.new() }
+    if n <= 0 {
+        grace_bytes_free(__mem.ptr_of(buf))
+        return Bytes.new()
+    }
     buf.set_len(n)
     buf
 }

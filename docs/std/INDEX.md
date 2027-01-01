@@ -6,7 +6,7 @@
 | [`std.bigint`](bigint.md) | 53 | Grace Arbitrary-Precision Signed Integers (`std.bigint`). |
 | [`std.bits`](bits.md) | 44 | Grace Bitsets & Canonical Bit Codecs (`std.bits`). |
 | [`std.bytes`](bytes.md) | 5 | Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`). |
-| [`std.cli`](cli.md) | 31 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
+| [`std.cli`](cli.md) | 39 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
 | [`std.collections`](collections.md) | 141 | Grace High-Performance Zero-RC Collections (`std.collections`). |
 | [`std.collections_ext`](collections_ext.md) | 86 | Grace Extended Pure-Grace Ordered & Specialized Collections (`std.collections_ext`). |
 | [`std.compress`](compress.md) | 29 | Grace Pure-Grace Compression & Checksum Suite (`std.compress`). |
@@ -17,7 +17,7 @@
 | [`std.effects_rt`](effects_rt.md) | 28 | Thread-Safe Scoped Algebraic Effect Runtime (`std.effects_rt`). |
 | [`std.enc`](enc.md) | 13 | Hexadecimal, Base64, Base64URL and Base32 codecs. |
 | [`std.ffi`](ffi.md) | 24 | Safe FFI ABI Primitives (`std.ffi`). |
-| [`std.fs`](fs.md) | 62 | Grace Capability-Gated Filesystem (`std.fs`). |
+| [`std.fs`](fs.md) | 68 | Grace Capability-Gated Filesystem (`std.fs`). |
 | [`std.gguf`](gguf.md) | 87 | Grace Pure-Grace GGUF v3 Parser & Quantized (Q4_0 / Q8_0 / F32) Qwen3.5 Inference Engine (`std.gguf`). |
 | [`std.h2`](h2.md) | 49 | Pure-Grace HTTP/2 (`std.h2`) — RFC 9113 Binary Framing + RFC 7541 HPACK & Huffman. |
 | [`std.hash`](hash.md) | 7 | Grace Non-Cryptographic & Keyed Hashing (`std.hash`). |
@@ -25,7 +25,7 @@
 | [`std.http`](http.md) | 88 | Grace Zero-Dependency Async HTTP/1.1, HTTPS (TLS 1.3), HTTP/2, WebSockets & SSE (`std.http`). |
 | [`std.io`](io.md) | 7 | Grace Capability-Gated I/O (`std.io`). |
 | [`std.iter`](iter.md) | 28 | Grace Zero-Silent-Clone Lazy Iterator Pipelines (`std.iter`). |
-| [`std.json`](json.md) | 58 | Grace High-Performance Flat-Tape JSON Parser & Serializer (`std.json`). |
+| [`std.json`](json.md) | 69 | Grace High-Performance Flat-Tape JSON Parser & Serializer (`std.json`). |
 | [`std.log`](log.md) | 52 | Grace Structured Logging Suite (`std.log`). |
 | [`std.math`](math.md) | 78 | Grace Mathematics & Bitwise Intrinsics (`std.math`). |
 | [`std.mem`](mem.md) | 12 | Grace Memory & Region Allocation (`std.mem`). |
@@ -40,15 +40,15 @@
 | [`std.sandbox`](sandbox.md) | 6 | OS process sandboxing (`std.sandbox`): Linux Landlock (ABI v1–v5) and macOS Seatbelt. |
 | [`std.simd`](simd.md) | 351 | Grace Portable Hardware SIMD Vectors (`std.simd`). |
 | [`std.sort`](sort.md) | 12 | Grace 100% Pure-Grace Sorting, Selection & Binary Search (`std.sort`). |
-| [`std.sqlite`](sqlite.md) | 161 | In-memory relational engine with SQLite SQL and binary file I/O. |
+| [`std.sqlite`](sqlite.md) | 162 | In-memory relational engine with SQLite SQL and binary file I/O. |
 | [`std.sse`](sse.md) | 35 | Pure-Grace WHATWG Server-Sent Events (`std.sse`) — Streaming Client & Server. |
 | [`std.str`](str.md) | 75 | Grace UTF-8 Strings & Zero-Copy Text Utilities (`std.str`). |
 | [`std.sync`](sync.md) | 132 | Grace Synchronization, Atomics & Shared Concurrency Primitives (`std.sync`). |
-| [`std.sys`](sys.md) | 75 | Grace OS, CLI Arguments, Environment, Process & Stdio (`std.sys`). |
+| [`std.sys`](sys.md) | 76 | Grace OS, CLI Arguments, Environment, Process & Stdio (`std.sys`). |
 | [`std.task`](task.md) | 13 | Grace Library-Level Structured Concurrency (`std.task`). |
 | [`std.term`](term.md) | 23 | Terminal raw mode, window dimensions, controlling TTY I/O, and stdio pipe capture (`std.term`). |
 | [`std.test`](test.md) | 13 | Grace Testing & Assertion Utilities (`std.test`). |
-| [`std.thread`](thread.md) | 18 | Native threads and a bounded worker pool. |
+| [`std.thread`](thread.md) | 19 | Native threads and a bounded worker pool. |
 | [`std.time`](time.md) | 10 | Grace Monotonic & Virtual Time (`std.time`). |
 | [`std.tls`](tls.md) | 48 | Grace 100% Pure-Grace TLS 1.3 (RFC 8446) & X.509 v3 PKI (`std.tls`). |
 | [`std.toml`](toml.md) | 37 | Grace Pure-Grace Zero-Copy SIMD TOML v1.0.0 Parser & Serializer (`std.toml`). |

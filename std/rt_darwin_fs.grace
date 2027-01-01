@@ -278,6 +278,12 @@ pub fn sql_read_into(fd: i64, off: i64, n: i64, mut out: Bytes) -> bool {
     true
 }
 
+pub fn sql_read_at(fd: i64, off: i64, dst: i64, n: i64) -> bool {
+    if n == 0 { return true }
+    if fd < 0 || off < 0 || n < 0 || dst == 0 || off > RT_I64_MAX - n { return false }
+    sql_transfer(fd, off, dst, n, false)
+}
+
 pub fn sql_write(fd: i64, off: i64, data: Bytes) -> bool {
     let n = data.len()
     if fd < 0 || off < 0 || off > RT_I64_MAX - n { return false }
@@ -323,6 +329,7 @@ pub fn sql_sync_parent(path: str) -> bool {
     let parent = grace_fs_path_parent(path)
     let dir = if str.is_empty(parent) { "." } else { parent }
     let fd = open_file_at(AT_FDCWD, dir, O_RDONLY | O_DIRECTORY)
+    grace_free(__mem.ptr_of(parent))
     if fd < 0 { return false }
     let synced = sql_fsync(fd)
     let closed = c_int(close(fd))
@@ -1939,6 +1946,17 @@ pub fn grace_fs_is_executable(path: str) -> i64 {
     if c_int(access(__mem.ptr_of(path), X_OK)) == 0 { 1 } else { 0 }
 }
 
+/// `[device, inode, hard links]` of what `path` leads to
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool {
+    if str.len(path) == 0 || out.len() < 3 { return false }
+    let st = __mem.stack_alloc(144)
+    if c_int(fstatat(AT_FDCWD, __mem.ptr_of(path), st, 0)) != 0 { return false }
+    out[0] = __mem.load_u32(st, ST_DEV) & 0xFFFFFFFF
+    out[1] = __mem.load_i64(st, ST_INO)
+    out[2] = __mem.load_u16(st, ST_MODE + 2) & 0xFFFF
+    true
+}
+
 pub fn grace_fs_mtime_ns(path: str) -> i64 {
     if str.len(path) == 0 { return 0 }
     let st = __mem.stack_alloc(144)
@@ -2168,7 +2186,10 @@ pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
     if fd < 0 || max_bytes <= 0 { return Bytes.new() }
     var buf = Bytes.with_capacity(max_bytes)
     let n = read_retry(fd, bytes_data(buf), max_bytes)
-    if n <= 0 { return Bytes.new() }
+    if n <= 0 {
+        rt_core.grace_bytes_free(__mem.ptr_of(buf))
+        return Bytes.new()
+    }
     buf.set_len(n)
     buf
 }

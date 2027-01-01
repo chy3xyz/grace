@@ -54,8 +54,9 @@ fn main() -> i64 {
 
 ## 2. Functions, Closures, Tuples & `become` Tail Calls
 
-Functions declare explicit parameter and return types. Single-expression functions can use `= expr`, and the final expression of any block is its return value.
+Named functions declare explicit parameter and return types. Omitting `-> Type` on a named `fn` defaults to the unit type `()` — Grace never infers a named function's return type from its body (closures still infer their return type when omitted). Returning a non-unit value via `return expr` or `fn f() = expr` without a matching `-> Type` is a compile error (`error[type_mismatch]`). Single-expression functions can use `= expr`, the final expression of a value-returning block is its return value, and block-bodied unit functions discard a trailing non-`must` expression statement (so optional semicolons work naturally). Discarding a pure value (like `fn calculate() { 6 * 7 }` or an unused `x + 1;`) emits `warning[unused_value]` suggesting `-> Type` or `let _ = ...` to discard it explicitly.
 
+- `fn main()` returns `()` and always exits with status `0`; declare `fn main() -> i64` to return an explicit process exit code.
 - `must fn` makes ignoring the return value a compile error (`error[unused_must]`).
 - `become fn(...)` emits an explicit tail call in Grace’s intermediate representation (MIR). The native backend can reuse the stack frame for self-recursion and compatible calls. See [Tail Calls, Traits & FFI](./systems.html).
 - Tuples `(T1, T2, ...)` destructure with `let (a, b) = ...` or index with `.0`, `.1`. Nested tuples chain: `t.0.1`.
@@ -134,7 +135,7 @@ An element type that owns memory needs a `clone` for that, which `@derive(Clone)
 
 ## 3. Control Flow, Loops & `match`
 
-`if` is an expression. `for` iterates over half-open ranges (`0..n`), inclusive ranges (`0..=n`), or directly over `Vec`, `StrVec`, `Bytes`, `str`, and array literals. `match` supports integers, strings, ranges (`300..=399`), OR patterns (`200 | 201`), and `is` checks:
+`if` is an expression. `for` iterates over half-open ranges (`0..n`), inclusive ranges (`0..=n`), or directly over `Vec`, `StrVec`, `Bytes`, `str`, and array literals. `for (a, b) in pairs` takes tuples apart. `match` supports integers, strings, ranges (`300..=399`), OR patterns (`200 | 201`), and `is` checks:
 
 ```grace
 use std.str

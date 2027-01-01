@@ -7,10 +7,15 @@ use std.rt_arch.{ARCH_ARM64}
 extern "C" {
     fn VirtualAlloc(base: i64, size: i64, flags: i64, protection: i64) -> i64
     fn VirtualFree(base: i64, size: i64, flags: i64) -> i64
+    fn DiscardVirtualMemory(base: i64, size: i64) -> i64
     fn VirtualProtect(base: i64, size: i64, protection: i64, old: i64) -> i64
     fn GetStdHandle(which: i64) -> i64
     fn WriteFile(file_h: i64, buf: i64, size: i64, written: i64, overlapped: i64) -> i64
     fn GetLastError() -> i64
+    fn GetConsoleMode(h: i64, mode: i64) -> i64
+    fn SetConsoleMode(h: i64, mode: i64) -> i64
+    fn GetConsoleOutputCP() -> i64
+    fn SetConsoleOutputCP(cp: i64) -> i64
     fn BCryptGenRandom(algorithm: i64, buf: i64, size: i64, flags: i64) -> i64
     fn ExitProcess(code: i64)
     fn QueryPerformanceCounter(counter: i64) -> i64
@@ -60,6 +65,13 @@ pub fn os_map(bytes: i64) -> i64 {
     VirtualAlloc(0, bytes, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
 }
 
+pub fn os_map_sparse(bytes: i64) -> i64 { os_map(bytes) }
+
+// The pages stay committed. Their contents are lost and they leave the working set.
+pub fn os_sparse(base: i64, bytes: i64) { os_discard(base, bytes) }
+
+pub fn os_discard(base: i64, bytes: i64) { let _ = DiscardVirtualMemory(base, bytes) }
+
 pub fn os_unmap(base: i64, bytes: i64) -> i64 {
     if base == 0 || bytes <= 0 { return 0 }
     // MEM_RELEASE requires the original reservation base and a zero size.
@@ -86,6 +98,22 @@ pub fn os_set_thread_ptr(base: i64) -> i64 {
     -1
 }
 
+// The code page to put back on exit, -1 when there is none, 0 before the first console write
+static mut g_console_cp: i64 = 0
+
+/// Makes a console take UTF-8 and escape sequences, which Grace text is. Returns whether `h` is one.
+pub fn os_console_utf8(h: i64) -> bool {
+    var mode: i64 = 0
+    if win_u32(GetConsoleMode(h, __mem.addr_of(mode))) == 0 { return false }
+    // ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    let _ = SetConsoleMode(h, win_u32(mode) | 5)
+    if g_console_cp == 0 {
+        let cp = win_u32(GetConsoleOutputCP())
+        g_console_cp = if cp != 0 && cp != WIN_CP_UTF8 && win_u32(SetConsoleOutputCP(WIN_CP_UTF8)) != 0 { cp } else { -1 }
+    }
+    true
+}
+
 /// The trap and assertion paths call this before the allocator is available.
 /// Descriptors 0..2 name the standard streams. Other values are native HANDLEs.
 pub fn os_write_all(fd: i64, ptr: i64, len: i64) -> i64 {
@@ -93,6 +121,7 @@ pub fn os_write_all(fd: i64, ptr: i64, len: i64) -> i64 {
     var file_h = fd
     if fd >= 0 && fd <= 2 { file_h = GetStdHandle(-10 - fd) }
     if file_h == 0 || file_h == -1 { return -1 }
+    if g_console_cp == 0 && (fd == 1 || fd == 2) { let _ = os_console_utf8(file_h) }
     var off: i64 = 0
     while off < len {
         var n = len - off
@@ -124,8 +153,13 @@ pub fn os_getrandom(ptr: i64, len: i64) -> i64 {
 pub fn os_has_arm64_sha2() -> bool { false }
 
 pub fn os_exit(code: i64) {
+    if g_console_cp > 0 { let _ = SetConsoleOutputCP(g_console_cp) }
     while true { ExitProcess(win_u32(code)) }
 }
+
+/// The startup stub leaves through here when `main` returns.
+@export
+pub fn grace_rt_exit(code: i64) { os_exit(code) }
 
 pub fn os_monotonic_ns() -> i64 {
     var freq: i64 = 0

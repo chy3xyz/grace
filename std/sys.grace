@@ -63,6 +63,13 @@ pub fn kill(pid: i64, sig: i64) -> bool {
     __rt.sys_kill(pid, sig)
 }
 
+/// Gives memory that was freed back to the operating system. Grace keeps freed blocks for reuse,
+/// which is faster. A long-running program can call this after work that needed much memory.
+/// Blocks kept by other running threads stay with them.
+pub fn release_memory() {
+    __rt.sys_release_memory()
+}
+
 /// Returns the host CPU architecture (`"x86_64"` or `"aarch64"`).
 pub fn arch() -> str {
     __rt.sys_arch()
@@ -154,7 +161,7 @@ pub fn read_stdin_bytes(n: i64) -> str {
 }
 
 /// Terminates the process immediately with exit status `code`.
-pub fn exit(code: i64) {
+pub fn exit(code: i64) -> ! {
     __rt.sys_exit(code)
 }
 
@@ -232,7 +239,8 @@ impl Child {
     /// Writes UTF-8 string `data` to the child's stdin pipe; returns bytes written or `-1`.
     pub fn write_stdin(self, data: str) -> i64 {
         if self.stdin_fd < 0 { return -1 }
-        __rt.sys_fd_write(self.stdin_fd, Bytes.from_str(data))
+        let bytes = Bytes.from_str(data)
+        __rt.sys_fd_write(self.stdin_fd, bytes)
     }
 
     /// Closes the child's stdin pipe, signaling EOF.
@@ -441,7 +449,8 @@ impl Command {
     /// Sets child stderr redirection mode (`STDIO_INHERIT`, `STDIO_NULL`, `STDIO_PIPE`, `STDIO_MERGE`).
     pub fn stderr(mut self, mode: i64) { self.stderr_mode = mode }
 
-    /// Starts the child in a new POSIX session (`setsid`) so `kill_group` terminates its whole tree.
+    /// Starts the child in a new POSIX session (`setsid`), or its own job on Windows, so
+    /// `kill_group` terminates its whole tree.
     pub fn new_session(mut self, enable: bool) { self.new_session = enable }
 
     /// Spawns the configured subprocess and returns a live `Child` handle.

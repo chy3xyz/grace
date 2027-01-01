@@ -419,7 +419,7 @@ pub fn build_footer() -> UiNode {
     ui {
         HStack(gap: 20, style: Style.new().w_full().pt(36).pb(56).border_t(1, c_line()).justify("between").items("center").wrap()) {
             Text(style: Style.new().mono().font_size(13).color(c_ink3())) {
-                "Grace 0.5.5 · Inspired by Grace Ashcroft · Built 100% in Grace std.ui"
+                "Grace 0.5.7 · Inspired by Grace Ashcroft · Built 100% in Grace std.ui"
             }
             HStack(gap: 24, style: Style.new().items("center").wrap()) {
                 Link(href: "/docs", style: lnk) { "Docs" }

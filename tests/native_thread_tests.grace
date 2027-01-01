@@ -3,7 +3,7 @@
 use std.thread
 use std.thread.{ThreadPool}
 use std.sync
-use std.sync.{AtomicI64, Barrier, Channel, Condvar, Once, RawMutex, RawRwLock, RecvError, Semaphore}
+use std.sync.{AtomicI64, Barrier, Channel, Condvar, Once, RawMutex, RawRwLock, RecvError, Semaphore, Shared}
 
 fn worker_id() -> i64 {
     thread.yield_now()
@@ -295,4 +295,44 @@ test "thread capture preserves typed vector stride and a floating value" {
     assert worker.is_valid()
     assert worker.join() == 1552
     assert worker.join() == 1552
+}
+
+struct Watched { dropped: Shared[AtomicI64], n: i64 }
+impl Watched { fn __drop(mut self) { let _ = self.dropped.get().fetch_add(self.n) } }
+
+fn detach_one(gate: Shared[AtomicI64], seen: Shared[AtomicI64]) {
+    let g = gate.clone()
+    let w = Watched { dropped: seen.clone(), n: 100 }
+    thread.spawn(move || {
+        while g.get().load() == 0 { thread.sleep_ns(100000) }
+        w.dropped.get().fetch_add(w.n - 99)
+    }).detach()
+}
+
+test "a detached thread outlives its creator and drops what was moved into it once" {
+    let gate = Shared.new(AtomicI64.new(0))
+    let seen = Shared.new(AtomicI64.new(0))
+    detach_one(gate, seen) // would wait for ever if dropping the handle joined
+    assert seen.get().load() == 0
+    gate.get().store(1)
+    for _ in 0..5000 {
+        if seen.get().load() >= 101 { break }
+        thread.sleep_ns(1000000)
+    }
+    assert seen.get().load() == 101
+}
+
+test "finished detached threads are freed" {
+    let ran = Shared.new(AtomicI64.new(0))
+    for i in 0..3000 {
+        let r = ran.clone()
+        thread.spawn(move || { r.get().fetch_add(1) }).detach()
+        // 2 MiB of stack each: a machine could not map 3000 of them at once
+        while ran.get().load() < i - 50 { thread.yield_now() }
+    }
+    for _ in 0..5000 {
+        if ran.get().load() == 3000 { break }
+        thread.sleep_ns(1000000)
+    }
+    assert ran.get().load() == 3000
 }

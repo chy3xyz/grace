@@ -449,6 +449,7 @@ pub static mut SYM_MOD_STD_WS: i64 = 0
 pub static mut SYM_MOD_STD_SSE: i64 = 0
 pub static mut SYM_OUTLET: i64 = 0
 pub static mut SYM_RENDER_VIEW: i64 = 0
+pub static mut SYM_F32X4: i64 = 0
 pub static mut SYM_F32X8: i64 = 0
 pub static mut SYM_F32X16: i64 = 0
 pub static mut SYM_I32X8: i64 = 0
@@ -498,6 +499,12 @@ pub static mut SYM_JSON: i64 = 0
 pub static mut SYM_QUERY_I64: i64 = 0
 pub static mut SYM_OK: i64 = 0
 pub static mut SYM_HELP_TEXT: i64 = 0
+pub static mut SYM_CLI_NAME: i64 = 0
+pub static mut SYM_CLI_VERSION: i64 = 0
+pub static mut SYM_CLI_DESCRIPTION: i64 = 0
+pub static mut SYM_CLI_VERSION_TEXT: i64 = 0
+pub static mut SYM_ERRORS: i64 = 0
+pub static mut SYM_ERROR: i64 = 0
 pub static mut SYM_POS: i64 = 0
 pub static mut SYM_SUBCOMMAND: i64 = 0
 pub static mut SYM_TAG: i64 = 0
@@ -639,6 +646,7 @@ pub static mut g_diag_code: StrVec = 0
 pub static mut g_diag_msg: StrVec  = 0
 pub static mut g_diag_help: StrVec = 0
 pub static mut g_diag_file: StrVec = 0
+static mut g_diag_warn_spans: HashSet = 0
 pub static mut g_diag_quiet: i64 = 0 // 1 = render nothing; `opt-check` reads the errors itself
 
 // Multi-file source span registry (maps global byte offsets -> exact imported file + text)
@@ -1191,6 +1199,12 @@ pub fn sym_init() {
     SYM_QUERY_I64 = sym_intern_str("query_i64")
     SYM_OK = sym_intern_str("ok")
     SYM_HELP_TEXT = sym_intern_str("help_text")
+    SYM_CLI_NAME = sym_intern_str("name")
+    SYM_CLI_VERSION = sym_intern_str("version")
+    SYM_CLI_DESCRIPTION = sym_intern_str("description")
+    SYM_CLI_VERSION_TEXT = sym_intern_str("version_text")
+    SYM_ERRORS = sym_intern_str("errors")
+    SYM_ERROR = sym_intern_str("error")
     SYM_POS = sym_intern_str("pos")
     SYM_SUBCOMMAND = sym_intern_str("subcommand")
     SYM_TAG = sym_intern_str("tag")
@@ -1284,7 +1298,7 @@ pub fn sym_init() {
     SYM_I32X16 = sym_add_simd("i32x16", 64, 16, true)
     let _ = sym_add_simd("i64x2", 16, 2, true)
     let _ = sym_add_simd("i64x4", 32, 4, true)
-    let _ = sym_add_simd("f32x4", 16, 4, true)
+    SYM_F32X4 = sym_add_simd("f32x4", 16, 4, true)
     SYM_F32X8 = sym_add_simd("f32x8", 32, 8, true)
     SYM_F32X16 = sym_add_simd("f32x16", 64, 16, true)
     let _ = sym_add_simd("f64x2", 16, 2, true)
@@ -1479,6 +1493,7 @@ pub fn sym_init() {
     let _ = sym_add_flag("body", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("param", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("help_text", SYMF_MTH_RET_STR)
+    let _ = sym_add_flag("errors", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("get_ssr_data", SYMF_MTH_RET_STR)
 
     let _ = sym_add_flag("parse_f64", SYMF_MTH_RET_FLOAT)
@@ -1701,6 +1716,7 @@ pub fn ast_init() {
         g_diag_msg.clear()
         g_diag_help.clear()
         g_diag_file.clear()
+        g_diag_warn_spans.clear()
         g_src_base.clear()
         g_src_end.clear()
         g_src_path.clear()
@@ -1855,6 +1871,7 @@ pub fn ast_init() {
     g_diag_msg  = StrVec.with_capacity(64)
     g_diag_help = StrVec.with_capacity(64)
     g_diag_file = StrVec.with_capacity(64)
+    g_diag_warn_spans = HashSet.with_capacity(64)
 
     g_src_base  = Vec.with_capacity(32)
     g_src_end   = Vec.with_capacity(32)
@@ -2199,7 +2216,7 @@ pub fn mod_register_module(key: str) -> i64 {
     g_mod_root.push(-1)
     g_mod_key_sym.push(sym_intern_str(key))
     g_mod_is_std.push(if str.starts_with(key, "std.") { 1 } else { 0 })
-    g_mod_is_rt.push(if str.starts_with(key, "std.rt_") { 1 } else { 0 })
+    g_mod_is_rt.push(if str.starts_with(key, "std.rt_") && !str.starts_with(key, "std.rt_sqlite_") { 1 } else { 0 }) // the SQLite files only use safe code
     g_mod_origin.push(MOD_ORIGIN_ROOT)
     g_mod_dep_chain.push("")
     g_mod_intrinsics.push(0)
@@ -2211,7 +2228,7 @@ pub fn mod_register_module(key: str) -> i64 {
 pub fn mod_set_fpath(mid: i64, fpath: str) {
     g_mod_fpath.set(mid, fpath)
     // A runtime module that is compiled on its own still is one
-    if str.starts_with(fpath, "std/rt_") || str.contains(fpath, "/std/rt_") { g_mod_is_rt[mid] = 1 }
+    if (str.starts_with(fpath, "std/rt_") || str.contains(fpath, "/std/rt_")) && !str.contains(fpath, "std/rt_sqlite_") { g_mod_is_rt[mid] = 1 }
     if g_mod_is_std[mid] == 0 && (str.starts_with(fpath, "std/") || str.find(fpath, "/std/") >= 0) {
         g_mod_is_std[mid] = 1
     }
@@ -2742,6 +2759,7 @@ pub fn diag_clear() {
     g_diag_msg.clear()
     g_diag_help.clear()
     g_diag_file.clear()
+    g_diag_warn_spans.clear()
 }
 
 pub fn diag_error(code: str, msg: str, start: i64, end_pos: i64, help: str) {
@@ -2755,6 +2773,21 @@ pub fn diag_error(code: str, msg: str, start: i64, end_pos: i64, help: str) {
 }
 
 pub fn diag_warn(code: str, msg: str, start: i64, end_pos: i64, help: str) {
+    // Deduplicate identical warnings at the same source span (e.g. generic
+    // monomorphizations or unrolled `comptime for` bodies).
+    let skey = (start << 32) | (end_pos & 0xFFFFFFFF)
+    if g_diag_warn_spans.contains(skey) {
+        var i: i64 = 0
+        let total = g_diag_sev.len()
+        while i < total {
+            if g_diag_sev[i] == 0 && g_diag_st[i] == start && g_diag_en[i] == end_pos && str.eq(g_diag_code.get(i), code) {
+                return
+            }
+            i += 1
+        }
+    } else {
+        g_diag_warn_spans.insert(skey)
+    }
     g_diag_sev.push(0)
     g_diag_st.push(start)
     g_diag_en.push(end_pos)
@@ -2770,6 +2803,17 @@ pub fn diag_error_count() -> i64 {
     let total = g_diag_sev.len()
     while i < total {
         if g_diag_sev[i] == 1 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+pub fn diag_warn_count() -> i64 {
+    var n: i64 = 0
+    var i: i64 = 0
+    let total = g_diag_sev.len()
+    while i < total {
+        if g_diag_sev[i] == 0 { n += 1 }
         i += 1
     }
     n

@@ -65,6 +65,11 @@ pub fn os_map(bytes: i64) -> i64 {
     old * OS_PAGE_SIZE
 }
 
+pub fn os_map_sparse(bytes: i64) -> i64 { os_map(bytes) }
+pub fn os_sparse(base: i64, bytes: i64) { let _ = base; let _ = bytes }
+
+pub fn os_discard(base: i64, bytes: i64) { let _ = base; let _ = bytes }
+
 pub fn os_unmap(base: i64, bytes: i64) -> i64 {
     let size = page_bytes(bytes)
     if size == 0 || base <= 0 || (base & (OS_PAGE_SIZE - 1)) != 0 ||
@@ -240,6 +245,31 @@ pub fn pager_exists(path: str) -> bool { false }
 pub fn pager_backup(source: str, path: str, data: Bytes) -> bool { false }
 pub fn pager_read(path: str, readonly: bool, ms: i64, previous: Bytes, mut image: Bytes) -> i64 { 14 }
 pub fn pager_read_cached(path: str, readonly: bool, ms: i64, previous: Bytes, mut image: Bytes, mut mark: Bytes) -> i64 { 14 }
+// There are no files to read page by page
+pub struct PageMap {
+    pub size: i64,
+    pub want: bool,
+    pub untried: bool,
+    pub failed: i64,
+    pub fd: i64,
+    pub count: i64,
+}
+pub fn pages_new(want: bool) -> PageMap { let _ = want; PageMap { size: 0, want: false, untried: false, failed: 0, fd: -1, count: 0 } }
+pub fn pages_end(mut map: PageMap) {}
+pub fn pages_whole(mut map: PageMap) {}
+pub fn pages_resize(mut map: PageMap, pages: i64) {}
+pub fn pages_drop(mut map: PageMap, image: Bytes) {}
+pub fn pages_drop_unpinned(mut map: PageMap, image: Bytes, pinned: Vec[i64]) {}
+pub fn pages_stored(mut map: PageMap) {}
+pub fn page_need(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes, pg: i64) -> i64 { 0 }
+pub fn pages_hold(path: str, ms: i64, mut map: PageMap, image: Bytes, mark: Bytes) -> bool { true }
+pub fn pages_all(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes) -> i64 { 0 }
+pub fn pages_dirty(path: str, ms: i64, mut map: PageMap, mut image: Bytes, mark: Bytes) -> i64 { 0 }
+pub fn pages_find(path: str, mut map: PageMap, image: Bytes, mark: Bytes) -> bool { false }
+pub fn pager_clock() -> i64 { 0 }
+pub fn pager_retry(start: i64, ms: i64) -> bool { false }
+pub fn pager_log_empty(mark: Bytes) -> bool { false }
+pub fn pager_open_pages(path: str, readonly: bool, ms: i64, previous: Bytes, mut image: Bytes, mut mark: Bytes, mut map: PageMap) -> i64 { 14 }
 pub fn pager_reserve(path: str, ms: i64) -> i64 { -14 }
 pub fn pager_release(fd: i64) {
     grace_trap(__mem.ptr_of("sqlite"), __mem.ptr_of("invalid browser file descriptor"))
@@ -248,9 +278,14 @@ pub fn pager_wal_status(path: str, mut counts: Vec[i64]) -> i64 { 14 }
 pub fn pager_journal_mode_byte(path: str, ms: i64) -> i64 { -14 }
 pub fn pager_transact(path: str, reserved: i64, before: Bytes, after: Bytes, ms: i64, checkpoint: bool, normal: bool, threshold: i64, mut mark: Bytes, mut counts: Vec[i64]) -> i64 { 14 }
 pub fn pager_transact_ex(path: str, reserved: i64, before: Bytes, after: Bytes, dirty_hint: Bytes, ms: i64, checkpoint: bool, sync_mode: i64, threshold: i64, trusted_before: bool, mut mark: Bytes, mut counts: Vec[i64]) -> i64 { 14 }
-pub fn pager_transact_inplace(path: str, reserved: i64, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, ms: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 { 14 }
+pub fn pager_transact_inplace(path: str, reserved: i64, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, ms: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes, mut map: PageMap) -> i64 { 14 }
 pub fn pager_commit_cached(path: str, reserved: i64, before: Bytes, after: Bytes, ms: i64, checkpoint: bool, mut mark: Bytes) -> i64 { 14 }
 pub fn pager_commit(path: str, reserved: i64, before: Bytes, after: Bytes, ms: i64, checkpoint: bool) -> i64 { 14 }
+
+pub fn sql_open(path: str, mode: i64) -> i64 { let _ = path; let _ = mode; -1 }
+pub fn sql_close(fd: i64) { let _ = fd }
+pub fn sql_size(fd: i64) -> i64 { let _ = fd; -1 }
+pub fn sql_read_into(fd: i64, off: i64, n: i64, mut out: Bytes) -> bool { let _ = fd; let _ = off; let _ = n; out.clear(); false }
 
 pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 { -1 }
 pub fn grace_fs_unlock_lock(fd: i64) {}
@@ -268,6 +303,7 @@ pub fn grace_fs_readlink(path: str) -> str { let _ = path; str.concat("", "") }
 pub fn grace_fs_is_symlink(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_is_executable(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_mtime_ns(path: str) -> i64 { let _ = path; 0 }
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool { let _ = path; let _ = out; false }
 pub fn grace_fs_read_head(path: str, max_bytes: i64) -> Bytes { let _ = path; let _ = max_bytes; Bytes.new() }
 pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -> i64 { let _ = path; names.clear(); kinds.clear(); 0 }
 pub fn grace_sys_self_exe() -> str { str.concat("", "") }

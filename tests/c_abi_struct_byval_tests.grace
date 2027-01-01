@@ -388,6 +388,93 @@ JSValue c_invoke_take7(Take7Fn fn, JSValue v, int64_t after) {
     let _ = fs.remove_all(tmp)
 }
 
+test "C values narrower than a register ignore the bits above them (O0 and O3)" {
+    if str.eq(sys.os(), "windows") { return }
+    let cc = find_c_compiler()
+    if str.len(cc) == 0 { return }
+    let tmp = fs.path_join(
+        sys.temp_dir(),
+        "grace_cnarrow_" + str.from_i64(sys.pid()) + "_" + str.from_i64(time.now_ns()),
+    )
+    assert fs.mkdir_all(tmp)
+
+    // Wider C types put known garbage above each value, which the C ABI allows.
+    // The object has no read-only data of its own, so the linker must still keep Grace's.
+    let c_path = fs.path_join(tmp, "narrow.c")
+    assert fs.write_text(c_path, """typedef long long W;
+#define HIGH 0x2BCDEF1234567800LL
+W r_false(void) { return HIGH; }
+W r_true(void) { return HIGH | 1; }
+W r_u8(void) { return HIGH | 200; }
+W r_i8(void) { return HIGH | 0xFB; }
+W r_u16(void) { return 0x2BCDEF125555C350LL; }
+W r_i16(void) { return 0x2BCDEF125555FFFBLL; }
+W r_u32(void) { return 0x2BCDEF12EE6B2800LL; }
+W r_i32(void) { return 0x2BCDEF12FFFFFFFBLL; }
+void fill(void **p) { p[0] = r_false; p[1] = r_true; p[2] = r_u8; p[3] = r_i32; }
+W call_back(W (*f)(W, W, W, W, W)) { return f(HIGH, r_i32(), r_u8(), r_u32(), r_i16()); }
+""")
+    let obj = fs.path_join(tmp, "narrow.o")
+    var cc_args = StrVec.new()
+    for a in [cc, "-O1", "-w", "-c", c_path, "-o", obj] { cc_args.push(a) }
+    assert sys.exec_capture(cc_args) == 0
+
+    let g_path = fs.path_join(tmp, "client.grace")
+    assert fs.write_text(g_path, "@link(\"" + obj + "\")\n" + """extern "C" {
+    fn r_false() -> bool
+    fn r_true() -> bool
+    fn r_u8() -> u8
+    fn r_i8() -> i8
+    fn r_u16() -> u16
+    fn r_i16() -> i16
+    fn r_u32() -> u32
+    fn r_i32() -> i32
+    fn fill(p: i64)
+    fn call_back(f: extern "C" fn(bool, i32, u8, u32, i16) -> i64) -> i64
+}
+extern "C" struct Fns {
+    no: extern "C" fn() -> bool,
+    yes: extern "C" fn() -> bool,
+    byte: extern "C" fn() -> u8,
+    int: extern "C" fn() -> i32,
+}
+extern "C" fn no() -> bool { false }
+extern "C" fn byte() -> u8 { 0 }
+extern "C" fn int() -> i32 { 0 }
+extern "C" fn back(b: bool, i: i32, u: u8, w: u32, s: i16) -> i64 {
+    assert !b && i == -5 && u == 200 && w == 4000000000 && s == -5
+    7
+}
+fn main() {
+    assert !r_false() && r_true() && r_true() == true
+    assert (r_u8() as i64) == 200 && (r_i8() as i64) == -5
+    assert (r_u16() as i64) == 50000 && (r_i16() as i64) == -5
+    assert (r_u32() as i64) == 4000000000 && (r_i32() as i64) == -5 && r_i32() < 0
+    let f = Fns { no: no, yes: no, byte: byte, int: int }
+    fill(f as i64)
+    assert !f.no() && f.yes() && (f.byte() as i64) == 200 && (f.int() as i64) == -5
+    assert call_back(back) == 7
+    println("text kept")
+}
+""")
+    for mode in ["--debug", "--release"] {
+        let out_bin = fs.path_join(tmp, "client" + mode)
+        var bargs = StrVec.new()
+        for a in [test_grace_bin(), "build", g_path, "-o", out_bin] { bargs.push(a) }
+        if mode == "--release" { bargs.push(mode) }
+        let brc = sys.exec_capture(bargs)
+        if brc != 0 { io.eprintln(sys.last_stdout() + sys.last_stderr()) }
+        assert brc == 0
+        var rargs = StrVec.new()
+        rargs.push(out_bin)
+        let rrc = sys.exec_capture(rargs)
+        if rrc != 0 { io.eprintln(sys.last_stderr()) }
+        assert rrc == 0
+        assert sys.last_stdout() == "text kept\n"
+    }
+    let _ = fs.remove_all(tmp)
+}
+
 fn wrap_lldiv(n: i64, d: i64) -> LDivT {
     lldiv(n, d)
 }

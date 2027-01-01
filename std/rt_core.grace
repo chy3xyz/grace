@@ -3106,18 +3106,27 @@ pub fn grace_channel_free(ch: i64) {
     grace_free(ch)
 }
 
+// Three words follow the TLS block of a thread record.
+const RT_THREAD_DONE: i64 = RT_THREAD_TLS + RT_TLS_SIZE // the body has returned
+const RT_THREAD_NEXT: i64 = RT_THREAD_DONE + 8          // next detached thread
+const RT_THREAD_FREE: i64 = RT_THREAD_DONE + 16         // callback copy to free, or 0
+static mut g_detached_lock: i64 = 0
+static mut g_detached: i64 = 0
+
 // Both the main and worker threads use the same TLS initializer.
 fn rt_thread_trampoline(h: i64) -> i64 {
     rt_tls_init(h + RT_THREAD_TLS)
     let cl = __mem.load_i64(h, RT_THREAD_CLOSURE)
     if cl != 0 { __mem.store_i64(h, RT_THREAD_RESULT, __mem.call_closure0(cl)) }
     rt_alloc_thread_exit(h + RT_THREAD_TLS)
+    __atomic.store(h + RT_THREAD_DONE, 1, 3)
     0
 }
 
 /// Creates a joinable OS thread. Returns 0 if the platform cannot start it.
 pub fn grace_thread_spawn(closure_ptr: i64) -> i64 {
-    let h = grace_calloc(1, RT_THREAD_TLS + RT_TLS_SIZE)
+    rt_thread_reap()
+    let h = grace_calloc(1, RT_THREAD_DONE + 24)
     __mem.store_i64(h, RT_THREAD_CLOSURE, closure_ptr)
     if os_thread_spawn(h, __mem.addr_of(rt_thread_trampoline)) == 0 {
         grace_free(h)
@@ -3133,6 +3142,44 @@ pub fn grace_thread_join(thread: i64) -> i64 {
     let result = __mem.load_i64(thread, RT_THREAD_RESULT)
     grace_free(thread)
     result
+}
+
+/// Lets `thread` run on by itself. A later spawn or detach frees its record, its stack and
+/// `callback` (0 for none) once it has finished.
+pub fn grace_thread_detach(thread: i64, callback: i64) {
+    if thread == 0 { return }
+    __mem.store_i64(thread, RT_THREAD_FREE, callback)
+    rt_detached_push(thread)
+    rt_thread_reap()
+}
+
+fn rt_detached_push(thread: i64) {
+    let lock = __mem.addr_of(g_detached_lock)
+    grace_mutex_lock(lock)
+    __mem.store_i64(thread, RT_THREAD_NEXT, g_detached)
+    g_detached = thread
+    grace_mutex_unlock(lock)
+}
+
+fn rt_thread_reap() {
+    if __atomic.load(__mem.addr_of(g_detached), 2) == 0 { return }
+    // Take the whole list, so that joining happens without the lock
+    let lock = __mem.addr_of(g_detached_lock)
+    grace_mutex_lock(lock)
+    var h = g_detached
+    g_detached = 0
+    grace_mutex_unlock(lock)
+    while h != 0 {
+        let next = __mem.load_i64(h, RT_THREAD_NEXT)
+        if __atomic.load(h + RT_THREAD_DONE, 2) != 0 {
+            let callback = __mem.load_i64(h, RT_THREAD_FREE)
+            let _ = grace_thread_join(h)
+            if callback != 0 { grace_free(callback) }
+        } else {
+            rt_detached_push(h)
+        }
+        h = next
+    }
 }
 
 // ===========================================================================

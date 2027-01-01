@@ -20,16 +20,17 @@ fn main() -> i64 {
     cmd.flag("line-number", "n", "Print 1-based line numbers")
     cmd.flag("count", "c", "Print match count per file")
 
+    cmd.strict(true)
     if !cmd.parse() {
-        eprintln(cmd.help_text())
-        return 1
+        eprintln(cmd.errors())
+        return 2
     }
     if cmd.wants_help() {
         println(cmd.help_text())
         return 0
     }
     if cmd.wants_version() {
-        println("ggrep 0.2.6")
+        println(cmd.version_text())
         return 0
     }
     if cmd.pos_count() < 1 {
@@ -79,12 +80,44 @@ fn main() -> i64 {
 }
 ```
 
+Use `cmd.name()`, `cmd.version()`, and `cmd.description()` to read the values
+passed to `Cli.new`. The first line of `cmd.help_text()` is available as
+`cmd.version_text()` without the trailing newline.
+
 Build and run it right away:
 
 ```bash
 grace build ggrep.grace --release -o ggrep
 ./ggrep -g "*.grace" -n "pub struct" std
 ```
+
+## Process Exit Codes (`fn main()` vs. `fn main() -> i64`)
+
+- **`fn main()`** (omitted `-> Type`) returns unit `()`, discards any trailing expression in its body, and always exits with status `0`.
+- **`fn main() -> i64`** returns its `i64` result directly as the process exit code (as in `ggrep` above: `0` for matches found, `1` for no matches, `2` for CLI/regex errors).
+
+## Strict argument parsing
+
+By default, the parser ignores unknown options. Call `cmd.strict(true)` before
+`parse()` or `parse_args(args)` to reject unknown options, values attached to
+boolean flags (such as `--verbose=no`), and missing option values at the end
+of the argument list. Both methods return `false` if any errors occur.
+`cmd.errors()` returns all messages in argument order, separated by newlines.
+To read individual messages, use `cmd.error_count()` and `cmd.error(idx)`.
+Indices start at zero. An out-of-range index returns `""`.
+
+```grace
+for i in 0..cmd.error_count() {
+    eprintln(cmd.error(i))
+}
+```
+
+Each parse clears previous messages. The setting persists until you call
+`cmd.strict(false)`. A value-taking option consumes the next argument even
+when it begins with a dash, so `--offset -42` works. In strict mode,
+`-h`/`--help` and `-V`/`--version` (including `h` and `V` in short clusters)
+are recognized as help and version unless you register those options yourself.
+Use `--` before positional arguments that start with a dash.
 
 ## Subcommands, Short Flag Bundling & `--`
 

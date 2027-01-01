@@ -5,6 +5,8 @@
 //!     assert worker.is_valid()
 //!     assert worker.join() == 42
 //!
+//! A dropped handle waits for its thread. `thread.spawn(...).detach()` does not.
+//!
 //! Each asynchronous submission takes a snapshot of the callback's captured
 //! values. Handles and other references still point to shared data. Keep that
 //! data alive until `join()` or `wait()` returns and synchronize mutable access
@@ -81,6 +83,16 @@ impl Thread {
             self.raw = 0
         }
         self.result
+    }
+
+    /// Lets the thread run on by itself: nothing waits for it, and what it used is freed after
+    /// it ends. A program that exits stops it. Without this, dropping the handle waits, and so
+    /// does `let _ = thread.spawn(...)`.
+    pub fn detach(take self) {
+        let owned = self.callback != 0 && __mem.load_i64(self.callback, 8) != 0
+        rt_core.grace_thread_detach(self.raw, if owned { self.callback } else { 0 })
+        self.raw = 0
+        self.callback = 0
     }
 
     fn __drop(mut self) {
