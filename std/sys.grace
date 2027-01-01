@@ -56,8 +56,9 @@ pub fn pid() -> i64 {
     __rt.sys_pid()
 }
 
-/// Sends POSIX signal `sig` (e.g. `sys.SIGTERM`) to process `pid`.
-/// Returns `false` on unsupported platforms (Windows/Web) or invalid `pid`.
+/// Sends POSIX signal `sig` (e.g. `sys.SIGTERM`) to process `pid` (or probes
+/// liveness with `sig == 0` / terminates on Windows).
+/// Returns `false` on unsupported platforms (Web) or invalid `pid`.
 pub fn kill(pid: i64, sig: i64) -> bool {
     __rt.sys_kill(pid, sig)
 }

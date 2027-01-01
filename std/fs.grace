@@ -149,8 +149,9 @@ pub fn path_join(a: str, b: str) -> str {
 }
 
 /// Acquires a non-blocking advisory file lock, creating `path` if needed.
+/// Uses `flock`/`fcntl` on POSIX and `LockFileEx` on Windows.
 /// Returns a descriptor `>= 0` on success or `-1` when the lock is held or
-/// unsupported (Windows/Web). Release with `unlock_file(fd)`.
+/// unsupported (Web). Release with `unlock_file(fd)`.
 pub fn lock_file(path: str, exclusive: bool) -> i64 with fs.Read + fs.Write {
     __rt.fs_open_lock(path, exclusive)
 }
@@ -175,7 +176,8 @@ pub struct DirCap {
 /// Returns a directory-scoped capability rooted at `root`.
 pub fn dir(root: str) -> DirCap with fs.Read {
     var abs = abs_path(root)
-    while str.len(abs) > 1 && str.ends_with(abs, "/") {
+    while str.len(abs) > 1 && (str.ends_with(abs, "/") || str.ends_with(abs, "\\")) {
+        if str.len(abs) == 3 && str.byte_at(abs, 1) == 58 { break }
         abs = str.slice(abs, 0, str.len(abs) - 1)
     }
     DirCap { root: abs, dirfd: __rt.fs_dir_open(abs) }
@@ -192,15 +194,18 @@ impl DirCap {
         if str.len(self.root) == 0 || str.len(rel) == 0 { return "" }
         if str.starts_with(rel, "/") || str.starts_with(rel, "\\") { return "" }
         if str.len(rel) >= 2 && str.byte_at(rel, 1) == 58 { return "" }
-        let parts = str.split(rel, "/")
+        let norm_rel = str.replace_all(rel, "\\", "/")
+        let parts = str.split(norm_rel, "/")
         var i = 0
         while i < parts.len() {
             if str.eq(parts.get(i), "..") { return "" }
             i += 1
         }
         let resolved = abs_path(path_join(self.root, rel))
-        let prefix = if str.eq(self.root, "/") { "/" } else { self.root + "/" }
-        if !str.starts_with(resolved, prefix) { return "" }
+        let norm_root = str.replace_all(self.root, "\\", "/")
+        let norm_resolved = str.replace_all(resolved, "\\", "/")
+        let prefix = if str.ends_with(norm_root, "/") { norm_root } else { norm_root + "/" }
+        if str.eq(norm_resolved, norm_root) || !str.starts_with(norm_resolved, prefix) { return "" }
         resolved
     }
 

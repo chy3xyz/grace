@@ -56,6 +56,7 @@ extern "C" {
     fn UpdateProcThreadAttribute(list: i64, flags: i64, key: i64, value: i64, size: i64, previous: i64, returned: i64) -> i64
     fn DeleteProcThreadAttributeList(list: i64)
     fn CreateProcessW(app: i64, cmd: i64, process_sa: i64, thread_sa: i64, inherit: i64, flags: i64, env: i64, cwd: i64, startup: i64, info: i64) -> i64
+    fn OpenProcess(access: i64, inherit: i64, pid: i64) -> i64
     fn TerminateProcess(h: i64, code: i64) -> i64
     fn WaitForSingleObject(h: i64, millis: i64) -> i64
     fn WaitForMultipleObjects(count: i64, handles: i64, all: i64, millis: i64) -> i64
@@ -1219,6 +1220,9 @@ const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: i64 = 0x20002
 const DUPLICATE_SAME_ACCESS: i64 = 2
 const INFINITE: i64 = 0xFFFFFFFF
 const WAIT_TIMEOUT: i64 = 258
+const PROCESS_TERMINATE: i64 = 0x0001
+const PROCESS_QUERY_LIMITED_INFORMATION: i64 = 0x1000
+const STILL_ACTIVE: i64 = 259
 
 fn quote_argument(mut out: StringBuilder, arg: str) {
     let n = str.len(arg)
@@ -1528,12 +1532,46 @@ pub fn grace_sys_exec_parallel(cmds: StrVec, max_jobs_in: i64) -> i64 {
     failed
 }
 
-pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 { let _ = path; let _ = exclusive; -1 }
-pub fn grace_fs_unlock_lock(fd: i64) { let _ = fd }
+pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 {
+    let fd = sql_open(path, 1)
+    if fd < 0 { return -1 }
+    let kind = if exclusive { 2 } else { 1 }
+    if !sql_lock(fd, 0, 1 << 40, kind) {
+        sql_close(fd)
+        return -1
+    }
+    fd
+}
+
+pub fn grace_fs_unlock_lock(fd: i64) {
+    if fd < 0 { return }
+    let _ = sql_lock(fd, 0, 1 << 40, 0)
+    sql_close(fd)
+}
 
 pub fn grace_sys_kill(pid: i64, sig: i64) -> bool {
-    let _ = sig
     if pid <= 0 { return false }
+    if sig == 0 {
+        if pid == win_u32(GetCurrentProcessId()) { return true }
+        var code: i64 = 0
+        if pid <= 0xFFFFFFFF {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            if h != 0 && h != -1 {
+                let alive = win_u32(GetExitCodeProcess(h, __mem.addr_of(code))) != 0 && win_u32(code) == STILL_ACTIVE
+                close_handle(h)
+                return alive
+            }
+        }
+        return win_u32(GetExitCodeProcess(pid, __mem.addr_of(code))) != 0 && win_u32(code) == STILL_ACTIVE
+    }
+    if pid <= 0xFFFFFFFF {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid)
+        if h != 0 && h != -1 {
+            let ok = win_u32(TerminateProcess(h, 1)) != 0
+            close_handle(h)
+            return ok
+        }
+    }
     win_u32(TerminateProcess(pid, 1)) != 0
 }
 

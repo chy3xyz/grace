@@ -33,9 +33,11 @@ test "std.fs.DirCap rejects traversal, absolute paths and drives" {
     assert cap.write_text("ok.txt", "inside")
 
     assert str.len(cap.resolve("")) == 0
+    assert str.len(cap.resolve(".")) == 0
     assert str.len(cap.resolve("..")) == 0
     assert str.len(cap.resolve("../outside.txt")) == 0
     assert str.len(cap.resolve("notes/../../outside.txt")) == 0
+    assert str.len(cap.resolve("notes\\..\\..\\outside.txt")) == 0
     assert str.len(cap.resolve("/etc/passwd")) == 0
     assert str.len(cap.resolve("C:windows/system32")) == 0
     assert str.len(cap.resolve("\\server\\share")) == 0

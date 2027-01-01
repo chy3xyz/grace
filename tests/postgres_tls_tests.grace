@@ -167,6 +167,10 @@ test "required binding rejects trust, unbound passwords and missing or unusable 
     pg_check_challenge(tls_cfg, 10, false, true)
 }
 
+fn pg_kw_quote(v: str) -> str {
+    "'" + str.replace_all(str.replace_all(v, "\\", "\\\\"), "'", "\\'") + "'"
+}
+
 fn pg_chmod(path: str, mode_str: str) -> bool {
     var argv = StrVec.new()
     argv.push("chmod")
@@ -201,6 +205,8 @@ test "mTLS options follow PG* env precedence, validate pairs and ignore files wh
 
     let kw = PgConfig.parse("host=localhost sslrootcert='/kw/ca.crt' sslcert='/kw/c.crt' sslkey='/kw/k.key'")
     assert kw.is_valid() && kw.sslrootcert == "/kw/ca.crt" && kw.sslcert == "/kw/c.crt" && kw.sslkey == "/kw/k.key"
+    let win_kw = PgConfig.parse("host=localhost sslcert=" + pg_kw_quote("C:\\Users\\o'connor\\client.crt") + " sslkey=" + pg_kw_quote("C:\\Users\\o'connor\\client.key"))
+    assert win_kw.is_valid() && win_kw.sslcert == "C:\\Users\\o'connor\\client.crt" && win_kw.sslkey == "C:\\Users\\o'connor\\client.key"
 
     // Setting only one of sslcert / sslkey fails closed unless sslmode=disable
     let _ = sys.unset_env("PGSSLROOTCERT")
@@ -257,11 +263,11 @@ test "mTLS rejects unsafe key permissions and cert/key mismatch before dialing" 
 
     if sys.os() != "windows" {
         assert pg_chmod(key_bad_perm, "644")
-        let bad_perm = PgConn.connect("host=127.0.0.1 port=1 sslmode=require sslcert=" + cert_p + " sslkey=" + key_bad_perm)
+        let bad_perm = PgConn.connect("host=127.0.0.1 port=1 sslmode=require sslcert=" + pg_kw_quote(cert_p) + " sslkey=" + pg_kw_quote(key_bad_perm))
         assert !bad_perm.is_valid() && str.contains(bad_perm.last_error(), "sslkey")
         assert pg_chmod(key_wrong, "600")
     }
-    let mismatch = PgConn.connect("host=127.0.0.1 port=1 sslmode=require sslcert=" + cert_p + " sslkey=" + key_wrong)
+    let mismatch = PgConn.connect("host=127.0.0.1 port=1 sslmode=require sslcert=" + pg_kw_quote(cert_p) + " sslkey=" + pg_kw_quote(key_wrong))
     assert !mismatch.is_valid() && str.contains(mismatch.last_error(), "tls_client_key_mismatch")
 
     let mismatch_pem = PgConn.connect_config(
@@ -269,7 +275,7 @@ test "mTLS rejects unsafe key permissions and cert/key mismatch before dialing" 
     )
     assert !mismatch_pem.is_valid() && str.contains(mismatch_pem.last_error(), "tls_client_key_mismatch")
 
-    let bad_root = PgConn.connect("host=127.0.0.1 port=1 sslmode=verify-full sslrootcert=" + fs.path_join(tmp, "missing_ca.crt"))
+    let bad_root = PgConn.connect("host=127.0.0.1 port=1 sslmode=verify-full sslrootcert=" + pg_kw_quote(fs.path_join(tmp, "missing_ca.crt")))
     assert !bad_root.is_valid() && str.contains(bad_root.last_error(), "sslrootcert")
 }
 
@@ -387,7 +393,7 @@ test "loopback PostgreSQL direct mTLS authenticates ECDSA P-256 and Ed25519 clie
     var t2 = thread.spawn(|| { pg_mtls_cert_peer(lst2, scfg, "grace_ed") })
     let uri2 = "host=localhost port=" + str.from_i64(lst2.port) +
         " user=grace_ed dbname=test sslmode=verify-full sslnegotiation=direct sslrootcert=" +
-        ca_p + " sslcert=" + cert_p + " sslkey=" + key_p
+        pg_kw_quote(ca_p) + " sslcert=" + pg_kw_quote(cert_p) + " sslkey=" + pg_kw_quote(key_p)
     var c2 = PgConn.connect(uri2)
     assert(c2.is_valid() && c2.is_tls(), c2.last_error())
     c2.close()

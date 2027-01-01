@@ -12,7 +12,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-GRACE = os.environ.get("GRACE", str(ROOT / "build/grace"))
+_DEFAULT_GRACE = (
+    ROOT / "build/grace.exe"
+    if os.name == "nt" and (ROOT / "build/grace.exe").is_file()
+    else ROOT / "build/grace"
+)
+GRACE = os.environ.get("GRACE", str(_DEFAULT_GRACE))
 
 
 def frame(obj):
