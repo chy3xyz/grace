@@ -346,6 +346,7 @@ pub fn linux_memchr(buf: i64, needle: i64, len: i64) -> i64 { rt_common.rt_memch
 // ARM64 Linux kernels can use 4, 16 or 64 KiB pages. Read the kernel's
 // auxiliary vector before any stack or allocator mapping is requested.
 pub static mut OS_PAGE_SIZE: i64 = 4096
+pub const OS_ENV_CASE_INSENSITIVE: i64 = 0
 pub static mut OS_ARM64_HWCAP: i64 = 0
 const AT_PAGESZ: i64 = 6
 const AT_HWCAP: i64 = 16

@@ -3939,6 +3939,12 @@ fn isel_cpuid_kernel(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64)
         emit_x64_b64_encode_vbmi(mut a, m, mut ra, iid)
     } else if sub == 19 {
         emit_x64_b64_decode_vbmi(mut a, m, mut ra, iid)
+    } else if sub == 22 {
+        // Read SysV/Win64 frame pointer (RBP) when the function keeps one.
+        store_gpr(mut a, ra, m.in_dst[iid], RBP)
+    } else if sub == 23 {
+        // Read current stack pointer for stack-bounds validation.
+        store_gpr(mut a, ra, m.in_dst[iid], RSP)
     }
 }
 

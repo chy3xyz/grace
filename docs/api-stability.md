@@ -1,0 +1,75 @@
+# API Stability & Deprecation Policy
+
+> **Status (v0.5.7):** Grace is **pre-1.0**. This document is the upgrade contract for production users. It complements [SECURITY.md](../SECURITY.md) ("Grace is pre-1.0. APIs, defaults and manifests may still change between minor releases"), [CONTRIBUTING.md](../CONTRIBUTING.md) (contributor rules), [RELEASING.md](../RELEASING.md) (local release process) and [CHANGELOG.md](../CHANGELOG.md) (the per-release record).
+
+Grace's design laws shape this contract: **Modular Signatures Only** means a public signature is the boundary callers rely on; **Zero Silent Cost, Zero Silent Danger** means unsafe or unsound behavior fails closed with a diagnostic instead of silently changing meaning; **content-pinned dependencies and explicit capabilities** mean an upgrade is reproducible and reviewable before it reaches production.
+
+## 1. Version commitment
+
+Versions follow `0.minor.patch` (plus `-rc.N` pre-releases). See [RELEASING.md](../RELEASING.md) for how releases are built, attested and published locally.
+
+| Release step | Compatibility promise |
+| --- | --- |
+| Patch (`0.5.x` → `0.5.y`) | **No breaking changes to Stable APIs.** Bug fixes, performance work, additive APIs and documentation are compatible. Security fixes are delivered only in the latest patch of the supported minor series ([SECURITY.md](../SECURITY.md)). |
+| Minor (`0.5.x` → `0.6.0`) | May change or remove Stable APIs **only after the deprecation window in §3**, with a `### Breaking` / `### Deprecated` entry and migration path in [CHANGELOG.md](../CHANGELOG.md), and updated status annotations in [GRACE.md](../GRACE.md) and [DESIGN.md](../DESIGN.md). New Experimental features may land. |
+| Pre-release (`v0.6.0-rc.1`) | No compatibility promise; intended for testing and migration feedback. |
+| `1.0.0` | A future goal, not a dated promise. This policy carries forward rather than resetting at 1.0. |
+
+**Security and soundness exception.** When leaving old behavior in place would permit memory corruption, capability escalation, manifest fail-open or verification unsoundness, Grace may tighten the check immediately in a patch release (for example `error[manifest_parse]`, `error[grant_lock_attestation]`, `error[insecure_hash_default]`). Such changes are still documented under `### Breaking` in [CHANGELOG.md](../CHANGELOG.md) and follow the private reporting process in [SECURITY.md](../SECURITY.md) when they are vulnerabilities.
+
+## 2. API tiers
+
+Every public surface belongs to one of three tiers. Tiers are declared in prose and documentation comments, not by a compiler attribute today.
+
+| Tier | Marker | What it covers | Compatibility |
+| --- | --- | --- | --- |
+| **Stable** | `[Stable]` in `///` / `//!` doc comments or section headings in [GRACE.md](../GRACE.md), [DESIGN.md](../DESIGN.md), [STDLIB.md](../STDLIB.md) and `docs/` | Core grammar, type/ownership/effect semantics, `pub` stdlib APIs listed in [STDLIB.md](../STDLIB.md) and `docs/std/`, `package.grace` / `grace.lock` fields, `grace` subcommands and flags, CLI exit codes and `error[...]` codes, and the documented ABI of released targets. | Patch-compatible; minor changes only through §3. |
+| **Experimental** | `[Experimental]` in `///` / `//!` doc comments or guide headings; also `v0.x.y Status` / *Post-v0.5 Exploration* notes in [DESIGN.md](../DESIGN.md) | Features whose shape may still evolve. Current post-v0.5 examples documented in [DESIGN.md](../DESIGN.md) §6 are `i128`/`u128`/`f16`, const generics, associated types/consts, `Box[dyn Trait]`, folder-as-module and Wasm32 stackless `ctl` — these **fail closed** today with `error[post_v05_scalar_type]`, `error[post_v05_const_generics]`, `error[post_v05_associated_types]` rather than being usable APIs. | May change in any minor release; do not build production contracts on them. |
+| **Internal** | `[Internal]` in comments, or no `pub` at all | File-private items (the default visibility in v0.5.7), `compiler/*.grace`, `std/rt_*`, `bootstrap/` seed internals, build caches and generated files. See [GRACE.md](../GRACE.md) §11 and [DESIGN.md](../DESIGN.md) §6 for the implemented visibility model. | No compatibility promise; may change in any release. |
+
+**What is enforced today.** `pub` vs. file-private visibility and struct field visibility (`pub`, `pub(read)`, private → `error[private_field]`) are checked by the compiler. The `[Stable]` / `[Experimental]` / `[Internal]` textual markers are rendered by `grace doc` as ordinary doc comments; `grace doc` does **not** filter or validate tier markers, and there is no compiler-enforced `@stable` / `@experimental` attribute. Experimental status for unimplemented features is tracked in the status notes of [GRACE.md](../GRACE.md) and [DESIGN.md](../DESIGN.md).
+
+**Default semantics are Stable, not Experimental.** Intentional v0.5.7 defaults such as wrapping signed integer overflow and unkeyed hash containers are documented in [DESIGN.md](../DESIGN.md), [GRACE.md](../GRACE.md) and [docs/guide-build.md](./guide-build.md). Production services should opt into `arith: .Trap` and `hash: .Secure` (and `ffi: .Deny` / `.SandboxWasm`) as described in [docs/guide-packages.md](./guide-packages.md).
+
+## 3. Deprecation workflow
+
+A Stable API removal follows three ordered steps:
+
+1. **Announce (diagnostic / documentation annotation).** Add a deprecation note in the item's `///` / `//!` doc comment, document the replacement in [STDLIB.md](../STDLIB.md) or the relevant guide, and add a `### Deprecated` entry in [CHANGELOG.md](../CHANGELOG.md) with the release number, replacement API or migration step, and the release that will remove it.
+   - **Current implementation status (important):** the v0.5.7 compiler has **no `@deprecated` annotation and no deprecation warning/diagnostic** (`grace lint` does not emit one either). Today "diagnostic / annotation" means the documentation annotation and `CHANGELOG.md` entry above, plus any existing fail-closed `error[...]` hint for syntax that is intentionally not implemented. Compiler-enforced `@deprecated` diagnostics are a **future direction**, not something to rely on.
+2. **Transition (at least one minor release).** If the deprecation first appears in `0.N.*` (including a patch `0.N.k`), the old API keeps working through all patches of `0.N.*` and through the entire subsequent `0.(N+1).*` series. The replacement API must be available no later than the deprecation announcement, and the migration path must be mechanical and documented.
+3. **Remove.** Removal ships no earlier than `0.(N+2).0`, listed under `### Breaking` in [CHANGELOG.md](../CHANGELOG.md) together with the diagnostic (existing or new `error[...]` code) and a link back to the deprecation notice. Contributors implement each step in its own PR prefixed `deprecation:` or `breaking:` per [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+The §1 security/soundness exception can shorten or skip steps 1–2 when the old behavior is unsafe; an advisory and `CHANGELOG.md` entry still accompany it.
+
+## 4. Pinning for production
+
+Because pre-1.0 defaults and manifests can change between minor releases, production deployments should pin every link in the toolchain:
+
+1. **Compiler version and bootstrap seed.** Install a versioned release archive from GitHub Releases and check `grace --version` plus the archive `SHA256SUMS.txt` ([RELEASING.md](../RELEASING.md)). When building from source, pin the exact commit and the host seed hash recorded in [bootstrap/SHA256SUMS](../bootstrap/SHA256SUMS); `sh bootstrap/build.sh` verifies that SHA-256 before executing the seed and builds `./build/grace`. Use `sh bootstrap/build.sh --verify` as the reproducible fixed-point gate (§5).
+2. **Dependencies and lockfile.** Commit both `package.grace` and `grace.lock`. Prefer `--rev <40-char commit SHA>` (or an immutable tag) for Git dependencies; `grace install` checks out the exact pinned commits recorded in `grace.lock`, which stores SHA-256 content digests. Verify with `grace pkg verify` and inspect with `grace pkg list` / `grace pkg why <alias>`. Treat `grace pkg update` as an intentional upgrade, not a routine build step. See [docs/guide-packages.md](./guide-packages.md).
+3. **Production guardrails.** Run `grace audit <file> --strict-ffi --strict-prod` and `grace pkg verify` in CI. `--strict-prod` requires explicit `caps`, `ffi`, `arith: .Trap`, `hash: .Secure`, explicit `caps`/`ffi` on every direct dependency, and per-hop `Grant.via` lock attestation (`error[grant_lock_attestation]`): every hop of a granted path must be declared in its parent manifest and content-pinned in `grace.lock` under the slash-chain alias with a matching installed digest, and Git dependencies must pin a 40-character commit SHA. See [docs/guide-build.md](./guide-build.md) and [SECURITY.md](../SECURITY.md).
+4. **Upgrade procedure.** Patch upgrades: rebuild with the pinned seed, run `sh bootstrap/build.sh --verify`, `sh tools/ci_check.sh`, `grace audit <file> --strict-ffi --strict-prod` and `grace pkg verify`, then roll out. Minor upgrades: first read the `### Breaking` and `### Deprecated` sections of [CHANGELOG.md](../CHANGELOG.md) and the status notes in [GRACE.md](../GRACE.md) / [DESIGN.md](../DESIGN.md), apply the migration path, then run the same gates plus `./build/grace check site/app.grace`. Security fixes only target the latest patch of the supported minor series ([SECURITY.md](../SECURITY.md)).
+
+## 5. Verification gates and what they actually check
+
+These are the real mechanisms in this repository (CI wiring: [.github/workflows/ci.yml](../.github/workflows/ci.yml)). They validate builds, semantics, policies and docs; **they do not automatically compute an API diff or enforce tier markers**.
+
+| Mechanism | What it verifies |
+| --- | --- |
+| `sh bootstrap/build.sh` | Host seed SHA-256 against [bootstrap/SHA256SUMS](../bootstrap/SHA256SUMS), then builds `./build/grace` from the checked-in seed. |
+| `sh bootstrap/build.sh --verify` | Uncached self-compilation fixed point (`stage2 == stage3` byte-for-byte), full host test suite (`tests/*_tests.grace`, selected examples, CLI smoke including `TERM`/`NO_COLOR`). |
+| `sh tools/ci_check.sh` | `grace fmt --check`, `grace lint`, `grace audit --strict-ffi`, LSP smoke, differential fuzzing (`diff_fuzz.py`, proof fuzz), Linux `opt-check`, `tools/security_baseline.sh`, and `release_attest.py selftest`. |
+| `sh tools/security_baseline.sh` | Reproducible TLS/crypto/SQLite/guardrail suites plus seeded differential crypto fuzzing; a regression gate, not an external audit ([SECURITY.md](../SECURITY.md)). |
+| `./build/grace check site/app.grace` | Checks the site app and its `include_str`-embedded specification and guide Markdown ([GRACE.md](../GRACE.md), [DESIGN.md](../DESIGN.md), [STDLIB.md](../STDLIB.md), `docs/*.md`), catching missing or broken embedded docs. Balanced headings, code fences and valid relative links are maintained by contributors; no automated Markdown link checker is wired into CI. |
+| `grace audit <file> --strict-ffi --strict-prod` | Capability/FFI guardrails, production manifest fields and per-hop `Grant.via` lock attestation against `grace.lock`. |
+| `grace pkg verify` | On-disk `.grace` source digests of installed dependencies against `grace.lock`. |
+| `sh tools/verify_cross.sh` / `sh tools/verify_target_run.sh` | Emitted executable formats for all targets / execution on available targets. |
+| `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "gpg --verify {sig} {file}"` | Release archive `SHA256SUMS.txt`, SPDX 2.3 SBOM and `PROVENANCE.json` consistency plus the explicit detached signature when one was produced; omit `--require-signature` / `--verify-cmd` for unsigned releases ([RELEASING.md](../RELEASING.md), [SECURITY.md](../SECURITY.md)). |
+| [CHANGELOG.md](../CHANGELOG.md), [GRACE.md](../GRACE.md), [DESIGN.md](../DESIGN.md) | Human-readable contract: what changed, whether it was breaking or deprecated, and which implementation status applies. |
+
+**Future direction.** Not implemented in v0.5.7 and therefore not part of the current gate: compiler `@deprecated` annotations and deprecation diagnostics, automated Stable/Experimental/Internal tier enforcement, automated API-surface diff checks, and automated Markdown link/heading validation. When these land, this section will be updated to name the exact commands and diagnostics.
+
+## 6. Governance
+
+To propose a breaking change, report a compatibility regression, or report a security issue, follow [CONTRIBUTING.md](../CONTRIBUTING.md) and [SECURITY.md](../SECURITY.md). Release checklists and attestation live in [RELEASING.md](../RELEASING.md); start with the [documentation index](./index.md) for the rest of the guides.

@@ -13,6 +13,7 @@
 use std.str
 use std.bits
 use std.enc
+use std.time
 use std.net.{TcpStream}
 use std.tls.{TlsConfig, TlsStream}
 
@@ -1202,10 +1203,15 @@ pub struct H2ServerReq {
     pub headers_raw: str,
     pub body: Bytes,
     pub ok: bool,
+    pub reject_status: i64,
+    pub end_stream: bool,
 }
 
 fn h2_srv_req_eof() -> H2ServerReq {
-    H2ServerReq { stream_id: 0, method: "", path: "", authority: "", headers_raw: "", body: Bytes.new(), ok: false }
+    H2ServerReq {
+        stream_id: 0, method: "", path: "", authority: "", headers_raw: "",
+        body: Bytes.new(), ok: false, reject_status: 0, end_stream: true,
+    }
 }
 
 /// Server-side multiplexed HTTP/2 connection (over TLS 1.3 ALPN `"h2"` or cleartext `h2c`).
@@ -1225,6 +1231,11 @@ pub struct H2ServerConn {
     pub ok: bool,
     pub closed: bool,
     pub err: str,
+    // Opt-in resource limits enforced pre-buffering (0 = existing defaults)
+    pub max_header_bytes: i64,
+    pub max_body_bytes: i64,
+    pub read_timeout_ms: i64,
+    pub read_deadline_ms: i64,
     // Pending partial streams awaiting END_STREAM (reclaimed in O(1) once dispatched!)
     pub st_ids: Vec,
     pub st_done: Vec,
@@ -1233,6 +1244,10 @@ pub struct H2ServerConn {
     pub st_path: StrVec,
     pub st_auth: StrVec,
     pub st_hdrs: StrVec,
+    pub st_body_bytes: Vec,
+    pub st_hdr_bytes: Vec,
+    pub st_reject_status: Vec,
+    pub st_end_stream: Vec,
     pub st_chunk_sid: Vec,
     pub st_chunk_off: Vec,
     pub st_chunk_len: Vec,
@@ -1256,6 +1271,10 @@ fn h2_srv_failed(err: str) -> H2ServerConn {
         ok: false,
         closed: true,
         err: str.concat(err, ""),
+        max_header_bytes: 0,
+        max_body_bytes: 0,
+        read_timeout_ms: 0,
+        read_deadline_ms: 0,
         st_ids: Vec.new(),
         st_done: Vec.new(),
         st_send_win: Vec.new(),
@@ -1263,6 +1282,10 @@ fn h2_srv_failed(err: str) -> H2ServerConn {
         st_path: StrVec.new(),
         st_auth: StrVec.new(),
         st_hdrs: StrVec.new(),
+        st_body_bytes: Vec.new(),
+        st_hdr_bytes: Vec.new(),
+        st_reject_status: Vec.new(),
+        st_end_stream: Vec.new(),
         st_chunk_sid: Vec.new(),
         st_chunk_off: Vec.new(),
         st_chunk_len: Vec.new(),
@@ -1277,9 +1300,27 @@ fn h2s_write(mut s: H2ServerConn, b: Bytes) -> bool {
 
 fn h2s_ensure_rx(mut s: H2ServerConn, need: i64) -> bool {
     while s.rx.len() < need {
+        if s.read_deadline_ms > 0 {
+            let rem = s.read_deadline_ms - time.ns_to_millis(time.now_ns())
+            if rem <= 0 {
+                s.err = "h2s_read_timeout"
+                s.closed = true
+                return false
+            }
+            if s.is_tls { s.tls.set_read_deadline_ms(s.read_deadline_ms) }
+            else { s.tcp.set_timeout_ms(rem) }
+        }
         let want = if need - s.rx.len() > 16384 { need - s.rx.len() } else { 16384 }
         let n = if s.is_tls { s.tls.read_into(mut s.rx, want) } else { s.tcp.read_into(mut s.rx, want) }
-        if n <= 0 { s.closed = true; return false }
+        if n <= 0 {
+            if s.read_deadline_ms > 0 && time.ns_to_millis(time.now_ns()) >= s.read_deadline_ms {
+                s.err = "h2s_read_timeout"
+            } else if s.is_tls && str.eq(s.tls.last_error(), "tls_read_timeout") {
+                s.err = "h2s_read_timeout"
+            }
+            s.closed = true
+            return false
+        }
     }
     true
 }
@@ -1304,6 +1345,10 @@ fn h2s_slot(mut s: H2ServerConn, sid: i64) -> i64 {
     s.st_path.push("/")
     s.st_auth.push("")
     s.st_hdrs.push("")
+    s.st_body_bytes.push(0)
+    s.st_hdr_bytes.push(0)
+    s.st_reject_status.push(0)
+    s.st_end_stream.push(0)
     s.live_streams += 1
     idx
 }
@@ -1373,6 +1418,10 @@ fn h2s_reclaim_slot(mut s: H2ServerConn, slot: i64) {
             s.st_path.set(slot, s.st_path.get(last))
             s.st_auth.set(slot, s.st_auth.get(last))
             s.st_hdrs.set(slot, s.st_hdrs.get(last))
+            s.st_body_bytes[slot] = s.st_body_bytes[last]
+            s.st_hdr_bytes[slot] = s.st_hdr_bytes[last]
+            s.st_reject_status[slot] = s.st_reject_status[last]
+            s.st_end_stream[slot] = s.st_end_stream[last]
         }
         let _ = s.st_ids.pop()
         let _ = s.st_done.pop()
@@ -1381,7 +1430,20 @@ fn h2s_reclaim_slot(mut s: H2ServerConn, slot: i64) {
         let _ = s.st_path.pop()
         let _ = s.st_auth.pop()
         let _ = s.st_hdrs.pop()
+        let _ = s.st_body_bytes.pop()
+        let _ = s.st_hdr_bytes.pop()
+        let _ = s.st_reject_status.pop()
+        let _ = s.st_end_stream.pop()
         if s.live_streams > 0 { s.live_streams -= 1 }
+    }
+    h2s_compact_chunks(mut s)
+}
+
+fn h2s_drop_stream_chunks(mut s: H2ServerConn, sid: i64) {
+    var ci: i64 = 0
+    while ci < s.st_chunk_sid.len() {
+        if s.st_chunk_sid[ci] == sid { s.st_chunk_sid[ci] = -1 }
+        ci += 1
     }
     h2s_compact_chunks(mut s)
 }
@@ -1392,6 +1454,30 @@ fn h2s_pump_one(mut s: H2ServerConn) -> bool {
     let ftype = s.rx[3]
     let flags = s.rx[4]
     let sid = s.rx.read_u32_be(5) & 0x7fffffff
+    let eff_hdr_lim = if s.max_header_bytes > 0 { s.max_header_bytes } else { 65536 }
+    let raw_hdr_cap = eff_hdr_lim * 2 + 1024
+    // Pre-buffering header block guard before reading an oversized HEADERS payload.
+    if ftype == H2_HEADERS && sid > 0 && flen > raw_hdr_cap {
+        let _ = s.send_response(sid, 431, "text/plain; charset=utf-8", "", Bytes.from_str("Request Header Fields Too Large\n"))
+        s.send_goaway(11)
+        s.err = "h2s_header_limit"
+        s.closed = true
+        return false
+    }
+    // Pre-buffering DATA guard: reject single oversized DATA frames before reading payload.
+    if ftype == H2_DATA && sid > 0 && flen > 16384 {
+        let eff_body_lim = if s.max_body_bytes > 0 { s.max_body_bytes } else { 16777216 }
+        let slot = h2s_find_slot(s, sid)
+        let prev_b = if slot >= 0 { s.st_body_bytes[slot] } else { 0 }
+        let min_data = if flen > 256 { flen - 256 } else { 0 }
+        if prev_b + min_data > eff_body_lim {
+            let _ = s.send_response(sid, 413, "text/plain; charset=utf-8", "", Bytes.from_str("Payload Too Large\n"))
+            s.send_goaway(11)
+            s.err = "h2s_body_limit"
+            s.closed = true
+            return false
+        }
+    }
     if flen > 16777215 || !h2s_ensure_rx(mut s, 9 + flen) { return false }
 
     var payload = Bytes.with_capacity(flen)
@@ -1516,6 +1602,13 @@ fn h2s_pump_one(mut s: H2ServerConn) -> bool {
         if (flags & H2_FLAG_PADDED) != 0 && payload.len() >= 1 { pad_len = payload[0]; off += 1 }
         if (flags & H2_FLAG_PRIORITY) != 0 { off += 5 }
         let usable = payload.len() - off - pad_len
+        if usable > raw_hdr_cap {
+            let _ = s.send_response(sid, 431, "text/plain; charset=utf-8", "", Bytes.from_str("Request Header Fields Too Large\n"))
+            s.send_goaway(11)
+            s.err = "h2s_header_limit"
+            s.closed = true
+            return false
+        }
         if usable > 0 { hblock.push_bytes_slice(payload, off, usable) }
 
         var end_hdrs = (flags & H2_FLAG_END_HEADERS) != 0
@@ -1524,7 +1617,20 @@ fn h2s_pump_one(mut s: H2ServerConn) -> bool {
             let clen = (s.rx[0] << 16) | (s.rx[1] << 8) | s.rx[2]
             let ctype = s.rx[3]
             let cflags = s.rx[4]
-            if ctype != H2_CONTINUATION || !h2s_ensure_rx(mut s, 9 + clen) { return false }
+            let csid = s.rx.read_u32_be(5) & 0x7fffffff
+            if ctype != H2_CONTINUATION || csid != sid {
+                s.closed = true
+                return false
+            }
+            // Reject oversized CONTINUATION chains before reading/buffering unbounded bytes.
+            if hblock.len() + clen > raw_hdr_cap {
+                let _ = s.send_response(sid, 431, "text/plain; charset=utf-8", "", Bytes.from_str("Request Header Fields Too Large\n"))
+                s.send_goaway(11)
+                s.err = "h2s_header_limit"
+                s.closed = true
+                return false
+            }
+            if !h2s_ensure_rx(mut s, 9 + clen) { return false }
             if clen > 0 { hblock.push_bytes_slice(s.rx, 9, clen) }
             s.rx.shift_front(9 + clen)
             end_hdrs = (cflags & H2_FLAG_END_HEADERS) != 0
@@ -1540,10 +1646,13 @@ fn h2s_pump_one(mut s: H2ServerConn) -> bool {
         var sb = StringBuilder.with_capacity(256)
         let prev = s.st_hdrs.get(slot)
         if str.len(prev) > 0 { sb.push_str(prev) }
+        var hdr_bytes: i64 = s.st_hdr_bytes[slot]
         var i: i64 = 0
         while i < ks.len() {
             let k = ks.get(i)
             let v = vs.get(i)
+            // Account for ALL decoded headers including pseudo-headers (`:method`, `:path`, `:authority`, `:scheme`).
+            hdr_bytes += str.len(k) + str.len(v) + 4
             if str.eq(k, ":method") { s.st_method.set(slot, v) }
             else if str.eq(k, ":path") { s.st_path.set(slot, v) }
             else if str.eq(k, ":authority") { s.st_auth.set(slot, v) }
@@ -1551,6 +1660,14 @@ fn h2s_pump_one(mut s: H2ServerConn) -> bool {
                 sb.push_str(k); sb.push_str(": "); sb.push_str(v); sb.push_str("\r\n")
             }
             i += 1
+        }
+        s.st_hdr_bytes[slot] = hdr_bytes
+        if (flags & H2_FLAG_END_STREAM) != 0 { s.st_end_stream[slot] = 1 }
+        if hdr_bytes > eff_hdr_lim {
+            h2s_drop_stream_chunks(mut s, sid)
+            s.st_reject_status[slot] = 431
+            s.st_done[slot] = 1
+            return true
         }
         s.st_hdrs.set(slot, sb.finish())
         if (flags & H2_FLAG_END_STREAM) != 0 { s.st_done[slot] = 1 }
@@ -1561,13 +1678,32 @@ fn h2s_pump_one(mut s: H2ServerConn) -> bool {
         var pad_len: i64 = 0
         if (flags & H2_FLAG_PADDED) != 0 && payload.len() >= 1 { pad_len = payload[0]; off += 1 }
         let dlen = payload.len() - off - pad_len
-        let slot = h2s_slot(mut s, sid)
+        let slot = h2s_find_slot(s, sid)
+        if slot < 0 {
+            // Stream already rejected or reclaimed; do not buffer or replenish flow-control windows.
+            return true
+        }
+        if s.st_reject_status[slot] != 0 {
+            return true
+        }
+        let eff_body_lim = if s.max_body_bytes > 0 { s.max_body_bytes } else { 16777216 }
+        let new_total = s.st_body_bytes[slot] + (if dlen > 0 { dlen } else { 0 })
+        // Enforce max_body_bytes pre-buffering BEFORE appending DATA or issuing WINDOW_UPDATE.
+        if new_total > eff_body_lim {
+            h2s_drop_stream_chunks(mut s, sid)
+            s.st_body_bytes[slot] = new_total
+            s.st_reject_status[slot] = 413
+            if (flags & H2_FLAG_END_STREAM) != 0 { s.st_end_stream[slot] = 1 }
+            s.st_done[slot] = 1
+            return true
+        }
         if dlen > 0 {
             let poff = s.st_body_pool.len()
             s.st_body_pool.push_bytes_slice(payload, off, dlen)
             s.st_chunk_sid.push(sid)
             s.st_chunk_off.push(poff)
             s.st_chunk_len.push(dlen)
+            s.st_body_bytes[slot] = new_total
         }
         if flen > 0 {
             var wu = Bytes.with_capacity(26)
@@ -1577,14 +1713,20 @@ fn h2s_pump_one(mut s: H2ServerConn) -> bool {
             }
             let _ = h2s_write(mut s, wu)
         }
-        if (flags & H2_FLAG_END_STREAM) != 0 { s.st_done[slot] = 1 }
+        if (flags & H2_FLAG_END_STREAM) != 0 {
+            s.st_end_stream[slot] = 1
+            s.st_done[slot] = 1
+        }
         return true
     }
     true
 }
 
 fn h2s_handshake(mut s: H2ServerConn) -> bool {
-    if !h2s_ensure_rx(mut s, 24) { s.err = "h2s_preface_eof"; return false }
+    if !h2s_ensure_rx(mut s, 24) {
+        if str.len(s.err) == 0 { s.err = "h2s_preface_eof" }
+        return false
+    }
     if !s.rx.slice_eq_str(0, 24, H2_PREFACE) {
         s.err = "h2s_bad_client_preface"
         return false
@@ -1605,17 +1747,47 @@ fn h2s_handshake(mut s: H2ServerConn) -> bool {
 impl H2ServerConn {
     /// Accepts an HTTP/2 server connection over a negotiated TLS 1.3 ALPN `"h2"` stream.
     pub fn accept_tls(take stream: TlsStream) -> H2ServerConn {
+        H2ServerConn.accept_tls_timeout(stream, 0)
+    }
+
+    /// Accepts an HTTP/2 server connection over TLS 1.3 with a handshake preface deadline (`0` = no deadline).
+    pub fn accept_tls_timeout(take stream: TlsStream, timeout_ms: i64) -> H2ServerConn {
         if !stream.is_valid() { return h2_srv_failed("h2s_invalid_tls") }
         var s = h2_srv_failed("")
         s.is_tls = true
         s.tls = stream
         s.ok = true
         s.closed = false
-        if !h2s_handshake(mut s) {
+        if timeout_ms > 0 {
+            s.read_timeout_ms = timeout_ms
+            s.read_deadline_ms = time.ns_to_millis(time.now_ns()) + timeout_ms
+        }
+        let ok = h2s_handshake(mut s)
+        s.read_deadline_ms = 0
+        if s.is_tls { s.tls.set_read_deadline_ms(0) }
+        if !ok {
+            let err = str.concat(s.err, "")
             s.close()
-            return h2_srv_failed(s.err)
+            return h2_srv_failed(err)
         }
         s
+    }
+
+    /// Configures pre-buffering header/body limits and per-request read timeout in milliseconds (`0` = defaults).
+    pub fn set_limits(mut self, max_header_bytes: i64, max_body_bytes: i64, read_timeout_ms: i64) {
+        self.max_header_bytes = max_header_bytes
+        self.max_body_bytes = max_body_bytes
+        self.read_timeout_ms = read_timeout_ms
+    }
+
+    /// Sends an HTTP/2 `RST_STREAM` frame for `stream_id` with error code `err_code`.
+    pub fn send_rst_stream(mut self, stream_id: i64, err_code: i64) -> bool {
+        if !self.ok || self.closed || stream_id <= 0 { return false }
+        var p = Bytes.with_capacity(4)
+        p.push_u32_be(err_code)
+        var f = Bytes.with_capacity(13)
+        h2_append_frame(mut f, H2_RST_STREAM, 0, stream_id, p, 0, 4)
+        h2s_write(mut self, f)
     }
 
     /// Accepts an HTTP/2 cleartext (`h2c`) server connection with optional pre-read bytes.
@@ -1641,8 +1813,16 @@ impl H2ServerConn {
     pub fn read_request(mut self) -> H2ServerReq {
         if !self.ok || self.closed { return h2_srv_req_eof() }
 
+        var idle_dl: i64 = 0
+        var req_dl: i64 = 0
+        if self.read_timeout_ms > 0 {
+            let now0 = time.ns_to_millis(time.now_ns())
+            idle_dl = now0 + self.read_timeout_ms
+            if self.live_streams > 0 { req_dl = idle_dl }
+        }
+
         while true {
-            // 1. Check if any previously buffered stream already completed
+            // 1. Check if any previously buffered stream already completed (or tripped a pre-buffer limit)
             var si: i64 = 0
             while si < self.st_ids.len() {
                 if self.st_done[si] == 1 {
@@ -1651,6 +1831,8 @@ impl H2ServerConn {
                     let req_path = str.concat(self.st_path.get(si), "")
                     let req_auth = str.concat(self.st_auth.get(si), "")
                     let req_hdrs = str.concat(self.st_hdrs.get(si), "")
+                    let rej = self.st_reject_status[si]
+                    let es = self.st_end_stream[si] != 0
                     var total: i64 = 0
                     var ci: i64 = 0
                     while ci < self.st_chunk_sid.len() {
@@ -1668,6 +1850,8 @@ impl H2ServerConn {
                     }
                     // Reclaim completed stream slot & compact/reset chunk pool in O(1) amortized!
                     h2s_reclaim_slot(mut self, si)
+                    self.read_deadline_ms = 0
+                    if self.is_tls { self.tls.set_read_deadline_ms(0) }
                     return H2ServerReq {
                         stream_id: sid,
                         method: req_method,
@@ -1676,14 +1860,28 @@ impl H2ServerConn {
                         headers_raw: req_hdrs,
                         body: body,
                         ok: true,
+                        reject_status: rej,
+                        end_stream: es,
                     }
                 }
                 si += 1
             }
 
-            // 2. Pump next incoming HTTP/2 frame
-            if !h2s_pump_one(mut self) { return h2_srv_req_eof() }
+            // 2. Pump next incoming HTTP/2 frame under the monotonic request deadline
+            if self.read_timeout_ms > 0 {
+                self.read_deadline_ms = if req_dl > 0 { req_dl } else { idle_dl }
+            }
+            if !h2s_pump_one(mut self) {
+                self.read_deadline_ms = 0
+                if self.is_tls { self.tls.set_read_deadline_ms(0) }
+                return h2_srv_req_eof()
+            }
+            if req_dl == 0 && self.read_timeout_ms > 0 {
+                req_dl = time.ns_to_millis(time.now_ns()) + self.read_timeout_ms
+            }
         }
+        self.read_deadline_ms = 0
+        if self.is_tls { self.tls.set_read_deadline_ms(0) }
         h2_srv_req_eof()
     }
 

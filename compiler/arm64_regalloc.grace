@@ -284,7 +284,7 @@ fn add_interval(mut iv: LiveRanges, mut ra: Arm64Alloc, v: i64, pos: i64) {
 fn clobbers_registers(m: MirMod, iid: i64) -> bool {
     let op = m.in_op[iid]
     op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_FIBER_SWAP ||
-        (op == MOP_CPUID && m.in_sub[iid] >= 16)
+        (op == MOP_CPUID && m.in_sub[iid] >= 16 && m.in_sub[iid] < 22)
 }
 
 fn number_defs(m: MirMod, cfg: MirCfg, mut ra: Arm64Alloc, mut iv: LiveRanges) {

@@ -31,6 +31,7 @@ extern "C" {
 
 // Intel macOS uses 4 KiB pages and Apple Silicon uses 16 KiB pages.
 pub const OS_PAGE_SIZE: i64 = 4096 + 12288 * ARCH_ARM64
+pub const OS_ENV_CASE_INSENSITIVE: i64 = 0
 const PROT_NONE: i64 = 0
 const PROT_READ: i64 = 1
 const PROT_WRITE: i64 = 2

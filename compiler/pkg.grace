@@ -212,7 +212,7 @@ fn pk_ast_field_allowed(struct_name: str, key: str) -> bool {
             str.eq(key, "main") || str.eq(key, "libs") || str.eq(key, "caps") ||
             str.eq(key, "test_caps") || str.eq(key, "capabilities") || str.eq(key, "ffi") ||
             str.eq(key, "deps") || str.eq(key, "test_deps") || str.eq(key, "grants") ||
-            str.eq(key, "arith") || str.eq(key, "hash")
+            str.eq(key, "arith") || str.eq(key, "hash") || str.eq(key, "backtrace")
     }
     if str.eq(struct_name, "Workspace") || str.eq(struct_name, "workspace") {
         return str.eq(key, "name") || str.eq(key, "members") || str.eq(key, "shared_lock")
@@ -713,6 +713,13 @@ fn pk_ast_validate_package(mut p: PkgAstParser, node: i64) {
                 pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `hash` policy `", str.concat(vt, "`; expected `.Secure` or `.Fast`")))
                 return
             }
+        } else if str.eq(key, "backtrace") {
+            let vt = p.texts.get(vn)
+            let vs = pkg_ast_enum_short(vt)
+            if p.kinds[vn] != PKG_AST_ENUM || !(str.eq(vs, "None") || str.eq(vs, "OnTrap")) {
+                pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `backtrace` policy `", str.concat(vt, "`; expected `.None` or `.OnTrap`")))
+                return
+            }
         } else if str.eq(key, "deps") {
             pk_ast_validate_deps_map(mut p, vn, "deps")
         } else if str.eq(key, "test_deps") {
@@ -1041,6 +1048,18 @@ pub fn pkg_ast_read_hash_policy(ast: PkgAst) -> i64 {
 
 pub fn pkg_read_hash_policy(pkg_root: str) -> i64 with fs.Read {
     pkg_ast_read_hash_policy(pkg_ast_load(pkg_root))
+}
+
+// Compile-time opt-in for trap backtrace diagnostics (Zero Silent Cost).
+pub const PKG_BACKTRACE_NONE: i64    = 0
+pub const PKG_BACKTRACE_ON_TRAP: i64 = 1
+
+pub fn pkg_ast_read_backtrace_policy(ast: PkgAst) -> i64 {
+    let root = pkg_ast_root(ast)
+    if root < 0 { return PKG_BACKTRACE_NONE }
+    let name = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "backtrace")))
+    if str.eq(name, "OnTrap") { return PKG_BACKTRACE_ON_TRAP }
+    PKG_BACKTRACE_NONE
 }
 
 /// Returns the list of missing production guardrails for a parsed `package.grace`.

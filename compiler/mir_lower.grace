@@ -19,7 +19,7 @@ use compiler.mir_rpc.{mir_rpc_call, mir_rpc_register}
 use compiler.mono.{mono_plain_name}
 use compiler.native_std.*
 use compiler.relprove.{g_rp_b, RPB_OTHER}
-use compiler.native_target.{NATIVE_WEB}
+use compiler.native_target.{NATIVE_WEB, target_wasm}
 use compiler.parser.{g_link_platform}
 use compiler.view_dsl.*
 use compiler.value_kinds.{
@@ -65,6 +65,7 @@ const FT_BOOL: i64 = 10
 static mut g_ml_inited: i64        = 0
 static mut g_ml_syms_inited: i64   = 0
 static mut g_ml_checked_arith: i64 = 0
+static mut g_ml_backtrace_policy: i64 = 0
 static mut g_ml_elided_bounds: i64 = 0
 static mut g_ml_elided_div0: i64   = 0
 static mut g_ml_helper_id: i64     = 0
@@ -104,6 +105,8 @@ static mut ML_RT_HTTP_CRESP_FREE: i64 = 0
 static mut ML_RT_EVLOOP_FREE: i64 = 0
 static mut ML_RT_TRAP: i64 = 0
 static mut ML_RT_TRAP_AT: i64 = 0
+static mut ML_RT_TRAP_BT: i64 = 0
+static mut ML_RT_TRAP_BT_AT: i64 = 0
 static mut ML_RT_ALLOC_STRUCT_SLOW: i64 = 0
 static mut ML_RT_ALLOC: i64 = 0
 static mut ML_RT_ARENA_PUSH: i64 = 0
@@ -463,6 +466,8 @@ fn ml_init_syms() {
     ML_RT_EVLOOP_FREE = sym_intern_str("grace_evloop_free")
     ML_RT_TRAP = sym_intern_str("grace_trap")
     ML_RT_TRAP_AT = sym_intern_str("grace_trap_at")
+    ML_RT_TRAP_BT = sym_intern_str("grace_trap_bt")
+    ML_RT_TRAP_BT_AT = sym_intern_str("grace_trap_bt_at")
     ML_RT_ALLOC_STRUCT_SLOW = sym_intern_str("grace_alloc_struct_slow")
     ML_RT_ALLOC = sym_intern_str("grace_alloc")
     ML_RT_ARENA_PUSH = sym_intern_str("grace_arena_push")
@@ -1759,6 +1764,12 @@ fn ml_emit_const_str_ro(mut ml: MlCtx, mut m: MirMod, ro: i64) -> i64 {
         ml.ro_inst_sid.push(ml.cur_sid)
     }
     v
+}
+
+/// Called by the native pipeline from the manifest's `backtrace:` policy so
+/// default builds never reference `grace_trap_bt*` (Zero Silent Cost).
+pub fn ml_set_backtrace_policy(policy: i64) {
+    g_ml_backtrace_policy = policy
 }
 
 fn ml_init() {
@@ -9063,6 +9074,17 @@ fn ml_emit_cpu_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, call_e: i64) ->
         let _ = mir_emit(mut m, ml.cur_bb, MOP_RDTSC, MT_I64, 0, dst, -1, -1, -1, 0)
         return dst
     }
+    // Native frame/stack pointer reads for opt-in trap diagnostics. Encoded as
+    // MOP_CPUID sub-kernels 22/23 so no new MIR opcode is needed; wasm has no
+    // frame pointer and lowers both to 0.
+    if (str.eq(mth, "frame_ptr") || str.eq(mth, "stack_ptr")) && nargs == 0 {
+        if target_wasm(g_link_platform) { return ml_const_i64(mut ml, mut m, 0) }
+        let dummy = ml_const_i64(mut ml, mut m, 0)
+        let dst = mir_new_vreg(mut m, MT_I64)
+        let sub = if str.eq(mth, "frame_ptr") { 22 } else { 23 }
+        let _ = mir_emit(mut m, ml.cur_bb, MOP_CPUID, MT_I64, sub, dst, dummy, -1, -1, 0)
+        return dst
+    }
     if str.eq(mth, "fiber_swap") && nargs >= 2 {
         let old_p = ml_ensure_ty(mut ml, mut m, ml_emit_expr(mut ml, mut m, g_n_i0[ast_child(call_e, 0)]), MT_PTR)
         if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
@@ -13055,8 +13077,20 @@ fn ml_error(mut ml: MlCtx, mut m: MirMod, e: i64, why: str) -> i64 {
     ml_const_i64(mut ml, mut m, 0)
 }
 
+/// Under `backtrace: .OnTrap`, route trap entry points to their backtrace-
+/// capable counterparts so compiler-generated and runtime traps share one
+/// policy. With `.None` (default) this is a no-op and no backtrace symbol
+/// is ever queued into the MIR.
+fn ml_bt_trap_sym(ml: MlCtx, name_sym: i64) -> i64 {
+    if g_ml_backtrace_policy == 0 { return name_sym }
+    let s = ml_sym_str(ml, name_sym)
+    if str.eq(s, "grace_trap") || str.ends_with(s, "__grace_trap") { return ML_RT_TRAP_BT }
+    if str.eq(s, "grace_trap_at") || str.ends_with(s, "__grace_trap_at") { return ML_RT_TRAP_BT_AT }
+    name_sym
+}
+
 fn ml_queue_fn_sym(mut ml: MlCtx, mut m: MirMod, name_sym: i64) -> i64 {
-    var sym = name_sym
+    var sym = ml_bt_trap_sym(ml, name_sym)
     let prior = g_ml_sym_to_fid.get_or(sym, -1)
     if prior >= 0 { return prior }
     let rt = g_ml_runtime.get_or(sym, 0)

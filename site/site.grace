@@ -65,6 +65,7 @@ pub fn main() -> i64 with fs.Read + fs.Write {
         "- [Builds and cross-compilation](https://grace.egoist.dev/docs/guide-build)\n" +
         "- [SQLite and PostgreSQL](https://grace.egoist.dev/docs/guide-databases)\n" +
         "- [Desktop and browser UI](https://grace.egoist.dev/docs/guide-native-ui)\n" +
+        "- [API stability and deprecation](https://grace.egoist.dev/docs/api-stability)\n" +
         "- [Standard library API](https://grace.egoist.dev/std)\n" +
         "- [Standard library overview](https://grace.egoist.dev/spec/stdlib)\n" +
         "- [Language grammar](https://grace.egoist.dev/spec/grammar)\n" +

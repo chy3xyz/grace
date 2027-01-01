@@ -206,3 +206,29 @@ let _ = app.listen_host("0.0.0.0", 8443)
 ```
 
 By default, a foreground server uses up to four workers based on the CPU count. `app.start_bg(...)` defaults to one. `app.workers(n)` clamps the requested count to 1–64. Workers use separate listeners where port sharing is available and otherwise share a nonblocking listener. Measure throughput and latency with your own routes and client concurrency before changing the worker count.
+
+## Opt-In Server Resource Limits (`ServerLimits`)
+
+Default `HttpServer` instances keep existing behavior with zero overhead. For internet-facing or untrusted-input services, call `app.with_limits(ServerLimits { ... })` **before** binding (`listen`, `listen_host`, `start_bg`, or `start_bg_host`):
+
+```grace
+use std.http.{HttpServer, Request, Response, ServerLimits}
+
+var app = HttpServer.new()
+app.with_limits(ServerLimits {
+    max_body_bytes: 1_048_576,  // 1 MiB -> 413 Payload Too Large
+    max_header_bytes: 16_384,   // 16 KiB -> 431 Request Header Fields Too Large
+    read_timeout_ms: 5_000,     // 5 s monotonic idle + per-request deadline
+    max_connections: 1_024,     // server-wide concurrent connection cap
+})
+app.get("/ok", |_req: Request| -> Response { Response.text(200, "ok") })
+let _ = app.listen_host("0.0.0.0", 8080)
+```
+
+- Any field left at `0` (`ServerLimits.new()`) preserves existing default behavior.
+- Non-zero values are clamped fail-closed into safe bounds (negative values clamp to the minimum bound rather than disabling the limit):
+  - `max_body_bytes`: `[1024, 268435456]` (1 KiB..256 MiB); enforced pre-buffering on both HTTP/1.1 and HTTP/2 (`413 Payload Too Large`).
+  - `max_header_bytes`: `[256, 1048576]` (256 B..1 MiB); includes the HTTP/1.1 request line/terminators and HTTP/2 pseudo-headers (`:method`, `:path`, `:authority`, `:scheme`), enforced pre-buffering across `CONTINUATION` frames (`431 Request Header Fields Too Large`).
+  - `read_timeout_ms`: `[50, 600000]` (50 ms..10 min); bounds idle connections, TLS handshakes, and complete HTTP/1.1 and HTTP/2 requests with a monotonic deadline so slow-trickle (Slowloris) clients cannot extend deadlines per byte or hide behind active keep-alive peers.
+  - `max_connections`: `[1, 1000000]`; enforced atomically across workers. Excess plain HTTP connections receive `503 Service Unavailable` with graceful half-close (`SHUT_WR`) and bounded drain; excess TLS connections are closed immediately without writing plaintext HTTP.
+- Tripping a configured limit (or calling `with_limits` after binding) emits an explicit `[HTTP] limit: ...` diagnostic to stderr.

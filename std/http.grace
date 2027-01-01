@@ -13,6 +13,7 @@
 
 use std.str
 use std.fs
+use std.time
 use std.compress
 use std.json.{JsonDoc}
 use std.net.{TcpStream}
@@ -69,6 +70,16 @@ impl HttpServer {
     pub fn start_bg_host(mut self, host: str, port: i64) -> i64 with net.Listen
     /// Sets the maximum allowed request body size in bytes (default 16 MiB; returns `413 Payload Too Large` when exceeded).
     pub fn max_body_bytes(mut self, max_bytes: i64)
+    /// Applies explicit opt-in resource limits. Must be called before `listen`, `listen_host`,
+    /// `start_bg`, or `start_bg_host` (post-bind calls emit a diagnostic and are ignored).
+    /// A `0` field leaves that limit at its default; non-zero values clamp fail-closed into the
+    /// documented bounds (negative values clamp to the minimum safe floor rather than unlimited).
+    pub fn with_limits(mut self, limits: ServerLimits) {
+        __rt.http_with_limits(
+            self, limits.max_body_bytes, limits.max_header_bytes,
+            limits.read_timeout_ms, limits.max_connections,
+        )
+    }
     /// Returns the TCP port currently bound by this server.
     pub fn bound_port(self) -> i64
     /// Gracefully stops all async event-loop workers and waits for active connections to drain.
@@ -105,6 +116,40 @@ impl HttpServer {
     pub fn listen_tls(mut self, port: i64, cert_path: str, key_path: str) -> i64 with net.Listen + fs.Read {
         if !self.tls(cert_path, key_path) { return 1 }
         self.listen(port)
+    }
+}
+
+/// Explicit opt-in resource limits for `HttpServer.with_limits`.
+/// All fields are `0` by default: zero behavioral change and zero extra cost
+/// until a limit is configured via `with_limits` (before `listen` / `start_bg`).
+/// Negative values fail closed by clamping to the field's minimum safe bound.
+pub struct ServerLimits {
+    /// Maximum request body size in bytes; `0` keeps the existing 16 MiB default (413 when exceeded).
+    /// Non-zero values are clamped to `[1024, 268435456]` (1 KiB..256 MiB).
+    pub max_body_bytes: i64,
+    /// Maximum request header bytes including request line / HTTP/2 pseudo-headers and terminators;
+    /// `0` keeps the existing 64 KiB hard cap, non-zero values are clamped to `[256, 1048576]`
+    /// (256 B..1 MiB) and return `431 Request Header Fields Too Large` when exceeded.
+    pub max_header_bytes: i64,
+    /// Per-connection monotonic read deadline in milliseconds for idle connections, TLS handshakes,
+    /// and complete HTTP/1.1 or HTTP/2 requests (slow clients are closed with an explicit diagnostic);
+    /// `0` keeps the existing 5000 ms idle reap, non-zero values are clamped to `[50, 600000]` (50 ms..10 min).
+    pub read_timeout_ms: i64,
+    /// Server-wide concurrent connection cap; `0` is unlimited, non-zero values are clamped to
+    /// `[1, 1000000]`. Excess plain HTTP connections receive `503 Service Unavailable`; excess TLS
+    /// connections are closed immediately without writing plaintext HTTP.
+    pub max_connections: i64,
+}
+
+impl ServerLimits {
+    /// Returns limits with every field set to `0` (no opt-in limits).
+    pub fn new() -> ServerLimits {
+        ServerLimits {
+            max_body_bytes: 0,
+            max_header_bytes: 0,
+            read_timeout_ms: 0,
+            max_connections: 0,
+        }
     }
 }
 
@@ -188,7 +233,8 @@ impl HttpResp {
 // Internal Pure-Grace Server Trampolines (WS, SSE, TLS 1.3 + HTTP/2 & HTTP/1.1)
 // ===========================================================================
 
-fn __http_ws_trampoline(user_cl: i64, req: Request, fd: i64, rx_bytes: Bytes) -> i64 {
+fn __http_ws_trampoline(user_cl: i64, req: Request, fd: i64, rx_bytes: Bytes, app: HttpServer) -> i64 {
+    defer { __rt.http_conn_release(app) }
     let ws_key = req.header("Sec-WebSocket-Key")
     var wsc = ws.accept_tcp(TcpStream.from_fd(fd), ws_key, rx_bytes)
     if wsc.is_open() {
@@ -198,7 +244,8 @@ fn __http_ws_trampoline(user_cl: i64, req: Request, fd: i64, rx_bytes: Bytes) ->
     0
 }
 
-fn __http_sse_trampoline(user_cl: i64, req: Request, fd: i64, unused: i64) -> i64 {
+fn __http_sse_trampoline(user_cl: i64, req: Request, fd: i64, unused: i64, app: HttpServer) -> i64 {
+    defer { __rt.http_conn_release(app) }
     var ssew = SseWriter.from_raw_fd(fd)
     if ssew.is_open() {
         let _ = __rt.http_call_2arg(user_cl, req, ssew)
@@ -255,19 +302,63 @@ fn http_status_reason(code: i64) -> str {
 }
 
 fn __http_tls_conn_entry(app: HttpServer, fd: i64, remote_ip: str, scfg: TlsServerConfig) -> i64 {
-    var conn = TlsStream.accept_fd(fd, scfg)
+    defer { __rt.http_conn_release(app) }
+    let rd_lim = __rt.http_read_timeout_limit_ms(app)
+    let rd_timeout = __rt.http_read_timeout_ms(app)
+    let max_hdr = __rt.http_max_header_bytes_get(app)
+    let max_body = __rt.http_max_body_bytes_get(app)
+    let lim_flags = __rt.http_limits_flags(app)
+    if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
+    var conn = TlsStream.accept_fd_timeout(fd, scfg, rd_timeout)
     if !conn.is_valid() {
+        if rd_lim > 0 && str.eq(conn.last_error(), "tls_read_timeout") {
+            __rt.http_limit_diag(app, "read_timeout_ms exceeded (TLS handshake)")
+        }
         conn.close_and_recycle()
         return 0
     }
+    if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
 
     // 1. Multiplexed HTTP/2 over TLS 1.3 (ALPN "h2")
     if str.eq(conn.alpn(), "h2") {
-        var h2s = H2ServerConn.accept_tls(conn)
-        if !h2s.is_valid() { h2s.close(); return 0 }
+        var h2s = H2ServerConn.accept_tls_timeout(conn, rd_timeout)
+        if !h2s.is_valid() {
+            if rd_lim > 0 && str.eq(h2s.err, "h2s_read_timeout") {
+                __rt.http_limit_diag(app, "read_timeout_ms exceeded (HTTP/2 preface)")
+            }
+            h2s.close()
+            return 0
+        }
+        h2s.set_limits(max_hdr, max_body, rd_timeout)
         while h2s.is_valid() {
             let hreq = h2s.read_request()
-            if !hreq.ok { break }
+            if !hreq.ok {
+                if rd_lim > 0 && str.eq(h2s.err, "h2s_read_timeout") {
+                    __rt.http_limit_diag(app, "read_timeout_ms exceeded (HTTP/2)")
+                } else if str.eq(h2s.err, "h2s_header_limit") {
+                    __rt.http_limit_diag(app, "max_header_bytes exceeded (HTTP/2)")
+                } else if str.eq(h2s.err, "h2s_body_limit") {
+                    if (lim_flags & 1) != 0 || max_body != 16777216 {
+                        __rt.http_limit_diag(app, "max_body_bytes exceeded (HTTP/2)")
+                    }
+                }
+                break
+            }
+            if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
+            if hreq.reject_status == 431 {
+                __rt.http_limit_diag(app, "max_header_bytes exceeded (HTTP/2)")
+                let _ = h2s.send_response(hreq.stream_id, 431, "text/plain; charset=utf-8", "", Bytes.from_str("Request Header Fields Too Large\n"))
+                if !hreq.end_stream { let _ = h2s.send_rst_stream(hreq.stream_id, 0) }
+                continue
+            }
+            if hreq.reject_status == 413 {
+                if (lim_flags & 1) != 0 || max_body != 16777216 {
+                    __rt.http_limit_diag(app, "max_body_bytes exceeded (HTTP/2)")
+                }
+                let _ = h2s.send_response(hreq.stream_id, 413, "text/plain; charset=utf-8", "", Bytes.from_str("Payload Too Large\n"))
+                if !hreq.end_stream { let _ = h2s.send_rst_stream(hreq.stream_id, 0) }
+                continue
+            }
             let resp = __rt.http_eval_raw(app, hreq.method, hreq.path, hreq.headers_raw, hreq.body, remote_ip)
             let st = __rt.http_resp_get_status(resp)
             let ct = __rt.http_resp_get_ctype(resp)
@@ -282,23 +373,54 @@ fn __http_tls_conn_entry(app: HttpServer, fd: i64, remote_ip: str, scfg: TlsServ
     // 2. HTTP/1.1 Keep-Alive (+ wss:// WebSockets & HTTPS SSE) over TLS 1.3
     var rx = Bytes.with_capacity(8192)
     var out_wire = Bytes.with_capacity(8192)
+    var req_deadline: i64 = 0
     while true {
         let rc = __rt.http_eval_h1_wire(app, rx, remote_ip, out_wire)
         if rc == 0 {
+            let now = time.ns_to_millis(time.now_ns())
+            if req_deadline > 0 && now >= req_deadline {
+                if rd_lim > 0 { __rt.http_limit_diag(app, "read_timeout_ms exceeded (TLS incomplete request)") }
+                break
+            }
+            let was_empty = rx.len() == 0
+            let dl = if req_deadline > 0 { req_deadline } else if rd_timeout > 0 { now + rd_timeout } else { 0 }
+            conn.set_read_deadline_ms(dl)
             let nr = conn.read_into(mut rx, 8192)
-            if nr <= 0 { break }
+            if nr <= 0 {
+                if rd_lim > 0 && (str.eq(conn.last_error(), "tls_read_timeout") || (dl > 0 && time.ns_to_millis(time.now_ns()) >= dl)) {
+                    __rt.http_limit_diag(app, if was_empty {
+                        "read_timeout_ms exceeded (TLS idle connection)"
+                    } else {
+                        "read_timeout_ms exceeded (TLS incomplete request)"
+                    })
+                }
+                break
+            }
+            if req_deadline == 0 && rd_timeout > 0 {
+                req_deadline = time.ns_to_millis(time.now_ns()) + rd_timeout
+            }
             continue
         }
         if rc == 1 {
+            if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
             if !conn.write_all(out_wire) { break }
+            if rx.len() == 0 {
+                req_deadline = 0
+                conn.set_read_deadline_ms(0)
+            } else if rd_timeout > 0 {
+                req_deadline = time.ns_to_millis(time.now_ns()) + rd_timeout
+            }
             continue
         }
         if rc == 2 {
+            if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
             let _ = conn.write_all(out_wire)
             break
         }
         if rc == -2 {
             // Matched WebSocket (wss://) or HTTPS SSE upgrade route
+            conn.set_read_deadline_ms(0)
+            if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
             let hdr_end = http_find_crlfcrlf(rx)
             if hdr_end < 0 { break }
             let raw_hdr = rx.slice_str(0, hdr_end)

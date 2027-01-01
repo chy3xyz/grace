@@ -5,7 +5,8 @@
 
 use std.rt_common.*
 use std.simd.{u8x32}
-use std.rt_os.{OS_PAGE_SIZE, os_init_args, os_set_thread_ptr, os_write_all, os_exit,
+use std.rt_core.{grace_cap_env_check}
+use std.rt_os.{OS_PAGE_SIZE, OS_ENV_CASE_INSENSITIVE, os_init_args, os_set_thread_ptr, os_write_all, os_exit,
     os_map, os_map_sparse, os_discard, os_unmap, os_remap, os_futex_wait, os_futex_wake}
 
 // ===========================================================================
@@ -52,7 +53,8 @@ pub fn grace_rt_init(argc: i64, argv: i64, envp: i64, tls: i64) {
 // ===========================================================================
 
 /// Prints `"grace trap [kind]: msg\n"` to stderr (fd 2) via os_write_all
-/// and terminates the process group with exit code 101. Never allocates memory.
+/// and terminates the process group with exit code 101. Never allocates heap
+/// memory and never reads the environment or frame pointers.
 pub fn grace_trap(kind_ptr: i64, msg_ptr: i64) {
     grace_trap_at(kind_ptr, msg_ptr, 0)
 }
@@ -85,6 +87,176 @@ pub fn grace_trap_at(kind_ptr: i64, msg_ptr: i64, loc_ptr: i64) {
     }
     let nl = __mem.ptr_of("\n")
     let _ = os_write_all(2, nl, 1)
+    os_exit(101)
+}
+
+// Compile-time opt-in trap diagnostics (`backtrace: .OnTrap` in package.grace).
+// Only these entry points reference the backtrace helpers and strings, so
+// default builds (`.None`) link zero backtrace code or string data. At runtime,
+// the chain is emitted only when `GRACE_BACKTRACE=1` (exact value `"1"`) and
+// allowed by `env.allow_keys` / `grace_cap_env_check`.
+// Under `backtrace: .OnTrap`, both ARM64 (x29/x30) and x86-64 (RBP/RIP) keep
+// standard frame pointers across all compiled functions so the chain is exact
+// without heuristic stack scanning. wasm32 has no frame pointer and prints no
+// frames.
+const BT_MAX_FRAMES: i64      = 32
+const BT_MAX_STACK_BYTES: i64 = 65536
+const BT_MAX_FRAME_BYTES: i64 = 32768
+const BT_MAX_ENV_SCAN: i64    = 65536
+
+fn rt_write_cstr(s: i64) {
+    let n = rt_cstr_len(s)
+    if n > 0 { let _ = os_write_all(2, s, n) }
+}
+
+fn rt_write_small_dec(v: i64) {
+    let buf = __mem.stack_alloc(12)
+    var n = v
+    var end: i64 = 12
+    while end > 0 {
+        end -= 1
+        __mem.store_u8(buf, end, 48 + (n % 10))
+        n = n / 10
+        if n == 0 { break }
+    }
+    let _ = os_write_all(2, buf + end, 12 - end)
+}
+
+fn rt_write_hex_i64(v: i64) {
+    let buf = __mem.stack_alloc(16)
+    let hex = __mem.ptr_of("0123456789abcdef")
+    var i: i64 = 0
+    while i < 16 {
+        let nib = (v >> ((15 - i) * 4)) & 15
+        __mem.store_u8(buf, i, __mem.load_u8(hex + nib))
+        i += 1
+    }
+    let _ = os_write_all(2, buf, 16)
+}
+
+/// Reads `GRACE_BACKTRACE=1` (exact `"1"`) from the startup environment without
+/// allocating. Respects `env.allow_keys` attenuation via the capability stack
+/// and matches case-insensitively on Windows.
+fn rt_backtrace_enabled() -> bool {
+    if grace_cap_env_check(__mem.ptr_of("GRACE_BACKTRACE")) == 0 { return false }
+    let envp = g_rt_envp
+    if envp == 0 { return false }
+    let key = __mem.ptr_of("GRACE_BACKTRACE=")
+    var idx: i64 = 0
+    while idx < BT_MAX_ENV_SCAN {
+        let entry = __mem.load_i64(envp + idx * 8)
+        if entry == 0 { break }
+        var k: i64 = 0
+        var matched = true
+        while k < 16 {
+            var b = __mem.load_u8(entry + k)
+            if b == 0 { matched = false; break }
+            if OS_ENV_CASE_INSENSITIVE != 0 && b >= 97 && b <= 122 { b -= 32 }
+            if b != __mem.load_u8(key + k) { matched = false; break }
+            k += 1
+        }
+        if matched {
+            return __mem.load_u8(entry + 16) == 49 && __mem.load_u8(entry + 17) == 0
+        }
+        idx += 1
+    }
+    false
+}
+
+fn rt_write_bt_frame(n: i64, ret: i64) {
+    rt_write_cstr(__mem.ptr_of("  #"))
+    rt_write_small_dec(n)
+    rt_write_cstr(__mem.ptr_of(" 0x"))
+    rt_write_hex_i64(ret)
+    rt_write_cstr(__mem.ptr_of("\n"))
+}
+
+/// Bounded frame-pointer chain unwind activated only under `backtrace: .OnTrap`
+/// + `GRACE_BACKTRACE=1`. Prints unsymbolized return addresses only (`[fp + 8]`,
+/// next frame `[fp]`), enforcing alignment, strict monotonicity, bounded per-frame
+/// step (`<= 32 KiB`), total span (`<= 64 KiB`), and exact fiber stack bounds
+/// whenever running on a 64 KiB Grace fiber stack.
+fn rt_write_backtrace() {
+    let sp = __cpu.stack_ptr()
+    var fp = __cpu.frame_ptr()
+    if fp == 0 || sp == 0 { return }
+    let tls = __cpu.thread_ptr()
+    var stack_lo: i64 = 0
+    var stack_hi: i64 = 0
+    if tls != 0 {
+        let fiber = __mem.load_i64(tls, RT_CUR_FIBER)
+        if fiber != 0 {
+            let fstack = __mem.load_i64(fiber, 64)
+            if fstack != 0 {
+                stack_lo = fstack + OS_PAGE_SIZE
+                stack_hi = stack_lo + 65536
+            }
+        }
+    }
+    rt_write_cstr(__mem.ptr_of("grace backtrace (GRACE_BACKTRACE=1, unsymbolized return addresses):\n"))
+    var prev: i64 = 0
+    var n: i64 = 0
+    var truncated = false
+    while n < BT_MAX_FRAMES {
+        if fp < sp || (fp & 7) != 0 { break }
+        if prev == 0 {
+            if fp - sp > BT_MAX_FRAME_BYTES { break }
+        } else {
+            if fp <= prev || fp - prev > BT_MAX_FRAME_BYTES { break }
+        }
+        if fp - sp > BT_MAX_STACK_BYTES { break }
+        if stack_hi != 0 && (fp < stack_lo || fp + 16 > stack_hi) { break }
+        let ret = __mem.load_i64(fp, 8)
+        let next = __mem.load_i64(fp, 0)
+        if ret == 0 { break }
+        rt_write_bt_frame(n, ret)
+        n += 1
+        if next == 0 || next <= fp || (next & 7) != 0 { break }
+        if next - fp > BT_MAX_FRAME_BYTES || next - sp > BT_MAX_STACK_BYTES { break }
+        if stack_hi != 0 && (next < stack_lo || next + 16 > stack_hi) { break }
+        prev = fp
+        fp = next
+        if n == BT_MAX_FRAMES { truncated = true }
+    }
+    if truncated {
+        rt_write_cstr(__mem.ptr_of("  ... (truncated at 32 frames)\n"))
+    } else if n == 0 {
+        rt_write_cstr(__mem.ptr_of("  <no valid frame-pointer chain>\n"))
+    }
+}
+
+pub fn grace_trap_bt(kind_ptr: i64, msg_ptr: i64) {
+    grace_trap_bt_at(kind_ptr, msg_ptr, 0)
+}
+
+pub fn grace_trap_bt_at(kind_ptr: i64, msg_ptr: i64, loc_ptr: i64) {
+    let pfx = __mem.ptr_of("grace trap [")
+    let _ = os_write_all(2, pfx, 12)
+    var kp: i64 = kind_ptr
+    if kp == 0 { kp = __mem.ptr_of("trap") }
+    let klen = rt_cstr_len(kp)
+    if klen > 0 {
+        let _ = os_write_all(2, kp, klen)
+    }
+    let mid = __mem.ptr_of("]: ")
+    let _ = os_write_all(2, mid, 3)
+    if msg_ptr != 0 {
+        let mlen = rt_cstr_len(msg_ptr)
+        if mlen > 0 {
+            let _ = os_write_all(2, msg_ptr, mlen)
+        }
+    }
+    if loc_ptr != 0 {
+        let llen = rt_cstr_len(loc_ptr)
+        if llen > 0 {
+            let _ = os_write_all(2, __mem.ptr_of(" (at "), 5)
+            let _ = os_write_all(2, loc_ptr, llen)
+            let _ = os_write_all(2, __mem.ptr_of(")"), 1)
+        }
+    }
+    let nl = __mem.ptr_of("\n")
+    let _ = os_write_all(2, nl, 1)
+    if rt_backtrace_enabled() { rt_write_backtrace() }
     os_exit(101)
 }
 

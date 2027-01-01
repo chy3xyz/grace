@@ -608,6 +608,9 @@ Package {
     caps: [.Stdio, .FsRead, .FsWrite]                       // optional enforced host capability allowlist
     test_caps: [.FsRead, .FsWrite, .NetListen, .Clock]      // additional capabilities granted to `test` blocks
     ffi: .SandboxWasm                                       // optional: .Deny | .SandboxWasm | .TrustedNative([...])
+    arith: .Trap                                            // optional: .Wrap (default) | .Trap (checked integer overflow)
+    hash: .Secure                                           // optional: .Fast (default) | .Secure (reject unkeyed hash maps)
+    backtrace: .None                                        // optional: .None (default, zero cost) | .OnTrap (`GRACE_BACKTRACE=1`)
     libs: ["m"]                                             // optional native libraries to link
     deps: {
         "std": Dep { source: .Std, caps: [] }
@@ -1042,7 +1045,7 @@ grace repl
 grace lsp
 ```
 
-Runtime traps (`grace_trap_at`, emitted for assertions, bounds/index checks, division-by-zero, `--checked-arith` / `arith: .Trap` / `@overflow(trap)` integer overflows, preconditions, `@budget` and let-else fallthrough) include the source `file:line | <source line>` in their stderr diagnostic (the snippet is captured at compile time, adding zero runtime cost). `grace lsp` (v0.3.0) tracks open documents in a per-URI map and provides package-policy-aware diagnostics, incremental `textDocumentSync: 2` (`contentChanges` with UTF-16-aware `range` edits), full-document `textDocument/formatting`, `documentSymbol`, `definition`, `hover`, lexical `completion` (keywords + top-level/package declarations) and single-document `rename` (skipping strings and comments); cross-package stdlib navigation remains post-v0.5. DWARF debug info, stack unwinding, sanitizers (ASan/UBSan/TSan) and code coverage remain post-v0.5 tooling work.
+Runtime traps (`grace_trap_at`, emitted for assertions, bounds/index checks, division-by-zero, `--checked-arith` / `arith: .Trap` / `@overflow(trap)` integer overflows, preconditions, `@budget` and let-else fallthrough) include the source `file:line | <source line>` in their stderr diagnostic (the snippet is captured at compile time, adding zero runtime cost). Opt-in unsymbolized trap backtraces are controlled by `backtrace: .None` (default: links zero backtrace code/strings and never reads the environment or frame pointers) or `backtrace: .OnTrap` in `package.grace`, which preserves standard frame pointers on x86-64 and ARM64 and checks `GRACE_BACKTRACE=1` (exact `"1"`, case-insensitive key on Windows, gated by `env.allow_keys` / `grace_cap_env_check`) at trap time to emit a bounded frame-pointer chain of hex return addresses (max 32 frames; unavailable on wasm32). `grace lsp` (v0.3.0) tracks open documents in a per-URI map and provides package-policy-aware diagnostics, incremental `textDocumentSync: 2` (`contentChanges` with UTF-16-aware `range` edits), full-document `textDocument/formatting`, `documentSymbol`, `definition`, `hover`, lexical `completion` (keywords + top-level/package declarations) and single-document `rename` (skipping strings and comments); cross-package stdlib navigation remains post-v0.5. DWARF debug info, symbolized stack unwinding, sanitizers (ASan/UBSan/TSan) and code coverage remain post-v0.5 tooling work.
 
 ---
 

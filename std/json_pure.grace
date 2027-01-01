@@ -195,45 +195,50 @@ fn skip_ws_bytes(buf: Bytes, start: i64, end: i64) -> i64 {
 @hot
 @inline
 fn scan_str_bytes(buf: Bytes, start: i64, end: i64) -> i64 {
-    hint.assume(start >= 0)
+    // Clamp the window to the real buffer: callers pass a valid range, but an
+    // out-of-range `end` must never let the 32-byte SIMD loop read past `buf`.
+    let n = buf.len()
+    var p = if start < 0 { 0 } else if start > n { n } else { start }
+    let lim = if end < p { p } else if end > n { n } else { end }
     let v_q = u8x32.splat(34)
     let v_bs = u8x32.splat(92)
     let v_c = u8x32.splat(32)
-    var p = start
-    while p + 32 <= end {
+    while p + 32 <= lim {
         let ch = u8x32.load(buf, p)
         let hit = ch.eq(v_q) | ch.eq(v_bs) | ch.lt(v_c)
         if hit.any() { return p + hit.first_set() }
         p += 32
     }
-    while p < end {
+    while p < lim {
         let b = buf[p]
         if b == 34 || b == 92 || b < 32 { return p }
         p += 1
     }
-    end
+    lim
 }
 
 @hot
 @inline
 fn scan_str_raw(s: str, start: i64, end: i64) -> i64 {
-    hint.assume(start >= 0)
+    // Same clamp as scan_str_bytes: never read 32-byte SIMD blocks past `s`.
+    let n = str.len(s)
+    var p = if start < 0 { 0 } else if start > n { n } else { start }
+    let lim = if end < p { p } else if end > n { n } else { end }
     let v_q = u8x32.splat(34)
     let v_bs = u8x32.splat(92)
     let v_c = u8x32.splat(32)
-    var p = start
-    while p + 32 <= end {
+    while p + 32 <= lim {
         let ch = u8x32.load_str(s, p)
         let hit = ch.eq(v_q) | ch.eq(v_bs) | ch.lt(v_c)
         if hit.any() { return p + hit.first_set() }
         p += 32
     }
-    while p < end {
+    while p < lim {
         let b = s[p]
         if b == 34 || b == 92 || b < 32 { return p }
         p += 1
     }
-    end
+    lim
 }
 
 fn pow10_exact(e: i64) -> f64 {
