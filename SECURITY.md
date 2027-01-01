@@ -25,16 +25,30 @@ We will acknowledge reports within 7 days and coordinate disclosure and a fix be
 
 Grace v0.5.5 optimizes for raw speed by default. Apply all of the following for services that accept untrusted input (see [docs/guide-build.md](docs/guide-build.md) and [docs/guide-packages.md](docs/guide-packages.md)):
 
-1. Compile with `--checked-arith` (or annotate sensitive scopes with `@overflow(trap)`); signed integer overflow wraps by default in v0.5.5.
-2. Use `std.collections.SecureMap` / `SecureSet` for attacker-controlled keys; the default `Map` / `HashMap` / `Set` use unkeyed hashing.
-3. Declare `caps:` and `test_caps:`, and set `ffi: .Deny` or `ffi: .SandboxWasm` in `package.grace`. Restrict each dependency with `Dep { ..., caps: [...], ffi: ... }` (omitted `Dep.ffi` defaults to `.Deny`) and grant any required transitive dependency permissions via `grants: [Grant { via: [...], caps: [...], ffi: ... }]`.
+1. Set `arith: .Trap` in `package.grace` (`grace run` / `grace build` auto-enable checked arithmetic), or pass `--checked-arith` / annotate sensitive scopes with `@overflow(trap)`; signed integer overflow wraps by default in v0.5.5.
+2. Set `hash: .Secure` in `package.grace` (statically rejects unkeyed `HashMap`/`Map`/`HashSet`/`Set` constructors in user modules with `error[insecure_hash_default]`), or use `std.collections.SecureMap` / `SecureSet` for attacker-controlled keys; the default `Map` / `HashMap` / `Set` use unkeyed hashing.
+3. Declare `caps:` and `test_caps:`, and set `ffi: .Deny` or `ffi: .SandboxWasm` in `package.grace`. Restrict each dependency with `Dep { ..., caps: [...], ffi: ... }` (omitted `Dep.ffi` defaults to `.Deny`) and grant any required transitive dependency permissions via `grants: [Grant { via: [...], caps: [...], ffi: ... }]`. `package.grace` and `workspace.grace` are parsed with a strict token-level AST parser; unknown fields, duplicate fields and syntax errors fail closed with `error[manifest_parse]`.
 4. Attenuate ambient effects with `with fs.scoped_dir(...)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])` and `with net.allow_hosts([...])`.
-5. Run `grace audit <file> --strict-ffi` and `grace pkg verify` in CI, and gate releases on `sh bootstrap/build.sh --verify` and `sh tools/ci_check.sh`.
+5. Run `grace audit <file> --strict-ffi --strict-prod` and `grace pkg verify` in CI, and gate releases on `sh bootstrap/build.sh --verify`, `sh tools/ci_check.sh` and `sh tools/security_baseline.sh`. The security baseline runs focused TLS/crypto/SQLite/guardrail suites plus a seeded differential crypto fuzz against Python oracles; it is a reproducible regression gate, **not** a substitute for an external audit.
 
 ## Known security limitations in v0.5.5
 
-- **No independent cryptographic audit.** The pure-Grace TLS 1.3/X.509 stack, SQLite-compatible engine and cryptographic primitives have not been externally audited; do not treat them as certified for high-assurance deployments.
-- **No memory-safety sanitizers or DWARF/stack unwinding.** ASan/UBSan/TSan and coverage tooling are not implemented; runtime traps report `kind`, message and `file:line`, but not a full call stack.
-- **Manifest parsing is line-oriented.** `package.grace` and `grants:` are parsed by a lightweight block-aware scanner rather than a full AST; complex nested manifest expressions may not be interpreted as intended. Transitive dependencies fail closed with no ambient capabilities and `ffi: .Deny` unless matched by an explicit root `Grant { via: [...], ... }`.
+- **No independent cryptographic audit.** The pure-Grace TLS 1.3/X.509 stack, SQLite-compatible engine and cryptographic primitives have not been externally audited; do not treat them as certified for high-assurance deployments. `tools/security_baseline.sh` and `tools/diff_fuzz.py --crypto-audit` provide reproducible self-checks (vectors, SQLite CLI interop and seeded differential fuzzing), not third-party assurance.
+- **No certificate revocation checking (OCSP/CRL).** `std.tls.TlsConfig` verifies chain signatures, validity periods and hostname/SANs, but does not fetch OCSP responses, check CRLs, or process TLS stapled OCSP responses. See the feasibility assessment below.
+- **No memory-safety sanitizers or DWARF/stack unwinding.** ASan/UBSan/TSan and coverage tooling are not implemented; runtime traps report `kind`, message and `file:line | <source line>` (source snippet captured at compile time, zero runtime cost), but not a full call stack.
+- **Manifest grant attestation is incomplete.** `package.grace` / `workspace.grace` use a strict token-level AST parser (unknown/duplicate fields and syntax errors fail closed via `error[manifest_parse]`), and transitive dependencies fail closed with `caps: []` and `ffi: .Deny` unless matched by an explicit root `Grant { via: [...], ... }`. `Grant.via` path attestation against `grace.lock` is not yet implemented; do not assume a grant after changing a dependency's path without re-auditing.
 - **Trusted native FFI is outside Grace's memory safety.** `extern (trusted: native)` links directly to C ABI libraries; use `extern (sandbox: wasm)` / `std.wasm_sandbox.WasmSandbox` for untrusted native code.
 - **Release binaries are checksummed but not code-signed/notarized.** Verify `SHA256SUMS.txt` and the bootstrap seed hashes in `bootstrap/SHA256SUMS` before executing downloaded compilers.
+
+## Certificate revocation checking: feasibility assessment
+
+Current state: `std.tls` parses X.509 DER/PEM and verifies signatures against a CA pool, validity windows and SAN/hostname matching, but has no OCSP responder client, CRL parser, or TLS 1.3 `status_request` extension handling. A revoked-but-unexpired certificate is therefore accepted.
+
+Enabling revocation silently would violate Grace's design law **"Zero Silent Cost, Zero Silent Danger"**: OCSP/CRL adds external network I/O, latency, availability coupling and privacy leakage (client IP and queried host to the CA) and has historically been soft-fail by default in browsers. The orthogonal, explicit design path is:
+
+1. Add a manifest-level `revocation:` policy on `TlsConfig` / `package.grace`: `.None` (default, zero cost), `.OCSPStapling` (server-provided response only, fail closed if absent when required), `.OCSP` / `.CRL` (explicit responder fetches gated by `net.allow_hosts` and bounded by `timeout_ms`).
+2. Parse and verify RFC 6960 OCSP responses (signature, responder delegation, `nextUpdate`, nonce when requested) and RFC 5280 CRLs (issuer signature, `thisUpdate`/`nextUpdate`, revoked serials, delta CRLs), reusing the existing pure-Grace RSA/ECDSA/Ed25519 and DER primitives in `std.crypto` / `std.tls`.
+3. Bound response/caches in `std.collections.SecureMap` with TTLs and explicit soft-fail vs hard-fail semantics; never degrade `.OCSPStapling` into an implicit live lookup.
+4. Validate against RFC 6960 / RFC 5280 test vectors and a local OCSP/CRL responder in `tests/tls_net_tests.grace` before enabling for production manifests.
+
+Interim production mitigations: prefer short-lived certificates, pin CAs via `TlsConfig.with_ca`, restrict egress with `with net.allow_hosts([...])`, use mTLS, or terminate TLS at an external gateway with enforced revocation checking.

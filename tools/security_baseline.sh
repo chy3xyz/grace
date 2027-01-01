@@ -1,7 +1,8 @@
 #!/bin/sh
 # Reproducible security baseline for TLS / crypto / SQLite / manifest guardrails.
 # Complements `bootstrap/build.sh --verify` with a focused gate suitable for
-# nightly runs and external security audits.
+# nightly runs and external security audits. Includes seeded crypto differential
+# fuzzing against Python/hashlib/RFC oracles for reproducibility.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -35,6 +36,9 @@ for f in $SUITES; do
         exit 1
     fi
 done
+
+echo "==> reproducible crypto differential fuzz (seed 42)"
+python3 "$ROOT/tools/diff_fuzz.py" --grace "$GRACE" --crypto-audit --seed 42
 
 echo "==> strict-prod manifest baseline"
 TMPD="$(mktemp -d)"

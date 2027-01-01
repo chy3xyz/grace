@@ -24,7 +24,7 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 ### Production guardrails (design-law alignment)
 - **Manifest-level `arith: .Trap`:** `grace run` / `grace build` enable checked integer overflow when declared in `package.grace`, without imposing the cost on programs that explicitly opt for `.Wrap` (Zero Silent Cost).
 - **Manifest-level `hash: .Secure`:** the checker rejects unkeyed `HashMap`/`Map`/`HashSet`/`Set` constructors in user modules with `error[insecure_hash_default]`, directing them to `SecureMap`/`SecureSet`.
-- **`grace audit --strict-prod`:** enforces explicit `caps`, `ffi`, `arith: .Trap`, `hash: .Secure`, and explicit `caps`/`ffi` on every direct dependency; `tools/security_baseline.sh` runs a reproducible TLS/crypto/SQLite/guardrail gate and is wired into `tools/ci_check.sh`.
+- **`grace audit --strict-prod`:** enforces explicit `caps`, `ffi`, `arith: .Trap`, `hash: .Secure`, and explicit `caps`/`ffi` on every direct dependency; `tools/security_baseline.sh` runs a reproducible TLS/crypto/SQLite/guardrail gate plus seeded `--crypto-audit` differential fuzzing and is wired into `tools/ci_check.sh`. `SECURITY.md` documents the current OCSP/CRL revocation gap and an explicit, cost-honest design path consistent with Grace's design laws.
 
 ### Tests
 - Added `tests/cli_tty_tests.grace`, `tests/pkg_dep_grants_tests.grace`, `tests/pkg_grants_transitive_tests.grace`, `tests/trap_location_tests.grace`, and `tests/prod_guardrails_tests.grace`, and expanded `tools/lsp_smoke.py`.

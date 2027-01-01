@@ -87,7 +87,8 @@ Compiles a Grace audit binary at both `-O0` and `--release` and runs 80 randomiz
 
 ## Additional Verification Scripts
 
-- **`ci_check.sh`** — Runs `grace fmt --check`, `grace lint`, `grace audit --strict-ffi`, and `diff_fuzz.py` across compiler and stdlib sources.
+- **`ci_check.sh`** — Runs `grace fmt --check`, `grace lint`, `grace audit --strict-ffi`, `lsp_smoke.py`, `diff_fuzz.py`, and `security_baseline.sh` across compiler and stdlib sources.
+- **`security_baseline.sh`** — Reproducible security gate for TLS/crypto/SQLite/manifest guardrails: runs the focused regression suites, seeded `--crypto-audit` differential fuzzing (1852 checks across `-O0`, `--release` and Python oracles), and `grace audit <file> --strict-ffi --strict-prod` against a full production manifest.
 - **`verify_cross.sh`** — Cross-compiles the compiler across all native targets (Linux/macOS/iOS/Android/Windows x64 & ARM64), standalone `wasm32`, and full-stack `--target web`, verifying output formats with `file`.
 - **`verify_target_run.sh`** — Executes a probe binary on available real runtimes (`macos-arm64`, `macos-x64` via Rosetta 2, `linux-x64`/`linux-arm64`/`android-arm64` via Docker, and `ios-sim` via `xcrun simctl`).
 - **`lsp_smoke.py`** — End-to-end JSON-RPC 2.0 smoke test for `grace lsp` over stdio.
