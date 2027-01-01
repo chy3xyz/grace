@@ -634,6 +634,19 @@ fn pk_ast_validate_grant(mut p: PkgAstParser, node: i64) {
                 pk_ast_fail_at(mut p, p.lines[vn], "`Grant.via` must contain at least one dependency alias")
                 return
             }
+            if p.ok {
+                var gi_v: i64 = 0
+                while gi_v < p.kcount[vn] {
+                    let vch = pk_p_child(p, vn, gi_v)
+                    let vtxt = p.texts.get(vch)
+                    if str.starts_with(vtxt, "/") || str.ends_with(vtxt, "/") || str.contains(vtxt, "//") {
+                        pk_ast_fail_at(mut p, p.lines[vch],
+                            str.concat("`Grant.via` path `", str.concat(vtxt, "` must not contain empty segments")))
+                        return
+                    }
+                    gi_v += 1
+                }
+            }
         } else if str.eq(key, "caps") {
             pk_ast_validate_caps(mut p, vn, "Grant.caps")
         } else if str.eq(key, "ffi") {
@@ -1464,7 +1477,9 @@ fn pkg_git_cache_dir_ro(alias: str, url: str, target_ref: str) -> str {
 
 fn pkg_dep_dir_ro(pkg_root: str, alias: str, kind: str, spec: str, gref: str, locked: Dict) -> str with fs.Read {
     if str.eq(kind, "path") {
-        if str.starts_with(spec, "/") { return str.concat(spec, "") }
+        let is_abs = str.starts_with(spec, "/") ||
+            (str.len(spec) >= 2 && str.byte_at(spec, 1) == 58)
+        if is_abs { return str.concat(spec, "") }
         return fs.abs_path(fs.path_join(pkg_root, spec))
     }
     if str.eq(kind, "git") {
@@ -1472,10 +1487,63 @@ fn pkg_dep_dir_ro(pkg_root: str, alias: str, kind: str, spec: str, gref: str, lo
         if str.len(pinned_rev) > 0 {
             let d1 = pkg_git_cache_dir_ro(alias, spec, pinned_rev)
             if fs.is_dir(d1) { return d1 }
+            return ""
         }
         let d2 = pkg_git_cache_dir_ro(alias, spec, gref)
         if fs.is_dir(d2) { return d2 }
         return d2
+    }
+    ""
+}
+
+fn pkg_dep_dir_with_root_lock(
+    pkg_root: str,
+    head: str,
+    chain_alias: str,
+    kind: str,
+    spec: str,
+    gref: str,
+    root_pkg: str,
+    in_dep: bool
+) -> str with fs.Read {
+    if str.eq(kind, "path") {
+        let is_abs = str.starts_with(spec, "/") ||
+            (str.len(spec) >= 2 && str.byte_at(spec, 1) == 58)
+        if is_abs { return str.concat(spec, "") }
+        return fs.abs_path(fs.path_join(pkg_root, spec))
+    }
+    if str.eq(kind, "git") {
+        // When compiling within a root package, ONLY the root `grace.lock` may govern
+        // dependency pins; intermediate `<dep>/grace.lock` files are never consulted.
+        let lock_root = if str.len(root_pkg) > 0 { root_pkg } else { pkg_root }
+        let lpath = fs.path_join(lock_root, "grace.lock")
+        if fs.is_file(lpath) {
+            let rows = pkg_parse_lock_rows(fs.read_text(lpath))
+            let ridx = pkg_lock_find(rows, chain_alias)
+            if ridx >= 0 {
+                if pkg_lock_count(rows, chain_alias) > 1 { return "" }
+                if !str.eq(rows.kinds.get(ridx), "git") || !str.eq(rows.specs.get(ridx), spec) {
+                    return ""
+                }
+                let pinned_rev = rows.revs.get(ridx)
+                if str.len(pinned_rev) == 0 { return "" }
+                let d1 = pkg_git_cache_dir_ro(chain_alias, spec, pinned_rev)
+                if fs.is_dir(d1) { return d1 }
+                return ""
+            }
+        }
+        // Not pinned in root `grace.lock`: resolve from manifest ref under chain alias first,
+        // then head alias, without ever reading an intermediate dependency's `grace.lock`.
+        let d_chain = pkg_git_cache_dir_ro(chain_alias, spec, gref)
+        if fs.is_dir(d_chain) { return d_chain }
+        if !str.eq(chain_alias, head) {
+            let d_head = pkg_git_cache_dir_ro(head, spec, gref)
+            if fs.is_dir(d_head) { return d_head }
+        }
+        if !in_dep && str.len(root_pkg) == 0 {
+            return pkg_dep_dir_ro(pkg_root, head, kind, spec, gref, pkg_lock_read(pkg_root))
+        }
+        return ""
     }
     ""
 }
@@ -1488,8 +1556,14 @@ pub struct PkgModRes {
 }
 
 // Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`,
-// recording whether it resolved via a declared `deps:` alias (non-empty `dep_alias`).
-pub fn pkg_resolve_module_ex(use_path: str, from_dir: str) -> PkgModRes with fs.Read {
+// using `root_pkg`'s `grace.lock` and `parent_chain` (e.g. `"foreign"`) so transitive git hops
+// resolve to the exact attested cache directory and ignore any intermediate `<dep>/grace.lock`.
+pub fn pkg_resolve_module_with_context(
+    use_path: str,
+    from_dir: str,
+    root_pkg: str,
+    parent_chain: str
+) -> PkgModRes with fs.Read {
     let pkg_root = pkg_find_root(from_dir)
     if str.len(pkg_root) == 0 { return PkgModRes { path: "", dep_alias: "", pkg_root: "", err: "" } }
 
@@ -1513,13 +1587,21 @@ pub fn pkg_resolve_module_ex(use_path: str, from_dir: str) -> PkgModRes with fs.
     var refs = StrVec.with_capacity(8)
     pkg_ast_read_deps(ast, mut aliases, mut kinds, mut specs, mut refs)
 
-    let locked = pkg_lock_read(pkg_root)
+    let in_dep = str.len(parent_chain) > 0 ||
+        (str.len(root_pkg) > 0 && !str.eq(fs.abs_path(root_pkg), fs.abs_path(pkg_root)))
     var i: i64 = 0
     while i < aliases.len() {
         if str.eq(aliases.get(i), head) {
             let kind = kinds.get(i)
             if str.eq(kind, "std") { return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" } }
-            let dep_dir = pkg_dep_dir_ro(pkg_root, head, kind, specs.get(i), refs.get(i), locked)
+            let chain_alias = if str.len(parent_chain) > 0 {
+                str.concat(parent_chain, str.concat("/", head))
+            } else {
+                head
+            }
+            let dep_dir = pkg_dep_dir_with_root_lock(
+                pkg_root, head, chain_alias, kind, specs.get(i), refs.get(i), root_pkg, in_dep
+            )
             if str.len(dep_dir) == 0 || !fs.is_dir(dep_dir) {
                 return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
             }
@@ -1568,6 +1650,12 @@ pub fn pkg_resolve_module_ex(use_path: str, from_dir: str) -> PkgModRes with fs.
     let s4 = fs.path_join(pkg_root, fs.path_join(rel, "mod.grace"))
     if fs.is_file(s4) { return PkgModRes { path: s4, dep_alias: "", pkg_root: pkg_root, err: "" } }
     PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root, err: "" }
+}
+
+// Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`,
+// recording whether it resolved via a declared `deps:` alias (non-empty `dep_alias`).
+pub fn pkg_resolve_module_ex(use_path: str, from_dir: str) -> PkgModRes with fs.Read {
+    pkg_resolve_module_with_context(use_path, from_dir, "", "")
 }
 
 // Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`.
@@ -1843,6 +1931,7 @@ fn pkg_gap_msg(prefix: str, a: str, mid: str, b: str, suffix: str) -> str {
 
 /// Verifies every locked dependency's content digest against `grace.lock`,
 /// including per-hop rows for `Grant { via: [...] }` transitive paths.
+/// Rejects duplicate alias rows and missing/invalid sha256 digests on non-std rows.
 pub fn pkg_verify_lockfile(pkg_root: str) -> i64 with fs.Read {
     let lpath = fs.path_join(pkg_root, "grace.lock")
     if !fs.is_file(lpath) {
@@ -1851,21 +1940,36 @@ pub fn pkg_verify_lockfile(pkg_root: str) -> i64 with fs.Read {
     }
     let rows = pkg_parse_lock_rows(fs.read_text(lpath))
     var dirs = Dict.new()
+    var seen = Dict.new()
     var checked: i64 = 0
     var i: i64 = 0
     while i < rows.aliases.len() {
         let al = rows.aliases.get(i)
+        let kind = rows.kinds.get(i)
         let raw = rows.digests.get(i)
-        let slash = pkg_last_slash(al)
-        let is_chain = slash >= 0
-        let expect = if str.starts_with(raw, "sha256:") { str.slice(raw, 7, str.len(raw)) } else { raw }
-        if str.len(expect) == 0 {
-            if is_chain {
-                io.eprintln(str.concat("error: lockfile integrity mismatch for `", str.concat(al, "`")))
-                return 1
-            }
+        if str.len(al) == 0 {
+            io.eprintln("error: malformed grace.lock entry with empty dependency alias")
+            return 1
+        }
+        if seen.contains(al) {
+            io.eprintln(str.concat("error: duplicate grace.lock entry for `", str.concat(al, "`")))
+            return 1
+        }
+        seen.set(al, "1")
+        if str.eq(kind, "std") {
             i += 1
             continue
+        }
+        let slash = pkg_last_slash(al)
+        let is_chain = slash >= 0
+        if !str.starts_with(raw, "sha256:") {
+            io.eprintln(str.concat("error: lockfile integrity mismatch for `", str.concat(al, "` (missing sha256 digest)")))
+            return 1
+        }
+        let expect = str.slice(raw, 7, str.len(raw))
+        if !pkg_is_hex64(expect) {
+            io.eprintln(str.concat("error: lockfile integrity mismatch for `", str.concat(al, "` (invalid sha256 digest)")))
+            return 1
         }
         let parent_root = if is_chain {
             let parent = dirs.get(str.slice(al, 0, slash))
@@ -1877,7 +1981,11 @@ pub fn pkg_verify_lockfile(pkg_root: str) -> i64 with fs.Read {
         } else {
             pkg_root
         }
-        let dir = pkg_lock_dir(parent_root, al, rows.kinds.get(i), rows.specs.get(i), rows.revs.get(i))
+        let dir = pkg_lock_dir(parent_root, al, kind, rows.specs.get(i), rows.revs.get(i))
+        if str.len(dir) == 0 || !fs.is_dir(dir) {
+            io.eprintln(str.concat("error: lockfile integrity mismatch for `", str.concat(al, "`")))
+            return 1
+        }
         let got = pkg_dir_digest(dir)
         if !str.eq(got, expect) {
             io.eprintln(str.concat("error: lockfile integrity mismatch for `", str.concat(al, "`")))
@@ -1951,6 +2059,9 @@ pub fn pkg_ast_grant_lock_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Rea
         ri_dup += 1
     }
 
+    var checked_git_manifests = Dict.new()
+    checked_git_manifests.set(fs.abs_path(pkg_root), "1")
+
     var vi: i64 = 0
     while vi < via_csv.len() {
         let via = via_csv.get(vi)
@@ -1961,6 +2072,12 @@ pub fn pkg_ast_grant_lock_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Rea
         var si: i64 = 0
         while si < segs.len() {
             let seg = segs.get(si)
+            if str.len(seg) == 0 {
+                gaps.push(pkg_gap_msg("Grant.via `", via,
+                    "` contains an empty path segment", "", "; remove leading, trailing, or consecutive `/`"))
+                break
+            }
+            let parent_chain = chain
             chain = if si == 0 { seg } else { str.concat(chain, str.concat("/", seg)) }
             let who = if si == 0 {
                 str.concat("root dependency `", str.concat(seg, "`"))
@@ -1973,6 +2090,14 @@ pub fn pkg_ast_grant_lock_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Rea
             var hspecs = StrVec.with_capacity(8)
             var hrefs = StrVec.with_capacity(8)
             pkg_ast_read_deps(cur_ast, mut hal, mut hkinds, mut hspecs, mut hrefs)
+            if si > 0 {
+                let mkey = fs.abs_path(cur_root)
+                if !checked_git_manifests.contains(mkey) {
+                    checked_git_manifests.set(mkey, "1")
+                    pkg_check_pinned_git_deps(hal, hkinds, hrefs, mut gaps,
+                        str.concat("Grant.via `", str.concat(via, "` dependency manifest: ")))
+                }
+            }
             var dep_idx: i64 = -1
             var dsearch: i64 = 0
             while dsearch < hal.len() {
@@ -1980,19 +2105,18 @@ pub fn pkg_ast_grant_lock_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Rea
                 dsearch += 1
             }
             if dep_idx < 0 {
-                if si == 0 {
-                    gaps.push(pkg_gap_msg("Grant.via `", via, "` ", who,
-                        " is not declared in package.grace deps; declare it or fix Grant.via"))
+                let parent_desc = if si == 0 {
+                    "package.grace deps"
+                } else {
+                    str.concat("parent hop `", str.concat(parent_chain, "` package.grace deps"))
                 }
-                // A deeper alias with no declared dependency cannot be produced by
-                // the checker from any real `use`, so there is no installed hop to attest.
+                gaps.push(pkg_gap_msg("Grant.via `", via, "` ", who,
+                    str.concat(" is not declared in ", str.concat(parent_desc, "; declare it or fix Grant.via"))))
                 break
             }
             let dep_kind = hkinds.get(dep_idx)
             let dep_spec = hspecs.get(dep_idx)
             let dep_ref = hrefs.get(dep_idx)
-            pkg_check_pinned_git_deps(hal, hkinds, hrefs, mut gaps,
-                str.concat("Grant.via `", str.concat(via, "` dependency manifest: ")))
             if str.eq(dep_kind, "std") || (!str.eq(dep_kind, "path") && !str.eq(dep_kind, "git")) {
                 gaps.push(pkg_gap_msg("Grant.via `", via, "` ", who,
                     " cannot target std/non-external dependency; use an external path or git dependency"))
@@ -2107,7 +2231,9 @@ fn pkg_write_lockfile(
 
 /// Generates one content-pinned lockfile row per declared dependency hop along
 /// every `Grant { via: [...] }` path, resolving each hop relative to its parent
-/// package's installed directory.
+/// package's installed directory. Supports shared-prefix / diamond grants, fails
+/// closed on undeclared hops or empty path segments, and always honors manifest
+/// rev/spec bumps instead of sticking on stale prior lock rows.
 fn pkg_perhop_lock_rows(
     pkg_root: str,
     ast: PkgAst,
@@ -2119,18 +2245,33 @@ fn pkg_perhop_lock_rows(
     var ftiers = StrVec.with_capacity(8)
     var flibs = StrVec.with_capacity(8)
     pkg_ast_read_grants(ast, mut vias, mut caps, mut ftiers, mut flibs)
-    var emitted = StrVec.with_capacity(16)
+    var emitted_dirs = Dict.new()
     var vi: i64 = 0
     while vi < vias.len() {
-        let segs = str.split(vias.get(vi), "/")
+        let via = vias.get(vi)
+        let segs = str.split(via, "/")
         var cur_ast = ast
         var cur_root = pkg_root
         var chain = ""
         var si: i64 = 0
         while si < segs.len() {
             let seg = segs.get(si)
+            if str.len(seg) == 0 {
+                io.eprintln(str.concat("error: Grant.via `", str.concat(via, "` contains an empty path segment")))
+                return false
+            }
             chain = if si == 0 { seg } else { str.concat(chain, str.concat("/", seg)) }
-            if str.len(chain) == 0 { break }
+            if emitted_dirs.contains(chain) {
+                let prev_dir = emitted_dirs.get(chain)
+                cur_ast = pkg_ast_load(prev_dir)
+                if !cur_ast.ok {
+                    io.eprintln(str.concat("error: malformed package.grace for hop `", str.concat(chain, "`")))
+                    return false
+                }
+                cur_root = prev_dir
+                si += 1
+                continue
+            }
             var hal = StrVec.with_capacity(8)
             var hkinds = StrVec.with_capacity(8)
             var hspecs = StrVec.with_capacity(8)
@@ -2142,35 +2283,40 @@ fn pkg_perhop_lock_rows(
                 if str.eq(hal.get(dsearch), seg) { dep_idx = dsearch; break }
                 dsearch += 1
             }
-            if dep_idx < 0 { break }
+            if dep_idx < 0 {
+                io.eprintln(str.concat("error: Grant.via `", str.concat(via,
+                    str.concat("` hop `", str.concat(chain, "` is not declared in its parent package.grace deps")))))
+                return false
+            }
             let kind = hkinds.get(dep_idx)
             let spec = hspecs.get(dep_idx)
             let ref = hrefs.get(dep_idx)
-            if !str.eq(kind, "path") && !str.eq(kind, "git") { break }
-            var dup = false
-            var ei: i64 = 0
-            while ei < emitted.len() {
-                if str.eq(emitted.get(ei), chain) { dup = true; break }
-                ei += 1
+            if !str.eq(kind, "path") && !str.eq(kind, "git") {
+                io.eprintln(str.concat("error: Grant.via `", str.concat(via,
+                    str.concat("` hop `", str.concat(chain, "` cannot target std/non-external dependency")))))
+                return false
             }
-            if dup { break }
             let ridx = pkg_lock_find(rows, chain)
-            var rev = if ridx >= 0 { rows.revs.get(ridx) } else { "" }
+            var rev = ""
             var dir = ""
             if str.eq(kind, "path") {
-                dir = pkg_lock_dir(cur_root, chain, kind, spec, rev)
-                if str.len(rev) == 0 {
-                    let pm = fs.path_join(dir, "package.grace")
-                    rev = if fs.is_file(pm) {
-                        str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16))
-                    } else { "b3:local" }
-                }
+                dir = pkg_lock_dir(cur_root, chain, kind, spec, "")
+                let pm = fs.path_join(dir, "package.grace")
+                rev = if fs.is_file(pm) {
+                    str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16))
+                } else { "b3:local" }
             } else {
-                if !pkg_is_hex40(rev) {
-                    rev = if pkg_is_hex40(ref) { ref } else { "" }
+                if pkg_is_hex40(ref) {
+                    rev = ref
+                } else if ridx >= 0 && str.eq(rows.kinds.get(ridx), "git") &&
+                          str.eq(rows.specs.get(ridx), spec) &&
+                          str.eq(rows.refs.get(ridx), ref) &&
+                          pkg_is_hex40(rows.revs.get(ridx))
+                {
+                    rev = rows.revs.get(ridx)
                 }
                 dir = pkg_lock_dir(cur_root, chain, kind, spec, rev)
-                if !fs.is_dir(dir) {
+                if str.len(dir) == 0 || !fs.is_dir(dir) {
                     let sha = pkg_fetch_git(chain, spec, ref, rev)
                     if str.len(sha) == 0 || !pkg_is_hex40(sha) {
                         io.eprintln(str.concat("error: cannot resolve pinned 40-character commit SHA for git hop `",
@@ -2181,12 +2327,12 @@ fn pkg_perhop_lock_rows(
                     dir = pkg_git_cache_dir_ro(chain, spec, rev)
                 }
             }
-            if !fs.is_dir(dir) {
+            if str.len(dir) == 0 || !fs.is_dir(dir) {
                 io.eprintln(str.concat("error: locked hop `", str.concat(chain,
                     str.concat("` is not installed at `", str.concat(dir, "`")))))
                 return false
             }
-            emitted.push(chain)
+            emitted_dirs.set(chain, dir)
             // Root-hop rows are already emitted by `cmd_pkg_lock` / `cmd_pkg_install`.
             if si > 0 {
                 out.push(pkg_lock_format_row(chain, kind, spec, ref, rev, pkg_dir_digest(dir)))
@@ -2397,25 +2543,49 @@ pub fn cmd_pkg_install(cwd: str) -> i64 with fs.Read + fs.Write {
         io.eprintln(pkg_ast_format_error(pkg_root, ast))
         return 1
     }
-    let existing_lock = fs.path_join(pkg_root, "grace.lock")
-    var extra_lock_rows = StrVec.with_capacity(8)
-    if fs.is_file(existing_lock) && str.contains(fs.read_text(existing_lock), "sha256:") {
-        if pkg_verify_lockfile(pkg_root) != 0 { return 1 }
-        // Keep verified per-hop `Grant.via` attestations when refreshing root rows.
-        for ln in fs.read_text(existing_lock).lines() {
-            let tr = ln.trim()
-            if str.len(tr) == 0 || str.starts_with(tr, "#") { continue }
-            let parts = str.split(tr, "\t")
-            if parts.len() >= 6 && str.contains(parts.get(0), "/") {
-                extra_lock_rows.push(tr)
-            }
-        }
-    }
     var aliases = StrVec.with_capacity(8)
     var kinds = StrVec.with_capacity(8)
     var specs = StrVec.with_capacity(8)
     var refs = StrVec.with_capacity(8)
     pkg_ast_read_deps(ast, mut aliases, mut kinds, mut specs, mut refs)
+
+    let existing_lock = fs.path_join(pkg_root, "grace.lock")
+    var extra_lock_rows = StrVec.with_capacity(8)
+    if fs.is_file(existing_lock) && str.contains(fs.read_text(existing_lock), "sha256:") {
+        if pkg_verify_lockfile(pkg_root) != 0 { return 1 }
+        let old_raw = fs.read_text(existing_lock)
+        let old_rows = pkg_parse_lock_rows(old_raw)
+        // Build set of active root external deps whose kind & spec still match the old lockfile
+        // so removing or repointing a root dep prunes its orphaned `/` per-hop rows.
+        var active_roots = Dict.new()
+        var ai: i64 = 0
+        while ai < aliases.len() {
+            let ral = aliases.get(ai)
+            let rk = kinds.get(ai)
+            if str.eq(rk, "path") || str.eq(rk, "git") {
+                let oidx = pkg_lock_find(old_rows, ral)
+                if oidx >= 0 && str.eq(old_rows.kinds.get(oidx), rk) &&
+                   str.eq(old_rows.specs.get(oidx), specs.get(ai))
+                {
+                    active_roots.set(ral, "1")
+                }
+            }
+            ai += 1
+        }
+        // Keep verified per-hop `Grant.via` attestations only for active root deps.
+        for ln in old_raw.lines() {
+            let tr = ln.trim()
+            if str.len(tr) == 0 || str.starts_with(tr, "#") { continue }
+            let parts = str.split(tr, "\t")
+            if parts.len() >= 6 && str.contains(parts.get(0), "/") {
+                let al = str.trim(parts.get(0))
+                let fslash = str.find(al, "/")
+                if fslash > 0 && active_roots.contains(str.slice(al, 0, fslash)) {
+                    extra_lock_rows.push(tr)
+                }
+            }
+        }
+    }
 
     let locked = pkg_lock_read(pkg_root)
     var revs = StrVec.with_capacity(aliases.len())
@@ -2612,6 +2782,12 @@ pub fn cmd_pkg_lock(cwd: str) -> i64 with fs.Read + fs.Write {
     var specs = StrVec.with_capacity(8)
     var refs = StrVec.with_capacity(8)
     pkg_ast_read_deps(ast, mut aliases, mut kinds, mut specs, mut refs)
+    let lpath = fs.path_join(pkg_root, "grace.lock")
+    let prior = if fs.is_file(lpath) {
+        pkg_parse_lock_rows(fs.read_text(lpath))
+    } else {
+        pkg_parse_lock_rows("")
+    }
     let locked = pkg_lock_read(pkg_root)
     var sb = StringBuilder.with_capacity(256)
     sb.push_str("# grace.lock v2 (BLAKE3 content-addressed lockfile)\n")
@@ -2621,7 +2797,8 @@ pub fn cmd_pkg_lock(cwd: str) -> i64 with fs.Read + fs.Write {
         let k = kinds.get(i)
         let sp = specs.get(i)
         let rf = refs.get(i)
-        var rev = locked.get(al)
+        let pidx = pkg_lock_find(prior, al)
+        var rev = ""
         var digest = ""
         if str.eq(k, "path") {
             let pdir = pkg_dep_dir_ro(pkg_root, al, k, sp, rf, locked)
@@ -2633,8 +2810,15 @@ pub fn cmd_pkg_lock(cwd: str) -> i64 with fs.Read + fs.Write {
             rev = if fs.is_file(pm) { str.concat("b3:", str.slice(incr_blake3_str(fs.read_text(pm)), 0, 16)) } else { "b3:local" }
             digest = pkg_dir_digest(pdir)
         } else if str.eq(k, "git") {
-            if str.len(rev) == 0 && pkg_is_hex40(rf) { rev = rf }
-            let gdir = if str.len(rev) > 0 { pkg_git_cache_dir_ro(al, sp, rev) } else { pkg_dep_dir_ro(pkg_root, al, k, sp, rf, locked) }
+            if pkg_is_hex40(rf) {
+                rev = rf
+            } else if pidx >= 0 && str.eq(prior.kinds.get(pidx), "git") &&
+                      str.eq(prior.specs.get(pidx), sp) &&
+                      str.eq(prior.refs.get(pidx), rf)
+            {
+                rev = prior.revs.get(pidx)
+            }
+            let gdir = if str.len(rev) > 0 { pkg_git_cache_dir_ro(al, sp, rev) } else { pkg_git_cache_dir_ro(al, sp, rf) }
             if fs.is_dir(gdir) {
                 digest = pkg_dir_digest(gdir)
             }
@@ -2644,12 +2828,6 @@ pub fn cmd_pkg_lock(cwd: str) -> i64 with fs.Read + fs.Write {
         sb.push_str(pkg_lock_format_row(al, k, sp, rf, rev, digest))
         sb.push_byte(10)
         i += 1
-    }
-    let lpath = fs.path_join(pkg_root, "grace.lock")
-    let prior = if fs.is_file(lpath) {
-        pkg_parse_lock_rows(fs.read_text(lpath))
-    } else {
-        pkg_parse_lock_rows("")
     }
     var hop_rows = StrVec.with_capacity(16)
     if !pkg_perhop_lock_rows(pkg_root, ast, prior, mut hop_rows) { return 1 }

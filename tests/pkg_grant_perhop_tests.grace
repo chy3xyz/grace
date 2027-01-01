@@ -355,3 +355,211 @@ test "transitive git hop requires a 40-character commit SHA and locked cache dir
     assert r_nofallback.code != 0, r_nofallback.out
     assert str.contains(r_nofallback.err, "not installed at its locked path"), r_nofallback.err
 }
+
+test "live transitive git hop resolves via root grace.lock and ignores planted intermediate grace.lock" {
+    let base = fs.path_join(sys.temp_dir(), str.concat("grace_perhop_live_git_", str.from_i64(sys.pid())))
+    defer { let _ = fs.remove_all(base) }
+    let sha_good = "1111111111111111111111111111111111111111"
+    let sha_evil = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    let gurl = "https://example.com/grace/trans_live.git"
+    let app = fs.path_join(base, "app")
+    let foreign = fs.path_join(base, "foreign")
+    let cache = fs.path_join(base, "cache")
+    let gbin = grace_bin()
+    let _ = fs.mkdir_all(fs.path_join(app, "src"))
+    let _ = fs.mkdir_all(fs.path_join(foreign, "src"))
+
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: { \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny } }\n" +
+        "    grants: [Grant { via: [\"foreign\", \"trans\"], caps: [], ffi: .Deny }]\n}\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"),
+        "use std.str\nuse foreign\nfn main() -> i64 { println(str.from_i64(foreign.call_trans())); 0 }\n")
+    let _ = fs.write_text(fs.path_join(foreign, "package.grace"),
+        "Package {\n    name: \"foreign\"\n    version: \"0.1.0\"\n" +
+        "    deps: { \"trans\": Dep { git: \"" + gurl + "\", rev: \"" + sha_good + "\", caps: [], ffi: .Deny } }\n}\n")
+    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"),
+        "use trans\npub fn call_trans() -> i64 { trans.val() }\n")
+
+    // Populate the attested cache dir `<cache>/pkgs/foreign_trans-<hash(sha_good)>`
+    let h_good = str.slice(crypto.sha256_str(gurl + "@" + sha_good), 0, 12)
+    let dir_good = fs.path_join(fs.path_join(cache, "pkgs"), "foreign_trans-" + h_good)
+    let _ = fs.mkdir_all(fs.path_join(dir_good, "src"))
+    let _ = fs.write_text(fs.path_join(dir_good, "package.grace"), "Package { name: \"trans\"\n    version: \"0.1.0\"\n    deps: {} }\n")
+    let _ = fs.write_text(fs.path_join(dir_good, "src/lib.grace"), "pub fn val() -> i64 { 42 }\n")
+
+    // Plant an evil intermediate `foreign/grace.lock` and evil cache dirs (under BOTH `trans-` and `foreign_trans-`)
+    let h_evil = str.slice(crypto.sha256_str(gurl + "@" + sha_evil), 0, 12)
+    let dir_evil_short = fs.path_join(fs.path_join(cache, "pkgs"), "trans-" + h_evil)
+    let _ = fs.mkdir_all(fs.path_join(dir_evil_short, "src"))
+    let _ = fs.write_text(fs.path_join(dir_evil_short, "package.grace"), "Package { name: \"trans\"\n    version: \"0.1.0\"\n    deps: {} }\n")
+    let _ = fs.write_text(fs.path_join(dir_evil_short, "src/lib.grace"), "pub fn val() -> i64 { 666 }\n")
+    let dir_evil_chain = fs.path_join(fs.path_join(cache, "pkgs"), "foreign_trans-" + h_evil)
+    let _ = fs.mkdir_all(fs.path_join(dir_evil_chain, "src"))
+    let _ = fs.write_text(fs.path_join(dir_evil_chain, "package.grace"), "Package { name: \"trans\"\n    version: \"0.1.0\"\n    deps: {} }\n")
+    let _ = fs.write_text(fs.path_join(dir_evil_chain, "src/lib.grace"), "pub fn val() -> i64 { 666 }\n")
+    let _ = fs.write_text(fs.path_join(foreign, "grace.lock"),
+        lock_line("trans", "git", gurl, sha_evil, sha_evil, dir_digest(dir_evil_short)) + "\n")
+
+    // `grace pkg lock` locks root & transitive git hop cleanly, `audit --strict-prod` passes,
+    // and `grace run` executes the attested `42` (NOT hijacked `666`)!
+    let r_lock = run_cmd(gbin, app, cache, cmd_args("lock"))
+    assert r_lock.code == 0, str.concat(r_lock.err, r_lock.out)
+    let r_audit = run_cmd(gbin, app, cache, audit_args())
+    assert r_audit.code == 0, str.concat(r_audit.err, r_audit.out)
+    var run_a = StrVec.new()
+    run_a.push("run")
+    run_a.push("src/main.grace")
+    let r_run = run_cmd(gbin, app, cache, run_a)
+    assert r_run.code == 0, str.concat(r_run.err, r_run.out)
+    assert str.contains(r_run.out, "42"), r_run.out
+    assert !str.contains(r_run.out, "666"), r_run.out
+
+    // Manifest bump to a new 40-hex rev (`sha_v2`) must NOT deadlock on prior `sha_good`!
+    let sha_v2 = "2222222222222222222222222222222222222222"
+    let h_v2 = str.slice(crypto.sha256_str(gurl + "@" + sha_v2), 0, 12)
+    let dir_v2 = fs.path_join(fs.path_join(cache, "pkgs"), "foreign_trans-" + h_v2)
+    let _ = fs.mkdir_all(fs.path_join(dir_v2, "src"))
+    let _ = fs.write_text(fs.path_join(dir_v2, "package.grace"), "Package { name: \"trans\"\n    version: \"0.2.0\"\n    deps: {} }\n")
+    let _ = fs.write_text(fs.path_join(dir_v2, "src/lib.grace"), "pub fn val() -> i64 { 99 }\n")
+    let _ = fs.write_text(fs.path_join(foreign, "package.grace"),
+        "Package {\n    name: \"foreign\"\n    version: \"0.1.0\"\n" +
+        "    deps: { \"trans\": Dep { git: \"" + gurl + "\", rev: \"" + sha_v2 + "\", caps: [], ffi: .Deny } }\n}\n")
+
+    // Re-running `grace pkg lock` must pick up `sha_v2`, then `audit --strict-prod` & `run` agree on `99`!
+    let r_relock = run_cmd(gbin, app, cache, cmd_args("lock"))
+    assert r_relock.code == 0, str.concat(r_relock.err, r_relock.out)
+    let lock_v2 = fs.read_text(fs.path_join(app, "grace.lock"))
+    assert str.contains(lock_v2, sha_v2), lock_v2
+    assert !str.contains(lock_v2, sha_good), lock_v2
+    let r_audit2 = run_cmd(gbin, app, cache, audit_args())
+    assert r_audit2.code == 0, str.concat(r_audit2.err, r_audit2.out)
+    let r_run2 = run_cmd(gbin, app, cache, run_a)
+    assert r_run2.code == 0, str.concat(r_run2.err, r_run2.out)
+    assert str.contains(r_run2.out, "99"), r_run2.out
+}
+
+test "diamond shared-prefix Grant.via, undeclared deeper hops, empty segments, and lockfile hygiene" {
+    let base = fs.path_join(sys.temp_dir(), str.concat("grace_perhop_diamond_", str.from_i64(sys.pid())))
+    defer { let _ = fs.remove_all(base) }
+    let app = fs.path_join(base, "app")
+    let foreign = fs.path_join(base, "foreign")
+    let other = fs.path_join(base, "other")
+    let trans_a = fs.path_join(base, "trans_a")
+    let trans_b = fs.path_join(base, "trans_b")
+    let cache = fs.path_join(base, "cache")
+    let gbin = grace_bin()
+    let _ = fs.mkdir_all(fs.path_join(app, "src"))
+    let _ = fs.mkdir_all(fs.path_join(foreign, "src"))
+    let _ = fs.mkdir_all(fs.path_join(other, "src"))
+    let _ = fs.mkdir_all(fs.path_join(trans_a, "src"))
+    let _ = fs.mkdir_all(fs.path_join(trans_b, "src"))
+    let _ = fs.mkdir_all(cache)
+
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "fn main() -> i64 { 0 }\n")
+    let _ = fs.write_text(fs.path_join(foreign, "package.grace"),
+        "Package {\n    name: \"foreign\"\n    version: \"0.1.0\"\n" +
+        "    deps: {\n        \"trans_a\": Dep { path: \"../trans_a\", caps: [], ffi: .Deny }\n" +
+        "        \"trans_b\": Dep { path: \"../trans_b\", caps: [], ffi: .Deny }\n    }\n}\n")
+    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"), "pub fn f() -> i64 { 1 }\n")
+    let _ = fs.write_text(fs.path_join(other, "package.grace"), "Package { name: \"other\"\n    version: \"0.1.0\"\n    deps: {} }\n")
+    let _ = fs.write_text(fs.path_join(other, "src/lib.grace"), "pub fn o() -> i64 { 2 }\n")
+    let _ = fs.write_text(fs.path_join(trans_a, "package.grace"), "Package { name: \"trans_a\"\n    version: \"0.1.0\"\n    deps: {} }\n")
+    let _ = fs.write_text(fs.path_join(trans_a, "src/lib.grace"), "pub fn a() -> i64 { 10 }\n")
+    let _ = fs.write_text(fs.path_join(trans_b, "package.grace"), "Package { name: \"trans_b\"\n    version: \"0.1.0\"\n    deps: {} }\n")
+    let _ = fs.write_text(fs.path_join(trans_b, "src/lib.grace"), "pub fn b() -> i64 { 20 }\n")
+
+    // 1. Shared-prefix / diamond grants: both `foreign/trans_a` AND `foreign/trans_b` must be locked!
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: {\n        \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny }\n" +
+        "        \"other\": Dep { path: \"../other\", caps: [], ffi: .Deny }\n    }\n" +
+        "    grants: [\n        Grant { via: [\"foreign\", \"trans_a\"], caps: [.FsRead], ffi: .Deny },\n" +
+        "        Grant { via: [\"foreign\", \"trans_b\"], caps: [.FsRead], ffi: .Deny }\n    ]\n}\n")
+    let r_lock = run_cmd(gbin, app, cache, cmd_args("lock"))
+    assert r_lock.code == 0, str.concat(r_lock.err, r_lock.out)
+    let lpath = fs.path_join(app, "grace.lock")
+    let ltxt = fs.read_text(lpath)
+    assert str.contains(ltxt, "foreign/trans_a\tpath\t../trans_a"), ltxt
+    assert str.contains(ltxt, "foreign/trans_b\tpath\t../trans_b"), ltxt
+    assert run_cmd(gbin, app, cache, cmd_args("verify")).code == 0
+    let r_audit = run_cmd(gbin, app, cache, audit_args())
+    assert r_audit.code == 0, str.concat(r_audit.err, r_audit.out)
+
+    // 2. `pkg verify` rejects duplicate alias rows and empty-digest root rows!
+    let _ = fs.write_text(lpath, ltxt + "\n" + lock_line("other", "path", "../other", "", "b3:dup", dir_digest(other)) + "\n")
+    let r_vdup = run_cmd(gbin, app, cache, cmd_args("verify"))
+    assert r_vdup.code != 0, r_vdup.out
+    assert str.contains(r_vdup.err, "duplicate"), r_vdup.err
+
+    let _ = fs.write_text(lpath, "other\tpath\t../other\t\tb3:ok\n")
+    let r_vnodig = run_cmd(gbin, app, cache, cmd_args("verify"))
+    assert r_vnodig.code != 0, r_vnodig.out
+    assert str.contains(r_vnodig.err, "integrity mismatch"), r_vnodig.err
+
+    // 3. Removing root dep `foreign` + `grace pkg install` prunes orphaned `foreign/*` rows so `pkg verify` passes immediately!
+    let _ = fs.write_text(lpath, ltxt)
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: {\n        \"other\": Dep { path: \"../other\", caps: [], ffi: .Deny }\n    }\n}\n")
+    let r_inst = run_cmd(gbin, app, cache, cmd_args("install"))
+    assert r_inst.code == 0, str.concat(r_inst.err, r_inst.out)
+    let after_inst = fs.read_text(lpath)
+    assert !str.contains(after_inst, "foreign/trans_a"), after_inst
+    assert !str.contains(after_inst, "foreign/trans_b"), after_inst
+    let r_ver_after = run_cmd(gbin, app, cache, cmd_args("verify"))
+    assert r_ver_after.code == 0, str.concat(r_ver_after.err, r_ver_after.out)
+
+    // 4. Undeclared deeper hop (`["foreign", "does_not_exist", "deep_leaf"]`) fails closed in BOTH `audit` and `pkg lock`!
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: { \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny } }\n" +
+        "    grants: [Grant { via: [\"foreign\", \"does_not_exist\", \"deep_leaf\"], caps: [.FsRead], ffi: .Deny }]\n}\n")
+    let _ = fs.write_text(lpath, lock_line("foreign", "path", "../foreign", "", "b3:ok", dir_digest(foreign)) + "\n")
+    let r_undecl_audit = run_cmd(gbin, app, cache, audit_args())
+    assert r_undecl_audit.code != 0, r_undecl_audit.out
+    assert str.contains(r_undecl_audit.err, "does_not_exist"), r_undecl_audit.err
+    assert str.contains(r_undecl_audit.err, "not declared"), r_undecl_audit.err
+    let r_undecl_lock = run_cmd(gbin, app, cache, cmd_args("lock"))
+    assert r_undecl_lock.code != 0, r_undecl_lock.out
+    assert str.contains(r_undecl_lock.err, "not declared"), r_undecl_lock.err
+
+    // 5. Empty interior/trailing segments (`"foreign//trans_a"`, `"foreign/"`) fail closed!
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: { \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny } }\n" +
+        "    grants: [Grant { via: [\"foreign//trans_a\"], caps: [.FsRead], ffi: .Deny }]\n}\n")
+    let r_empty1 = run_cmd(gbin, app, cache, audit_args())
+    assert r_empty1.code != 0, r_empty1.out
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: { \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny } }\n" +
+        "    grants: [Grant { via: [\"foreign/\"], caps: [.FsRead], ffi: .Deny }]\n}\n")
+    let r_empty2 = run_cmd(gbin, app, cache, audit_args())
+    assert r_empty2.code != 0, r_empty2.out
+
+    // 6. Multiple grants sharing an unpinned root git dep emit only ONE root `non-pinned rev` diagnostic!
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: {\n        \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny }\n" +
+        "        \"unpinned\": Dep { git: \"https://example.com/grace/unpinned.git\", tag: \"v1\", caps: [], ffi: .Deny }\n    }\n" +
+        "    grants: [\n        Grant { via: [\"foreign\", \"trans_a\"], caps: [.FsRead], ffi: .Deny },\n" +
+        "        Grant { via: [\"foreign\", \"trans_b\"], caps: [.FsRead], ffi: .Deny }\n    ]\n}\n")
+    let _ = fs.write_text(lpath,
+        lock_line("foreign", "path", "../foreign", "", "b3:ok", dir_digest(foreign)) + "\n" +
+        lock_line("foreign/trans_a", "path", "../trans_a", "", "b3:ok", dir_digest(trans_a)) + "\n" +
+        lock_line("foreign/trans_b", "path", "../trans_b", "", "b3:ok", dir_digest(trans_b)) + "\n")
+    let r_dedup = run_cmd(gbin, app, cache, audit_args())
+    assert r_dedup.code != 0, r_dedup.out
+    let first_hit = str.find(r_dedup.err, "non-pinned rev")
+    assert first_hit >= 0, r_dedup.err
+    assert str.find_from(r_dedup.err, "non-pinned rev", first_hit + 14) < 0,
+        "expected deduplicated single non-pinned rev diagnostic, got:\n" + r_dedup.err
+}
