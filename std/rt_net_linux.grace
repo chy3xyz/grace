@@ -66,7 +66,9 @@ const IORING_FEAT_EXT_ARG: i64          = 256
 const IORING_OP_POLL_ADD: i64           = 6
 const IORING_OP_POLL_REMOVE: i64        = 7
 const IORING_OP_TIMEOUT: i64            = 11
+const IORING_OP_ASYNC_CANCEL: i64       = 14
 const IORING_POLL_ADD_MULTI: i64        = 1
+const IORING_ASYNC_CANCEL_ALL: i64      = 1
 const IORING_CQE_F_MORE: i64            = 2
 
 @inline
@@ -571,7 +573,8 @@ const EL_URING_MULTISHOT: i64 = 224
 const EL_URING_DISABLED: i64  = 232
 const EL_TIMEOUT_SEC: i64     = 240 // inline 16-byte kernel_timespec
 const EL_TIMEOUT_NSEC: i64    = 248
-const EL_STRUCT_SZ: i64       = 256
+const EL_URING_DEFER: i64     = 256 // 1 when IORING_SETUP_DEFER_TASKRUN is active
+const EL_STRUCT_SZ: i64       = 264
 
 const EL_FDTAB_STRIDE: i64 = 16
 // x86-64 packs epoll_event, AArch64 aligns its data union to 8 bytes.
@@ -635,6 +638,32 @@ fn uring_flush_sq(el: i64) -> i64 {
     let r = __sys.call6(SYS_IO_URING_ENTER, ring_fd, pending, 0, 0, 0, 0)
     if r < 0 { return -1 }
     0
+}
+
+fn uring_cancel_ud(el: i64, ud: i64) {
+    let rm = uring_get_sqe(el)
+    if rm == 0 { return }
+    if __mem.load_i64(el, EL_URING_DEFER) != 0 {
+        // Under DEFER_TASKRUN, multishot POLL_ADD can hold pending task_work
+        // where POLL_REMOVE returns -EALREADY; ASYNC_CANCEL_ALL cancels it atomically.
+        __mem.store_u8(rm, 0, IORING_OP_ASYNC_CANCEL)
+        __mem.store_i64(rm, 16, ud)
+        __mem.store_u32(rm, 28, IORING_ASYNC_CANCEL_ALL)
+        __mem.store_i64(rm, 32, URING_UD_REMOVE)
+    } else {
+        __mem.store_u8(rm, 0, IORING_OP_POLL_REMOVE)
+        __mem.store_i64(rm, 16, ud)
+        __mem.store_i64(rm, 32, URING_UD_REMOVE)
+    }
+}
+
+fn uring_flush_del(el: i64) {
+    if __mem.load_i64(el, EL_URING_DISABLED) != 0 { return }
+    let pending = __mem.load_i64(el, EL_SQ_PENDING)
+    if pending == 0 { return }
+    __mem.store_i64(el, EL_SQ_PENDING, 0)
+    let ring_fd = __mem.load_i64(el, EL_RING_FD)
+    let _ = __sys.call6(SYS_IO_URING_ENTER, ring_fd, pending, 0, IORING_ENTER_GETEVENTS, 0, 0)
 }
 
 fn uring_get_sqe(el: i64) -> i64 {
@@ -771,6 +800,7 @@ fn uring_try_init_flags(el: i64, defer_worker_enable: i64) -> i64 {
     __mem.store_i64(el, EL_URING_FEATURES, features)
     __mem.store_i64(el, EL_URING_MULTISHOT, if (features & IORING_FEAT_EXT_ARG) != 0 { 1 } else { 0 })
     __mem.store_i64(el, EL_URING_DISABLED, disabled)
+    __mem.store_i64(el, EL_URING_DEFER, disabled)
 
     let wfd = __sys.call2(SYS_EVENTFD2, 0, EFD_NONBLOCK | EFD_CLOEXEC)
     __mem.store_i64(el, EL_WAKE_FD, if wfd >= 0 { wfd } else { -1 })
@@ -846,12 +876,7 @@ pub fn os_evloop_add(el: i64, fd: i64, events: i64, token: i64) -> i64 {
         if fd >= __mem.load_i64(el, EL_FD_CAP) { return 0 }
         let e = __mem.load_i64(el, EL_FD_TAB) + fd * EL_FDTAB_STRIDE
         if __mem.load_u8(e, 13) != 0 && __mem.load_u8(e, 14) != 0 {
-            let rm = uring_get_sqe(el)
-            if rm != 0 {
-                __mem.store_u8(rm, 0, IORING_OP_POLL_REMOVE)
-                __mem.store_i64(rm, 16, uring_make_ud(fd, __mem.load_u32(e, 8)))
-                __mem.store_i64(rm, 32, URING_UD_REMOVE)
-            }
+            uring_cancel_ud(el, uring_make_ud(fd, __mem.load_u32(e, 8)))
         }
         let ngen = (__mem.load_u32(e, 8) + 1) & 0x7FFFFFFF
         __mem.store_i64(e, 0, token)
@@ -893,17 +918,16 @@ pub fn os_evloop_del(el: i64, fd: i64) -> i64 {
         if fd < cap {
             let e = __mem.load_i64(el, EL_FD_TAB) + fd * EL_FDTAB_STRIDE
             if __mem.load_u8(e, 13) != 0 {
-                if __mem.load_u8(e, 14) != 0 {
-                    let rm = uring_get_sqe(el)
-                    if rm != 0 {
-                        __mem.store_u8(rm, 0, IORING_OP_POLL_REMOVE)
-                        __mem.store_i64(rm, 16, uring_make_ud(fd, __mem.load_u32(e, 8)))
-                        __mem.store_i64(rm, 32, URING_UD_REMOVE)
-                    }
+                let was_armed = __mem.load_u8(e, 14) != 0
+                if was_armed {
+                    uring_cancel_ud(el, uring_make_ud(fd, __mem.load_u32(e, 8)))
                 }
                 __mem.store_u8(e, 13, 0)
                 __mem.store_u8(e, 14, 0)
                 __mem.store_u32(e, 8, (__mem.load_u32(e, 8) + 1) & 0x7FFFFFFF)
+                if was_armed {
+                    uring_flush_del(el)
+                }
             }
         }
         return 1

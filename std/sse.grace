@@ -284,6 +284,7 @@ fn sse_empty_tls() -> TlsStream {
         w_seq: 0,
         encrypted_r: false,
         encrypted_w: false,
+        read_deadline_ms: 0,
     }
 }
 

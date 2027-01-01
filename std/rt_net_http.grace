@@ -2154,7 +2154,8 @@ const HS_MAX_HEADER: i64 = 120       // 0 = preserve existing 64 KiB hard cap
 const HS_READ_TIMEOUT: i64 = 128     // 0 = preserve existing 5000 ms idle reap
 const HS_MAX_CONN: i64 = 136         // 0 = unlimited (existing behavior)
 const HS_ACTIVE_CONNS: i64 = 144     // atomic server-wide active connection count
-const HS_SIZE: i64 = 152
+const HS_LIMITS_FLAGS: i64 = 152     // bit 0: max_body_bytes explicitly set via with_limits
+const HS_SIZE: i64 = 160
 
 const ROUTE_NEXT: i64 = 0
 const ROUTE_METHOD: i64 = 8
@@ -2183,34 +2184,45 @@ pub fn grace_http_max_body_bytes(s: i64, max_bytes: i64) {
     __mem.store_i64(s, HS_MAX_BODY, lim)
 }
 
-// Explicit opt-in resource limits. A zero field leaves the corresponding
-// existing behavior untouched (no implicit tightening of defaults).
+// Explicit opt-in resource limits. Must be called before binding
+// (`listen` / `listen_host` / `start_bg` / `start_bg_host`).
+// A `0` field leaves the corresponding existing behavior untouched.
+// Non-zero values are clamped fail-closed into documented safe bounds
+// (negative values clamp to the minimum bound rather than disabling the limit):
+//   - max_body_bytes:   [1024, 268435456]  (1 KiB .. 256 MiB)
+//   - max_header_bytes: [256, 1048576]     (256 B .. 1 MiB)
+//   - read_timeout_ms:  [50, 600000]       (50 ms .. 10 min)
+//   - max_connections:  [1, 1000000]
 pub fn grace_http_with_limits(
     s: i64, max_body: i64, max_header: i64, read_timeout_ms: i64, max_connections: i64
 ) {
     if s == 0 { return }
-    if max_body > 0 {
+    if __mem.load_i64(s, HS_LISTENER) >= 0 {
+        http_limit_diag(s, "with_limits() ignored after server bind (call before listen/start_bg)")
+        return
+    }
+    if max_body != 0 {
         var lim = max_body
         if lim < 1024 { lim = 1024 }
         if lim > 268435456 { lim = 268435456 }
         __mem.store_i64(s, HS_MAX_BODY, lim)
+        __mem.store_i64(s, HS_LIMITS_FLAGS, __mem.load_i64(s, HS_LIMITS_FLAGS) | 1)
     }
-    if max_header > 0 {
+    if max_header != 0 {
         var lim = max_header
         if lim < 256 { lim = 256 }
         if lim > 1048576 { lim = 1048576 }
         __mem.store_i64(s, HS_MAX_HEADER, lim)
     }
-    if read_timeout_ms > 0 {
+    if read_timeout_ms != 0 {
         var lim = read_timeout_ms
         if lim < 50 { lim = 50 }
         if lim > 600000 { lim = 600000 }
         __mem.store_i64(s, HS_READ_TIMEOUT, lim)
     }
-    // Active connection count is shared across workers; the cap is immutable
-    // once bound so the reservation counter can never drift.
-    if max_connections > 0 && __mem.load_i64(s, HS_LISTENER) < 0 {
+    if max_connections != 0 {
         var lim = max_connections
+        if lim < 1 { lim = 1 }
         if lim > 1000000 { lim = 1000000 }
         __mem.store_i64(s, HS_MAX_CONN, lim)
     }
@@ -2221,6 +2233,32 @@ pub fn grace_http_read_timeout_ms(s: i64) -> i64 {
     let t = __mem.load_i64(s, HS_READ_TIMEOUT)
     if t > 0 { return t }
     5000
+}
+
+pub fn grace_http_read_timeout_limit_ms(s: i64) -> i64 {
+    if s == 0 { return 0 }
+    __mem.load_i64(s, HS_READ_TIMEOUT)
+}
+
+pub fn grace_http_max_header_bytes_get(s: i64) -> i64 {
+    if s == 0 { return 0 }
+    __mem.load_i64(s, HS_MAX_HEADER)
+}
+
+pub fn grace_http_max_body_bytes_get(s: i64) -> i64 {
+    if s == 0 { return 16777216 }
+    let b = __mem.load_i64(s, HS_MAX_BODY)
+    if b > 0 { return b }
+    16777216
+}
+
+pub fn grace_http_limits_flags(s: i64) -> i64 {
+    if s == 0 { return 0 }
+    __mem.load_i64(s, HS_LIMITS_FLAGS)
+}
+
+pub fn grace_http_limit_diag(s: i64, msg: str) {
+    http_limit_diag(s, msg)
 }
 
 fn http_read_timeout(s: i64) -> i64 {
@@ -2580,14 +2618,17 @@ fn http_request_from_parts(method: str, target: str, headers: str, body: Bytes, 
 pub fn grace_http_eval_raw(s: i64, method: str, target: str, headers: str, body: Bytes, remote: str) -> i64 {
     if s == 0 { return grace_http_resp_text(500, "Internal Server Error\n") }
     let max_header = __mem.load_i64(s, HS_MAX_HEADER)
-    if max_header > 0 && str.len(headers) > max_header {
+    let eff_hdr_bytes = str.len(method) + str.len(target) + str.len(headers) + 12
+    if max_header > 0 && eff_hdr_bytes > max_header {
         http_limit_diag(s, "max_header_bytes exceeded (HTTP/2)")
         return grace_http_resp_text(431, "Request Header Fields Too Large\n")
     }
     let max_body = __mem.load_i64(s, HS_MAX_BODY)
     let eff_max = if max_body > 0 { max_body } else { 16777216 }
     if body.len() > eff_max {
-        if max_body != 16777216 { http_limit_diag(s, "max_body_bytes exceeded (HTTP/2)") }
+        if (__mem.load_i64(s, HS_LIMITS_FLAGS) & 1) != 0 || max_body != 16777216 {
+            http_limit_diag(s, "max_body_bytes exceeded (HTTP/2)")
+        }
         return grace_http_resp_text(413, "Payload Too Large\n")
     }
     let req = http_request_from_parts(method, target, headers, body, remote)
@@ -2647,6 +2688,7 @@ fn http_h1_error_wire(status: i64, body: str, mut wire: Bytes) -> i64 {
 // that refuses to read cannot stall the accept loop indefinitely.
 const HTTP_REJECT_WRITE_BUDGET_MS: i64 = 250
 const HTTP_REJECT_DRAIN_BUDGET_MS: i64 = 50
+const HTTP_REJECT_DRAIN_MAX_BYTES: i64 = 4096
 
 fn http_h1_error_wire_fd(fd: i64, status: i64, body: str) {
     var wire = Bytes.with_capacity(256)
@@ -2662,24 +2704,23 @@ fn http_h1_error_wire_fd(fd: i64, status: i64, body: str) {
         let left = HTTP_REJECT_WRITE_BUDGET_MS - (os_monotonic_ns() - start) / 1000000
         if left <= 0 || os_net_poll(fd, NET_WRITABLE, left) <= 0 { break }
     }
-    // Winsock `closesocket` sends an abortive RST if unread request bytes are
-    // queued on the socket (or arrive right after close), which can erase an
-    // already transmitted 503 before the client reads it. On Windows `accept`
-    // can return before the peer's request data reaches our receive queue, so
-    // a single nonblocking `recv` is not enough: wait for readability within
-    // the bounded budget, then drain until no unread bytes remain before
-    // half-closing the write side with a graceful FIN.
+    // Half-close our write side first (FIN) so the client observes EOF after
+    // reading the 503 and closes cleanly. Then drain any unread inbound request
+    // bytes (capped at 4 KiB / 50 ms) until peer FIN (`n == 0`) so Winsock
+    // `closesocket()` never emits an abortive TCP RST that discards the 503.
+    let _ = net_fd_shutdown(fd, SHUT_WR)
     let drain_start = os_monotonic_ns()
     let sink = __mem.stack_alloc(256)
-    while true {
+    var drained: i64 = 0
+    while drained < HTTP_REJECT_DRAIN_MAX_BYTES {
+        let n = os_net_recv(fd, sink, 256, 0, 0)
+        if n > 0 { drained += n; continue }
+        if n != NET_WOULD_BLOCK { break }
         let left = HTTP_REJECT_DRAIN_BUDGET_MS - (os_monotonic_ns() - drain_start) / 1000000
         if left <= 0 { break }
         let ready = os_net_poll(fd, NET_READABLE, left)
         if ready <= 0 || (ready & NET_ERROR) != 0 { break }
-        let n = os_net_recv(fd, sink, 256, 0, 0)
-        if n <= 0 { break }
     }
-    let _ = net_fd_shutdown(fd, SHUT_WR)
 }
 
 // The Connection field is a comma-separated token list. Close takes
@@ -2758,7 +2799,9 @@ fn http_eval_wire(s: i64, mut rx: Bytes, remote: str, mut wire: Bytes, fd: i64, 
     let eff_max = if max_body > 0 { max_body } else { 16777216 }
     if framing > eff_max {
         grace_http_req_free_raw(req)
-        if max_body != 16777216 { http_limit_diag(s, "max_body_bytes exceeded") }
+        if (__mem.load_i64(s, HS_LIMITS_FLAGS) & 1) != 0 || max_body != 16777216 {
+            http_limit_diag(s, "max_body_bytes exceeded")
+        }
         return http_h1_error_wire(413, "Payload Too Large\n", mut wire)
     }
     // This server accepts fixed-length request bodies only.
@@ -2836,7 +2879,9 @@ const HW_ENTRY: i64 = 32 // inline GraceClosure {fn, env}
 const HW_HEAD: i64 = 48
 const HW_TAIL: i64 = 56
 const HW_GENERATION: i64 = 64
-const HW_SIZE: i64 = 72
+const HW_REQ_HEAD: i64 = 72
+const HW_REQ_TAIL: i64 = 80
+const HW_SIZE: i64 = 88
 
 const HC_FD: i64 = 0
 const HC_PREV: i64 = 8
@@ -2850,10 +2895,15 @@ const HC_TOKEN: i64 = 96
 const HC_ADDR: i64 = 104 // sockaddr_in or sockaddr_in6
 const HC_START: i64 = 136 // absolute deadline for the current in-flight request
 const HC_COUNTED: i64 = 144 // 1 while this client owns an active connection slot
-const HC_SIZE: i64 = 152
+const HC_REQ_PREV: i64 = 152 // intrusive queue ordered strictly by HC_START
+const HC_REQ_NEXT: i64 = 160
+const HC_REQ_QUEUED: i64 = 168 // 1 while linked into HW_REQ_HEAD..HW_REQ_TAIL
+const HC_SIZE: i64 = 176
 
 // Clients are ordered by deadline, so reaping stale peers never scans the
-// client table.
+// client table. Idle deadlines live in HW_HEAD..HW_TAIL and active request
+// deadlines live in HW_REQ_HEAD..HW_REQ_TAIL so an active keep-alive peer at
+// HW_HEAD can never shield an expired slowloris peer behind it.
 fn http_unlink(w: i64, c: i64) {
     let prev = __mem.load_i64(c, HC_PREV)
     let next = __mem.load_i64(c, HC_NEXT)
@@ -2873,6 +2923,31 @@ fn http_enqueue(w: i64, c: i64, now: i64) {
     __mem.store_i64(w, HW_TAIL, c)
 }
 
+fn http_req_unlink(w: i64, c: i64) {
+    if __mem.load_i64(c, HC_REQ_QUEUED) == 0 { return }
+    let prev = __mem.load_i64(c, HC_REQ_PREV)
+    let next = __mem.load_i64(c, HC_REQ_NEXT)
+    if prev == 0 { __mem.store_i64(w, HW_REQ_HEAD, next) }
+    else { __mem.store_i64(prev, HC_REQ_NEXT, next) }
+    if next == 0 { __mem.store_i64(w, HW_REQ_TAIL, prev) }
+    else { __mem.store_i64(next, HC_REQ_PREV, prev) }
+    __mem.store_i64(c, HC_REQ_PREV, 0)
+    __mem.store_i64(c, HC_REQ_NEXT, 0)
+    __mem.store_i64(c, HC_REQ_QUEUED, 0)
+}
+
+fn http_req_enqueue(w: i64, c: i64, deadline: i64) {
+    http_req_unlink(w, c)
+    let tail = __mem.load_i64(w, HW_REQ_TAIL)
+    __mem.store_i64(c, HC_REQ_PREV, tail)
+    __mem.store_i64(c, HC_REQ_NEXT, 0)
+    __mem.store_i64(c, HC_REQ_QUEUED, 1)
+    __mem.store_i64(c, HC_START, deadline)
+    if tail == 0 { __mem.store_i64(w, HW_REQ_HEAD, c) }
+    else { __mem.store_i64(tail, HC_REQ_NEXT, c) }
+    __mem.store_i64(w, HW_REQ_TAIL, c)
+}
+
 // A socket can be a sparse 64-bit handle. Allocate dense slots and put a
 // generation in each event token to reject late events after slot reuse.
 // Slot zero holds the free-list head. Free slots store the negated next
@@ -2883,11 +2958,15 @@ fn http_release_client(w: i64, c: i64, mut clients: Vec[i64], close_fd: bool) {
     clients[slot] = 0 - clients[0]
     clients[0] = slot
     http_unlink(w, c)
+    http_req_unlink(w, c)
     if __mem.load_i64(c, HC_COUNTED) != 0 {
         grace_http_conn_release(__mem.load_i64(w, HW_SERVER))
     }
     if close_fd {
         let _ = grace_evloop_del(__mem.load_i64(w, HW_LOOP), fd)
+        if __mem.load_i64(c, HC_CLOSE) != 0 {
+            let _ = net_fd_shutdown(fd, SHUT_WR)
+        }
         grace_net_fd_close(fd)
     }
     grace_free(__mem.load_i64(c, HC_RX))
@@ -2950,15 +3029,31 @@ fn http_pump(w: i64, c: i64, mut rx: Bytes, mut wire: Bytes) -> i64 {
             if n == NET_WOULD_BLOCK { return NET_READABLE }
             if n <= 0 { return 0 }
             let rd_lim = __mem.load_i64(s, HS_READ_TIMEOUT)
-            if rd_lim > 0 && __mem.load_i64(c, HC_START) == 0 {
-                __mem.store_i64(c, HC_START, rt_monotonic_ms() + rd_lim)
+            if rd_lim > 0 {
+                let now_ms = rt_monotonic_ms()
+                let cur_start = __mem.load_i64(c, HC_START)
+                if cur_start == 0 {
+                    http_req_enqueue(w, c, now_ms + rd_lim)
+                } else if now_ms >= cur_start {
+                    http_limit_diag(s, "read_timeout_ms exceeded (incomplete request)")
+                    return 0
+                }
             }
         }
         let rc = http_eval_wire(s, mut rx, remote, mut wire, fd, el)
         if rc == -2 { __mem.store_i64(c, HC_COUNTED, 0); return -1 }
         if rc < 0 { return 0 }
         if rc == 2 { __mem.store_i64(c, HC_CLOSE, 1) }
-        if rc > 0 && rx.len() == 0 { __mem.store_i64(c, HC_START, 0) }
+        if rc > 0 {
+            let rd_lim = __mem.load_i64(s, HS_READ_TIMEOUT)
+            if rx.len() == 0 {
+                http_req_unlink(w, c)
+                __mem.store_i64(c, HC_START, 0)
+            } else if rd_lim > 0 {
+                // Pipelined request already buffered: start a fresh per-request deadline.
+                http_req_enqueue(w, c, rt_monotonic_ms() + rd_lim)
+            }
+        }
         need_read = rc == 0 || rx.len() == 0
     }
     0
@@ -2983,7 +3078,10 @@ fn http_accept_ready(w: i64, mut clients: Vec[i64], now: i64) {
         i += 1
         if !http_conn_reserve(s, max_conn) {
             http_limit_diag(s, "max_connections exceeded")
-            http_h1_error_wire_fd(fd, 503, "Service Unavailable: connection limit reached\n")
+            // Never write plaintext HTTP/1.1 bytes onto a TLS listener socket.
+            if __mem.load_i64(s, HS_TLS) == 0 {
+                http_h1_error_wire_fd(fd, 503, "Service Unavailable: connection limit reached\n")
+            }
             grace_net_fd_close(fd)
             continue
         }
@@ -3023,7 +3121,27 @@ fn http_worker_loop(w: i64) -> i64 {
     var rx = Bytes.new()
     var wire = Bytes.new()
     while __atomic.load(s + HS_STOP) == 0 {
-        let n = grace_evloop_poll(el, mut tokens, mut events, 256, 1000)
+        let rd_lim = __mem.load_i64(s, HS_READ_TIMEOUT)
+        var poll_ms: i64 = 1000
+        if rd_lim > 0 {
+            let half = rd_lim / 2
+            let cap = if half < 10 { 10 } else { half }
+            if cap < poll_ms { poll_ms = cap }
+        }
+        let poll_now = rt_monotonic_ms()
+        let h_idle = __mem.load_i64(w, HW_HEAD)
+        if h_idle != 0 {
+            var rem = __mem.load_i64(h_idle, HC_EXPIRES) - poll_now
+            if rem < 1 { rem = 1 }
+            if rem < poll_ms { poll_ms = rem }
+        }
+        let h_req = __mem.load_i64(w, HW_REQ_HEAD)
+        if h_req != 0 {
+            var rem = __mem.load_i64(h_req, HC_START) - poll_now
+            if rem < 1 { rem = 1 }
+            if rem < poll_ms { poll_ms = rem }
+        }
+        let n = grace_evloop_poll(el, mut tokens, mut events, 256, poll_ms)
         let now = rt_monotonic_ms()
         for i in 0..n {
             let token = tokens[i]
@@ -3053,19 +3171,22 @@ fn http_worker_loop(w: i64) -> i64 {
             http_reset_buf(mut rx)
             http_reset_buf(mut wire)
         }
-        let rd_lim = __mem.load_i64(s, HS_READ_TIMEOUT)
+        let reap_now = rt_monotonic_ms()
+        // 1. Reap expired in-flight requests independently of idle queue order.
+        while __mem.load_i64(w, HW_REQ_HEAD) != 0 {
+            let c = __mem.load_i64(w, HW_REQ_HEAD)
+            if __mem.load_i64(c, HC_START) > reap_now { break }
+            if rd_lim > 0 {
+                http_limit_diag(s, "read_timeout_ms exceeded (incomplete request)")
+            }
+            http_release_client(w, c, mut clients, true)
+        }
+        // 2. Reap expired idle connections.
         while __mem.load_i64(w, HW_HEAD) != 0 {
             let c = __mem.load_i64(w, HW_HEAD)
-            let started = __mem.load_i64(c, HC_START)
-            let idle_expired = __mem.load_i64(c, HC_EXPIRES) <= now
-            let request_expired = started > 0 && started <= now
-            if !idle_expired && !request_expired { break }
+            if __mem.load_i64(c, HC_EXPIRES) > reap_now { break }
             if rd_lim > 0 {
-                http_limit_diag(s, if request_expired {
-                    "read_timeout_ms exceeded (incomplete request)"
-                } else {
-                    "read_timeout_ms exceeded (idle connection)"
-                })
+                http_limit_diag(s, "read_timeout_ms exceeded (idle connection)")
             }
             http_release_client(w, c, mut clients, true)
         }

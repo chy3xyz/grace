@@ -1529,6 +1529,7 @@ pub struct TlsStream {
     pub rx_ct: Bytes,
     pub rx_inner: Bytes,
     pub nonce_buf: Bytes,
+    pub read_deadline_ms: i64,
 }
 
 fn tls_stream_empty(take sock: TcpStream, err: str) -> TlsStream {
@@ -1561,16 +1562,29 @@ fn tls_stream_empty(take sock: TcpStream, err: str) -> TlsStream {
         rx_ct: Bytes.with_capacity(1040),
         rx_inner: Bytes.with_capacity(1024),
         nonce_buf: Bytes.with_capacity(16),
+        read_deadline_ms: 0,
     }
 }
 
 fn tls_read_exact_wire(mut st: TlsStream, need: i64) -> bool {
     while st.rx_wire.len() < need {
+        if st.read_deadline_ms > 0 {
+            let rem = st.read_deadline_ms - time.ns_to_millis(time.now_ns())
+            if rem <= 0 {
+                st.err = "tls_read_timeout"
+                st.eof = true
+                return false
+            }
+            st.sock.set_timeout_ms(rem)
+        }
         let want = need - st.rx_wire.len()
         var ask = want
         if ask < 4096 { ask = 4096 }
         let n = st.sock.read_into(mut st.rx_wire, ask)
         if n <= 0 {
+            if st.read_deadline_ms > 0 && time.ns_to_millis(time.now_ns()) >= st.read_deadline_ms {
+                st.err = "tls_read_timeout"
+            }
             st.eof = true
             return false
         }
@@ -2883,6 +2897,7 @@ fn tls_stream_acquire_fd(fd: i64) -> TlsStream {
         st.rx_app.clear()
         st.hs_buf.clear()
         st.tx_wire.clear()
+        st.read_deadline_ms = 0
         return st
     }
     tls_stream_empty(TcpStream.from_fd(fd), "")
@@ -2920,6 +2935,7 @@ impl TlsStream {
             rx_ct: Bytes.new(),
             rx_inner: Bytes.new(),
             nonce_buf: Bytes.new(),
+            read_deadline_ms: 0,
         }
     }
 
@@ -2969,11 +2985,25 @@ impl TlsStream {
 
     /// High-speed server accept over raw socket `fd`, reusing thread-local recycled `TlsStream` buffers.
     pub fn accept_fd(fd: i64, cfg: TlsServerConfig) -> TlsStream {
+        TlsStream.accept_fd_timeout(fd, cfg, 0)
+    }
+
+    /// Server accept over raw socket `fd` with a total monotonic handshake deadline in milliseconds (`0` = no deadline).
+    pub fn accept_fd_timeout(fd: i64, cfg: TlsServerConfig, timeout_ms: i64) -> TlsStream {
         var st = tls_stream_acquire_fd(fd)
+        if timeout_ms > 0 {
+            st.read_deadline_ms = time.ns_to_millis(time.now_ns()) + timeout_ms
+        }
         if !tls_server_handshake(mut st, cfg) {
             st.sock.close()
         }
+        st.read_deadline_ms = 0
         st
+    }
+
+    /// Sets an absolute monotonic read deadline in milliseconds (`0` clears the deadline).
+    pub fn set_read_deadline_ms(mut self, deadline_ms: i64) {
+        self.read_deadline_ms = deadline_ms
     }
 
     pub fn is_valid(self) -> bool { self.ok && self.sock.is_valid() }
@@ -2993,6 +3023,11 @@ impl TlsStream {
             if self.eof { return 0 }
             let direct_ok = buf.len() == 0
             while self.rx_app.len() == 0 {
+                if self.read_deadline_ms > 0 && time.ns_to_millis(time.now_ns()) >= self.read_deadline_ms {
+                    self.err = "tls_read_timeout"
+                    self.eof = true
+                    return -1
+                }
                 if direct_ok {
                     let rt = tls_read_record(mut self, mut buf)
                     if rt == 0 { return 0 }
@@ -3082,6 +3117,7 @@ impl TlsStream {
         }
         self.ok = false
         self.eof = true
+        self.read_deadline_ms = 0
         self.sock.close()
         __rt.bytes_drop_buf(self.r_secret)
         __rt.bytes_drop_buf(self.r_key)
@@ -3112,6 +3148,7 @@ impl TlsStream {
         }
         self.ok = false
         self.eof = true
+        self.read_deadline_ms = 0
         self.sock.close()
         if __rt.tls_cache_put(self) == 0 {
             __rt.bytes_drop_buf(self.r_secret)
