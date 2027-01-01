@@ -1829,6 +1829,7 @@ fn ml_is_std_handle_decl(nid: i64, sym: i64) -> bool {
 }
 
 fn ml_type_node_to_mty(mut ml: MlCtx, ty: i64) -> i64 {
+    let ty = ml_unwrap_type_alias(mut ml, ty)
     if ty < 0 { return MT_VOID }
     let k: i64 = g_n_kind[ty]
     if k == NK_TY_UNIT || k == NK_TY_NEVER { return MT_VOID }
@@ -3425,6 +3426,7 @@ fn ml_velem_from_name_in_sym(mut ml: MlCtx, full_sym: i64, last_sym: i64, mid: i
 }
 
 fn ml_velem_from_type_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
+    let ty = ml_unwrap_type_alias(mut ml, ty)
     if ty < 0 { return 0 }
     let k: i64 = g_n_kind[ty]
     if k == NK_TY_REF { return ml_velem_from_type_in(mut ml, g_n_i1[ty], mid) }
@@ -3464,6 +3466,7 @@ fn ml_velem_from_ctor_recv(mut ml: MlCtx, recv: i64) -> i64 {
 }
 
 pub fn ml_infer_type_node_kind(mut ml: MlCtx, ty: i64) -> i64 {
+    let ty = ml_unwrap_type_alias(mut ml, ty)
     if ty < 0 { return LK_SCALAR }
     let k: i64 = g_n_kind[ty]
     if k == NK_TY_REF { return ml_infer_type_node_kind(mut ml, g_n_i1[ty]) }
@@ -3656,6 +3659,7 @@ fn ml_resolve_type_enum_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
 }
 
 fn ml_resolve_type_tag_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
+    let ty = ml_unwrap_type_alias(mut ml, ty)
     let st = ml_resolve_type_struct_in(mut ml, ty, mid)
     if st > 0 { return st }
     let en = ml_resolve_type_enum_in(mut ml, ty, mid)

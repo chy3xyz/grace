@@ -386,7 +386,7 @@ Grace upgrades the verifier to a **Fast Relational Octagon / Difference-Bound Ma
 
 > **v0.5.5 Status (Pillar 5):**
 > - **Implemented:** Octagon/DBM bounds and div-by-zero elision, `requires`, `ensures` (with implicit `result` binding, e.g. `ensures result > 0`), `check cond else ...`, and inline refined types **`{ v: T | pred }`** (see [docs/verification.md](docs/verification.md)).
-> - **P1 prototype (container refinement length lower bounds):** `{ v: Vec[T] | v.len() > 0 }` propagates a length lower bound through bound-value substitution in `.len()` receiver expressions; statically empty constructors are rejected at `grace check` with `refinement_violated`, while unknown lengths stay conservative. Runtime MIR lowering of container length predicates is not yet supported.
+> - **P1 prototype (container refinement length lower bounds):** `{ v: Vec[T] | v.len() > 0 }` propagates a length lower bound through bound-value substitution in `.len()` receiver expressions; statically empty constructors are rejected at `grace check` with `refinement_violated`, while unknown lengths stay conservative. Named refined container aliases now unwrap in MIR kind/type inference so length predicates also lower and trap at runtime.
 > - **3-valued hybrid enforcement (intentional v0.5.5 model):** Statically proved violations are compile errors (`precondition_violated`, `postcondition_violated`, `refinement_violated`); proved valid checks are elided; statically **unknown** cases fail closed to runtime traps (`precondition_failed`, `refinement_failed`) instead of rejecting all dynamic values at compile time.
 > - **Proposed (post-v0.5):** `type Percent = u8 where self <= 100` alias syntax and `requires`/`ensures` contracts on `trait` and `effect` methods.
 
