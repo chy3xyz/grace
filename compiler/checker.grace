@@ -11,6 +11,7 @@ use std.io
 use std.sys
 use compiler.par.*
 use compiler.ast.*
+use compiler.mono.{mono_origin_tmpl_ro}
 use compiler.view_dsl.*
 
 // ---------------------------------------------------------------------------
@@ -95,6 +96,7 @@ const REQ_UNKNOWN: i64  = 0
 const REQ_PROVED: i64   = 1
 static mut g_chk_mod_std_str: i64 = -2
 static mut g_chk_mod_std_ui: i64 = -1
+static mut g_chk_mod_std_collections: i64 = -2
 
 // Additional checker-specific well-known SymIds (cached once per process)
 static mut g_chk_syms_inited: i64 = 0
@@ -152,37 +154,55 @@ pub fn chk_set_pkg_ffi_policy(policy: i64, trusted_libs: StrVec) {
     }
 }
 
-/// Enforces manifest `hash: .Secure` by rejecting unkeyed default hash-map/set
+/// Enforces manifest `hash: .Secure` by rejecting unkeyed std.collections hash-map/set
 /// constructors in user modules (stdlib internals remain exempt).
 pub fn chk_set_pkg_hash_policy(policy: i64) {
     g_chk_pkg_hash_sec = policy == 1
 }
 
-static mut g_chk_hash_flagged: Vec[i64] = 0
-
-fn chk_hash_policy_flag(e: i64) {
-    if !g_chk_pkg_hash_sec || g_n_kind[e] != NK_METHOD_CALL { return }
-    if e >= 0 && e < g_n_mod.len() && g_mod_is_std[g_n_mod[e]] != 0 { return }
-    var i: i64 = 0
-    while i < g_chk_hash_flagged.len() {
-        if g_chk_hash_flagged[i] == e { return }
-        i += 1
-    }
-    g_chk_hash_flagged.push(e)
-    let m = sym_str(g_n_sym0[e])
-    if str.eq(m, "new") || str.eq(m, "with_capacity") || str.eq(m, "zeroed") {
-        let recv = g_n_i0[e]
-        if recv >= 0 && g_n_kind[recv] == NK_PATH {
-            let tn = sym_str(g_n_sym0[recv])
-            if str.eq(tn, "HashMap") || str.eq(tn, "HashSet") || str.eq(tn, "Map") || str.eq(tn, "Set") {
-                diag_error(
-                    "insecure_hash_default",
-                    str.concat("package.grace sets `hash: .Secure`, but `", str.concat(tn, str.concat(".", str.concat(m, "()` uses an unkeyed hash")))),
-                    g_n_start[e], g_n_end[e],
-                    "use `SecureMap` / `SecureSet` for HashDoS-resistant keyed hashing, or set `hash: .Fast` for trusted data"
-                )
+/// Thread-safe, O(1) check invoked on each `NK_METHOD_CALL` under `hash: .Secure`.
+/// Resolves direct imports, aliased imports, type aliases, module-qualified calls,
+/// and monomorphized generic instantiations (`Map[K, V]`, `Set[T]`, `IndexMap[K, V]`,
+/// `IndexSet[T]`) against `std.collections` without flagging user-defined structs.
+fn chk_check_secure_hash_ctor(mut c: ChkCtx, e: i64, recv: i64, msym: i64) {
+    if !g_chk_pkg_hash_sec || g_chk_mod_std_collections < 0 { return }
+    if chk_is_std_mod(c.cur_mod) { return }
+    if msym != SYM_NEW && msym != SYM_WITH_CAPACITY && !str.eq(c_sym_str(c, msym), "zeroed") { return }
+    if recv < 0 { return }
+    var snode: i64 = -1
+    let rk: i64 = g_n_kind[recv]
+    if rk == NK_PATH {
+        let rsym: i64 = g_n_sym0[recv]
+        if loc_find_sym(mut c, rsym) < 0 {
+            snode = chk_resolve_struct_node(mut c, rsym)
+        }
+    } else if rk == NK_FIELD_ACCESS {
+        let rbase: i64 = g_n_i0[recv]
+        if rbase >= 0 && g_n_kind[rbase] == NK_PATH && loc_find_sym(mut c, g_n_sym0[rbase]) < 0 {
+            let tmod = mod_resolve_alias_sym(c.cur_mod, g_n_sym0[rbase])
+            if tmod >= 0 {
+                let mem = c_resolve_member_sym(mut c, tmod, g_n_sym0[recv])
+                if mem >= 0 && g_n_kind[mem] == NK_STRUCT { snode = mem }
             }
         }
+    }
+    if snode < 0 { return }
+    let orig = mono_origin_tmpl_ro(g_n_sym0[snode])
+    let base_node = if orig >= 0 && g_n_kind[orig] == NK_STRUCT { orig } else { snode }
+    if g_n_mod[base_node] != g_chk_mod_std_collections { return }
+    let tname = c_sym_str(c, g_n_sym0[base_node])
+    if str.eq(tname, "HashMap") || str.eq(tname, "HashSet") ||
+       str.eq(tname, "StrMap") || str.eq(tname, "Dict") ||
+       str.eq(tname, "Map") || str.eq(tname, "Set") ||
+       str.eq(tname, "IndexMap") || str.eq(tname, "IndexSet")
+    {
+        let m = c_sym_str(c, msym)
+        c_diag_error(mut c,
+            "insecure_hash_default",
+            str.concat("package.grace sets `hash: .Secure`, but `std.collections.", str.concat(tname, str.concat(".", str.concat(m, "()` uses an unkeyed hash")))),
+            g_n_start[e], g_n_end[e],
+            "use `std.collections.SecureMap` (keyed SipHash-1-3, `i64 -> i64`) or `std.collections_ext.BTreeMap`/`BTreeSet` for HashDoS-resistant maps/sets, or set `hash: .Fast` for trusted data"
+        )
     }
 }
 
@@ -898,12 +918,12 @@ fn chk_init() {
     g_refine_checked.clear()
     g_chk_f64_vecs.clear()
     g_chk_vec_elems.clear()
-    if g_chk_hash_flagged != 0 { g_chk_hash_flagged.clear() }
     g_chk_ran = 1
     g_chk_has_alias = 0
     g_chk_fn_count = 0
     g_chk_mod_std_str = g_mod_by_key.get_or("std.str", -2)
     g_chk_mod_std_ui = g_mod_by_key.get_or("std.ui", -1)
+    g_chk_mod_std_collections = g_mod_by_key.get_or("std.collections", -2)
     if g_chk_inited == 1 {
         g_eff_map.clear()
         g_ctl_ops.clear()
@@ -921,7 +941,6 @@ fn chk_init() {
         g_enum_has_payload.clear()
         return
     }
-    g_chk_hash_flagged = Vec[i64].new()
     g_eff_map      = HashMap.with_capacity(32)
     g_ctl_ops      = HashSet.with_capacity(16)
     g_global_mut   = HashMap.with_capacity(256)
@@ -6798,7 +6817,6 @@ fn check_expr(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
 }
 
 fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
-    if e >= 0 { chk_hash_policy_flag(e) }
     c.last_tn = 0
     c.last_tnode = 0
     c.last_tup = 0
@@ -7755,6 +7773,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let recv: i64 = g_n_i0[e]
         let msym: i64 = g_n_sym0[e]
         let nargs = ast_clen(e)
+        chk_check_secure_hash_ctor(mut c, e, recv, msym)
 
         // First-class typed `@server fn` RPC call
         if msym == SYM_RPC || msym == SYM_RPC_WITH_STATUS {

@@ -4526,28 +4526,40 @@ fn fast_std_hash64_sym(canon_sym: i64, src: str) -> str {
 fn resolve_local_module_ex(use_path: str, entry_dir: str) -> PkgModRes with fs.Read {
     // 1. Check `package.grace` dependencies (`use dep` / `use dep.submod`) and project `src/`
     let pkg_res = pkg_resolve_module_ex(use_path, entry_dir)
+    if str.len(pkg_res.err) > 0 { return pkg_res }
     if str.len(pkg_res.path) > 0 { return pkg_res }
 
     // 2. Fallback to direct relative filesystem paths
     let rel_slashes = str.replace_all(use_path, ".", "/")
     let cand1 = str.concat(rel_slashes, ".grace")
-    if fs.exists(cand1) { return PkgModRes { path: cand1, dep_alias: "", pkg_root: pkg_res.pkg_root } }
+    if fs.exists(cand1) { return PkgModRes { path: cand1, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
     let cand1_mod = fs.path_join(rel_slashes, "mod.grace")
-    if fs.exists(cand1_mod) { return PkgModRes { path: cand1_mod, dep_alias: "", pkg_root: pkg_res.pkg_root } }
+    if fs.exists(cand1_mod) { return PkgModRes { path: cand1_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
     if str.len(entry_dir) > 0 {
         let cand2 = fs.path_join(entry_dir, cand1)
-        if fs.exists(cand2) { return PkgModRes { path: cand2, dep_alias: "", pkg_root: pkg_res.pkg_root } }
+        if fs.exists(cand2) { return PkgModRes { path: cand2, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
         let cand2_mod = fs.path_join(entry_dir, cand1_mod)
-        if fs.exists(cand2_mod) { return PkgModRes { path: cand2_mod, dep_alias: "", pkg_root: pkg_res.pkg_root } }
+        if fs.exists(cand2_mod) { return PkgModRes { path: cand2_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
         let parent = fs.path_parent(entry_dir)
         if str.len(parent) > 0 {
             let cand3 = fs.path_join(parent, cand1)
-            if fs.exists(cand3) { return PkgModRes { path: cand3, dep_alias: "", pkg_root: pkg_res.pkg_root } }
+            if fs.exists(cand3) { return PkgModRes { path: cand3, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
             let cand3_mod = fs.path_join(parent, cand1_mod)
-            if fs.exists(cand3_mod) { return PkgModRes { path: cand3_mod, dep_alias: "", pkg_root: pkg_res.pkg_root } }
+            if fs.exists(cand3_mod) { return PkgModRes { path: cand3_mod, dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" } }
         }
     }
-    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_res.pkg_root }
+    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_res.pkg_root, err: "" }
+}
+
+fn parser_emit_manifest_err_once(err_msg: str) {
+    var i: i64 = 0
+    while i < g_diag_msg.len() {
+        if str.eq(g_diag_code.get(i), "manifest_parse") && str.eq(g_diag_msg.get(i), err_msg) {
+            return
+        }
+        i += 1
+    }
+    diag_error("manifest_parse", err_msg, 0, 0, "fix package.grace syntax or schema")
 }
 
 fn link_norm_slashes(p: str) -> str {
@@ -4690,6 +4702,10 @@ fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i
         src = embedded_std_source(rest)
     } else {
         let lres = resolve_local_module_ex(mod_path, entry_dir)
+        if str.len(lres.err) > 0 {
+            parser_emit_manifest_err_once(lres.err)
+            return -1
+        }
         fpath = lres.path
         if str.len(fpath) == 0 { return -1 }
         let oc = link_classify_origin(parent_mid, lres, mod_path)
@@ -5114,6 +5130,10 @@ fn discover_module_dfs_from(request: str, entry_dir: str, parent_mid: i64, mut d
         src = embedded_std_source(rest)
     } else {
         let lres = resolve_local_module_ex(mod_path, entry_dir)
+        if str.len(lres.err) > 0 {
+            parser_emit_manifest_err_once(lres.err)
+            return -1
+        }
         fpath = lres.path
         if str.len(fpath) == 0 { return -1 }
         let oc = link_classify_origin(parent_mid, lres, mod_path)

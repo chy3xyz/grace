@@ -85,3 +85,69 @@ test "runtime traps report source file and line" {
     assert str.contains(ovf_err, "grace trap [overflow]"), ovf_err
     assert str.contains(ovf_err, "ovf.grace:2"), ovf_err
 }
+
+fn is_valid_utf8(s: str) -> bool {
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n {
+        let b0 = str.byte_at(s, i)
+        if b0 < 0x80 {
+            i += 1
+        } else if (b0 & 0xE0) == 0xC0 {
+            if i + 1 >= n { return false }
+            let b1 = str.byte_at(s, i + 1)
+            if (b1 & 0xC0) != 0x80 { return false }
+            if b0 < 0xC2 { return false }
+            i += 2
+        } else if (b0 & 0xF0) == 0xE0 {
+            if i + 2 >= n { return false }
+            let b1 = str.byte_at(s, i + 1)
+            let b2 = str.byte_at(s, i + 2)
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
+            i += 3
+        } else if (b0 & 0xF8) == 0xF0 {
+            if i + 3 >= n { return false }
+            let b1 = str.byte_at(s, i + 1)
+            let b2 = str.byte_at(s, i + 2)
+            let b3 = str.byte_at(s, i + 3)
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+test "trap snippets handle no trailing newline, deep indentation, and multi-byte UTF-8 truncation" {
+    let dir = fs.path_join(sys.temp_dir(), "grace_trap_edge_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(dir) }
+    let _ = fs.mkdir_all(dir)
+    let gbin = grace_bin()
+
+    // 1. Single-line file WITHOUT trailing newline: exact snippet, zero stray bytes / no OOB
+    let single_line = "fn main() -> i64 { assert 1 == 2; 0 }"
+    let r_nonl = run_src(gbin, dir, "nonl.grace", single_line)
+    assert r_nonl.exit_code == 101, r_nonl.stderr
+    assert str.contains(r_nonl.stderr, "nonl.grace:1 | fn main() -> i64 { assert 1 == 2; 0 })"), r_nonl.stderr
+
+    // 2. Deeply indented line (>120 leading spaces) still produces the offending snippet
+    var indent = StringBuilder.with_capacity(180)
+    indent.push_str("fn main() -> i64 {\n")
+    var sp: i64 = 0
+    while sp < 140 { indent.push_byte(32); sp += 1 }
+    indent.push_str("assert 3 == 4\n    0\n}\n")
+    let r_ind = run_src(gbin, dir, "indented.grace", indent.finish())
+    assert r_ind.exit_code == 101, r_ind.stderr
+    assert str.contains(r_ind.stderr, "indented.grace:2 | assert 3 == 4)"), r_ind.stderr
+
+    // 3. >100-byte line containing multi-byte UTF-8 chars truncates cleanly on a UTF-8 boundary
+    let utf8_src = "fn main() -> i64 {\n" +
+        "    assert 1 == 2, \"€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€\"\n" +
+        "    0\n" +
+        "}\n"
+    let r_utf8 = run_src(gbin, dir, "utf8.grace", utf8_src)
+    assert r_utf8.exit_code == 101, r_utf8.stderr
+    assert str.contains(r_utf8.stderr, "utf8.grace:2 | assert 1 == 2, "), r_utf8.stderr
+    assert is_valid_utf8(r_utf8.stderr), "trap diagnostic stderr contained invalid UTF-8 bytes"
+}

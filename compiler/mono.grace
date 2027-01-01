@@ -1581,6 +1581,13 @@ fn mono_ty_is_must(ty: i64, cur_mod: i64, depth: i64) -> bool {
     false
 }
 
+/// Read-only lookup from a monomorphized struct/enum `SymId` to its original
+/// generic template AST node ID (or `-1` if not monomorphized). Safe under `par_run`.
+pub fn mono_origin_tmpl_ro(csym: i64) -> i64 {
+    if g_m_inited == 0 || csym <= 0 { return -1 }
+    g_m_origin_tmpl.get_or(csym, -1)
+}
+
 fn mono_record_origin(csym: i64, tmpl_id: i64, cargs: Vec) {
     let st = g_m_origin_args.len()
     var i: i64 = 0

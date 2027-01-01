@@ -17,26 +17,25 @@ use compiler.build_pipe.*
 use compiler.native.*
 use compiler.pkg.*
 
-fn fl_apply_pkg_policy(path: str) with fs.Read {
-    let pkg_root = pkg_find_root(path)
+fn fl_apply_pkg_ast(ast: PkgAst) {
     var caps = StrVec.new()
     var tcaps = StrVec.new()
-    chk_set_pkg_caps(pkg_read_caps(pkg_root, mut caps, mut tcaps), caps, tcaps)
+    chk_set_pkg_caps(pkg_ast_read_caps(ast, mut caps, mut tcaps), caps, tcaps)
     var flibs = StrVec.new()
-    chk_set_pkg_ffi_policy(pkg_read_ffi_policy(pkg_root, mut flibs), flibs)
+    chk_set_pkg_ffi_policy(pkg_ast_read_ffi_policy(ast, mut flibs), flibs)
     var dal = StrVec.new()
     var dcaps = StrVec.new()
     var dffis = StrVec.new()
     var dflibs = StrVec.new()
-    pkg_read_dep_grants(pkg_root, mut dal, mut dcaps, mut dffis, mut dflibs)
+    pkg_ast_read_dep_grants(ast, mut dal, mut dcaps, mut dffis, mut dflibs)
     chk_set_pkg_dep_grants(dal, dcaps, dffis, dflibs)
     var gvias = StrVec.new()
     var gcaps = StrVec.new()
     var gffis = StrVec.new()
     var gflibs = StrVec.new()
-    pkg_read_grants(pkg_root, mut gvias, mut gcaps, mut gffis, mut gflibs)
+    pkg_ast_read_grants(ast, mut gvias, mut gcaps, mut gffis, mut gflibs)
     chk_set_pkg_grants(gvias, gcaps, gffis, gflibs)
-    chk_set_pkg_hash_policy(pkg_read_hash_policy(pkg_root))
+    chk_set_pkg_hash_policy(pkg_ast_read_hash_policy(ast))
 }
 
 // ---------------------------------------------------------------------------
@@ -111,6 +110,12 @@ pub fn cmd_lint(path: str, fix: bool) -> i64 with fs.Read + fs.Write {
         io.eprintln(str.concat("error: cannot read ", path))
         return 1
     }
+    let pkg_root = pkg_find_root(path)
+    let pkg_ast = pkg_ast_load(pkg_root)
+    if !pkg_ast.ok {
+        io.eprintln(pkg_ast_format_error(pkg_root, pkg_ast))
+        return 1
+    }
     var src = fs.read_text(path)
     if fix {
         var fixed = str.replace_all(src, " == true", "")
@@ -127,7 +132,7 @@ pub fn cmd_lint(path: str, fix: bool) -> i64 with fs.Read + fs.Write {
     let _ = mono_module(mod_node)
     expand_comptime_for_post_mono(mod_node)
     effects_lower_module(mod_node)
-    fl_apply_pkg_policy(path)
+    fl_apply_pkg_ast(pkg_ast)
     let errs = check_module(mod_node)
 
     var warns: i64 = 0
@@ -182,13 +187,24 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
     println(str.concat("Grace Capability Audit: ", path))
     let ws_root = pkg_find_workspace_root(path)
     if str.len(ws_root) > 0 {
+        let wpath = fs.path_join(ws_root, "workspace.grace")
+        let wast = pkg_ast_parse_kind(fs.read_text(wpath), "Workspace")
+        if !wast.ok {
+            io.eprintln(pkg_ast_format_path_error(wpath, wast))
+            return 1
+        }
         println(str.concat("  [WORKSPACE] ", ws_root))
     }
     let pkg_root = pkg_find_root(path)
     if str.len(pkg_root) > 0 {
+        let pkg_ast = pkg_ast_load(pkg_root)
+        if !pkg_ast.ok {
+            io.eprintln(pkg_ast_format_error(pkg_root, pkg_ast))
+            return 1
+        }
         var pcaps = StrVec.new()
         var ptcaps = StrVec.new()
-        let enf = pkg_read_caps(pkg_root, mut pcaps, mut ptcaps)
+        let enf = pkg_ast_read_caps(pkg_ast, mut pcaps, mut ptcaps)
         if enf {
             var csb = StringBuilder.with_capacity(64)
             var ci: i64 = 0
@@ -200,7 +216,7 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
             println(str.concat("  [MANIFEST] caps: [", str.concat(csb.finish(), "]")))
         }
         var tlibs = StrVec.new()
-        let fpol = pkg_read_ffi_policy(pkg_root, mut tlibs)
+        let fpol = pkg_ast_read_ffi_policy(pkg_ast, mut tlibs)
         if fpol == FFI_POL_DENY { println("  [MANIFEST] ffi: .Deny") }
         else if fpol == FFI_POL_SANDBOX_WASM { println("  [MANIFEST] ffi: .SandboxWasm") }
         else if fpol == FFI_POL_TRUSTED_NATIVE {
@@ -217,7 +233,7 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
         var dcaps = StrVec.new()
         var dffis = StrVec.new()
         var dflibs = StrVec.new()
-        pkg_read_dep_grants(pkg_root, mut dal, mut dcaps, mut dffis, mut dflibs)
+        pkg_ast_read_dep_grants(pkg_ast, mut dal, mut dcaps, mut dffis, mut dflibs)
         var di: i64 = 0
         while di < dal.len() {
             let cap_s = dcaps.get(di)
@@ -233,7 +249,7 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
         var gcaps = StrVec.new()
         var gffis = StrVec.new()
         var gflibs = StrVec.new()
-        pkg_read_grants(pkg_root, mut gvias, mut gcaps, mut gffis, mut gflibs)
+        pkg_ast_read_grants(pkg_ast, mut gvias, mut gcaps, mut gffis, mut gflibs)
         var gi: i64 = 0
         while gi < gvias.len() {
             let gf = gffis.get(gi)
@@ -243,14 +259,14 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
             println(str.concat("  [GRANT] via=", str.concat(gvias.get(gi), str.concat(" caps=[", str.concat(gcaps.get(gi), str.concat("] ffi=", gf_fmt))))))
             gi += 1
         }
-        let apol = pkg_read_arith_policy(pkg_root)
+        let apol = pkg_ast_read_arith_policy(pkg_ast)
         if apol == PKG_ARITH_TRAP { println("  [MANIFEST] arith: .Trap") }
         else if apol == PKG_ARITH_WRAP { println("  [MANIFEST] arith: .Wrap") }
-        let hpol = pkg_read_hash_policy(pkg_root)
+        let hpol = pkg_ast_read_hash_policy(pkg_ast)
         if hpol == PKG_HASH_SECURE { println("  [MANIFEST] hash: .Secure") }
         else if hpol == PKG_HASH_FAST { println("  [MANIFEST] hash: .Fast") }
         if strict_prod {
-            let gaps = pkg_prod_gaps(pkg_root)
+            let gaps = pkg_ast_prod_gaps(pkg_root, pkg_ast)
             var pi: i64 = 0
             while pi < gaps.len() {
                 io.eprintln(str.concat("error[strict_prod]: missing production guardrail: ", gaps.get(pi)))
@@ -262,6 +278,16 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
         io.eprintln("error[strict_prod]: no package.grace found for production audit")
         return 1
     }
+    var m_err = false
+    var mi_d: i64 = 0
+    while mi_d < g_diag_code.len() {
+        if str.eq(g_diag_code.get(mi_d), "manifest_parse") {
+            io.eprintln(g_diag_msg.get(mi_d))
+            m_err = true
+        }
+        mi_d += 1
+    }
+    if m_err { return 1 }
     let n = ast_clen(mod_node)
     var i: i64 = 0
     while i < n {
@@ -949,7 +975,26 @@ fn lsp_publish_diags(uri: str, src: str) with fs.Read {
     let _ = mono_module(m)
     expand_comptime_for_post_mono(m)
     effects_lower_module(m)
-    fl_apply_pkg_policy(path)
+    let pkg_root = pkg_find_root(path)
+    let pkg_ast = pkg_ast_load(pkg_root)
+    if !pkg_ast.ok {
+        let merr = pkg_ast_format_error(pkg_root, pkg_ast)
+        var already = false
+        var di_m: i64 = 0
+        while di_m < g_diag_msg.len() {
+            if str.eq(g_diag_code.get(di_m), "manifest_parse") && str.eq(g_diag_msg.get(di_m), merr) {
+                already = true
+                break
+            }
+            di_m += 1
+        }
+        if !already {
+            diag_error("manifest_parse", merr, 0, 0, "fix package.grace syntax or schema")
+        }
+        fl_apply_pkg_ast(pkg_ast_parse_kind("Package {}", "Package"))
+    } else {
+        fl_apply_pkg_ast(pkg_ast)
+    }
     let _ = check_module(m)
     var sb = StringBuilder.with_capacity(256)
     sb.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")

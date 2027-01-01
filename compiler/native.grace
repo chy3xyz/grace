@@ -31,7 +31,11 @@ use compiler.pe_linker.*
 use compiler.arm64_pe.*
 use compiler.mir_wasm.*
 use compiler.native_cache.*
-use compiler.pkg.{pkg_find_root, pkg_read_libs, pkg_read_caps, pkg_read_ffi_policy, pkg_read_dep_grants, pkg_read_grants, pkg_read_hash_policy}
+use compiler.pkg.{
+    PkgAst, pkg_find_root, pkg_ast_load, pkg_ast_format_error,
+    pkg_ast_read_libs, pkg_ast_read_caps, pkg_ast_read_ffi_policy,
+    pkg_ast_read_dep_grants, pkg_ast_read_grants, pkg_ast_read_hash_policy
+}
 
 static mut g_native_link_libs: StrVec = 0
 static mut g_native_link_libs_init: i64 = 0
@@ -59,24 +63,21 @@ pub fn native_add_link_lib(lib: str) {
     g_native_link_libs.push(lib)
 }
 
-fn native_collect_link_libs(path: str) -> StrVec with fs.Read {
+fn native_collect_link_libs(path: str, pkg_ast: PkgAst) -> StrVec {
     var out = StrVec.new()
     if !str.eq(path, "<repl>") {
-        let root = pkg_find_root(fs.path_parent(path))
-        if str.len(root) > 0 {
-            let plibs = pkg_read_libs(root)
-            var pi: i64 = 0
-            while pi < plibs.len() {
-                let lib = plibs.get(pi)
-                var dup = false
-                var j: i64 = 0
-                while j < out.len() {
-                    if str.eq(out.get(j), lib) { dup = true; break }
-                    j += 1
-                }
-                if !dup { out.push(lib) }
-                pi += 1
+        let plibs = pkg_ast_read_libs(pkg_ast)
+        var pi: i64 = 0
+        while pi < plibs.len() {
+            let lib = plibs.get(pi)
+            var dup = false
+            var j: i64 = 0
+            while j < out.len() {
+                if str.eq(out.get(j), lib) { dup = true; break }
+                j += 1
             }
+            if !dup { out.push(lib) }
+            pi += 1
         }
     }
     if g_native_link_libs_init != 0 {
@@ -220,7 +221,13 @@ pub fn native_compile_ex(
     let prof = sys.has_env("GRACE_PROFILE")
     let t_start = if prof { time.now_ns() } else { 0 }
     g_native_last_server_fns = 0
-    let extra_libs = native_collect_link_libs(path)
+    let pkg_root_c = if !str.eq(path, "<repl>") { pkg_find_root(path) } else { "" }
+    let pkg_ast = pkg_ast_load(pkg_root_c)
+    if !pkg_ast.ok {
+        io.eprintln(pkg_ast_format_error(pkg_root_c, pkg_ast))
+        return false
+    }
+    let extra_libs = native_collect_link_libs(path, pkg_ast)
     native_cache_set_link_libs(native_libs_cache_key(path, extra_libs, target, triple))
     let cache_triple = if emit_shared { str.concat(triple, "-shared") } else { triple }
     if !emit_mir && !supercompile && !str.eq(path, "<repl>") {
@@ -268,27 +275,26 @@ pub fn native_compile_ex(
     let t_eff0 = if prof { time.now_ns() } else { 0 }
     effects_lower_module(root)
     let t_chk0 = if prof { time.now_ns() } else { 0 }
-    let pkg_root_c = pkg_find_root(path)
     var pkg_caps = StrVec.new()
     var pkg_tcaps = StrVec.new()
-    let pkg_enforced = pkg_read_caps(pkg_root_c, mut pkg_caps, mut pkg_tcaps)
+    let pkg_enforced = pkg_ast_read_caps(pkg_ast, mut pkg_caps, mut pkg_tcaps)
     chk_set_pkg_caps(pkg_enforced, pkg_caps, pkg_tcaps)
     var pkg_ffi_libs = StrVec.new()
-    let pkg_ffi_pol = pkg_read_ffi_policy(pkg_root_c, mut pkg_ffi_libs)
+    let pkg_ffi_pol = pkg_ast_read_ffi_policy(pkg_ast, mut pkg_ffi_libs)
     chk_set_pkg_ffi_policy(pkg_ffi_pol, pkg_ffi_libs)
     var dep_aliases = StrVec.new()
     var dep_caps = StrVec.new()
     var dep_ffis = StrVec.new()
     var dep_ffi_libs = StrVec.new()
-    pkg_read_dep_grants(pkg_root_c, mut dep_aliases, mut dep_caps, mut dep_ffis, mut dep_ffi_libs)
+    pkg_ast_read_dep_grants(pkg_ast, mut dep_aliases, mut dep_caps, mut dep_ffis, mut dep_ffi_libs)
     chk_set_pkg_dep_grants(dep_aliases, dep_caps, dep_ffis, dep_ffi_libs)
     var grant_vias = StrVec.new()
     var grant_caps = StrVec.new()
     var grant_ffis = StrVec.new()
     var grant_ffi_libs = StrVec.new()
-    pkg_read_grants(pkg_root_c, mut grant_vias, mut grant_caps, mut grant_ffis, mut grant_ffi_libs)
+    pkg_ast_read_grants(pkg_ast, mut grant_vias, mut grant_caps, mut grant_ffis, mut grant_ffi_libs)
     chk_set_pkg_grants(grant_vias, grant_caps, grant_ffis, grant_ffi_libs)
-    chk_set_pkg_hash_policy(pkg_read_hash_policy(pkg_root_c))
+    chk_set_pkg_hash_policy(pkg_ast_read_hash_policy(pkg_ast))
     let errs = if mono_errs > 0 { diag_error_count() } else { check_module(root) }
     let t_chk1 = if prof { time.now_ns() } else { 0 }
     let rendered = diag_render_all(src, path)

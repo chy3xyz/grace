@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -204,6 +205,45 @@ def main():
     else:
         raise RuntimeError("no diagnostics published for invalid source")
     print("ok: invalid source published diagnostics")
+
+    # Malformed package.grace must publish a manifest_parse diagnostic on EVERY
+    # edit (never suppressed forever in a long-lived LSP), and clear once fixed.
+    with tempfile.TemporaryDirectory(prefix="grace_lsp_pkg_") as td:
+        td_p = Path(td)
+        (td_p / "src").mkdir()
+        pkg_file = td_p / "package.grace"
+        src_file = td_p / "src" / "main.grace"
+        pkg_file.write_text('Package {\n    name: "app"\n    arith: .Bogus\n}\n')
+        src_text = "fn main() -> i64 { 0 }\n"
+        src_file.write_text(src_text)
+        pkg_uri = src_file.as_uri()
+        for ver in (1, 2):
+            method = "textDocument/didOpen" if ver == 1 else "textDocument/didChange"
+            if ver == 1:
+                params = {"textDocument": {"uri": pkg_uri, "languageId": "grace", "version": ver, "text": src_text}}
+            else:
+                params = {"textDocument": {"uri": pkg_uri, "version": ver}, "contentChanges": [{"text": src_text}]}
+            send({"jsonrpc": "2.0", "method": method, "params": params})
+            for msg in messages:
+                if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == pkg_uri:
+                    diags = msg["params"]["diagnostics"]
+                    assert any("manifest_parse" in d.get("message", "") for d in diags), (
+                        f"expected manifest_parse on ver={ver}, got: {diags}"
+                    )
+                    break
+            else:
+                raise RuntimeError(f"no diagnostics published for invalid manifest ver={ver}")
+        pkg_file.write_text('Package {\n    name: "app"\n    arith: .Trap\n}\n')
+        send({"jsonrpc": "2.0", "method": "textDocument/didChange",
+              "params": {"textDocument": {"uri": pkg_uri, "version": 3},
+                         "contentChanges": [{"text": src_text}]}})
+        for msg in messages:
+            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == pkg_uri:
+                assert msg["params"]["diagnostics"] == [], f"manifest_parse did not clear: {msg}"
+                break
+        else:
+            raise RuntimeError("no diagnostics published after fixing manifest")
+    print("ok: invalid manifest published manifest_parse repeatedly and cleared when fixed")
 
     send({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
     assert next_response(2).get("result") is None, "unexpected shutdown result"

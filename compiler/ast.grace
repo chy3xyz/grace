@@ -2617,7 +2617,7 @@ pub fn ast_format_loc_ro(raw_st: i64) -> str {
 }
 
 /// Returns `file:line | <source line>` for read-only parallel lowering.
-/// The snippet is bounded so trap diagnostics stay short and deterministic.
+/// The snippet is bounded so trap diagnostics stay short, valid UTF-8, and deterministic.
 pub fn ast_format_loc_ctx_ro(raw_st: i64) -> str {
     let loc = ast_format_loc_ro(raw_st)
     let si = source_for_offset(raw_st)
@@ -2626,26 +2626,62 @@ pub fn ast_format_loc_ctx_ro(raw_st: i64) -> str {
     if g_src_line_base[si] < 0 { return loc }
     let line = line_for_offset(g_line_offsets, g_src_line_base[si], g_src_line_count[si], local_off)
     let b = g_src_line_base[si]
-    let ls = g_line_offsets[b + line]
+    var ls = g_line_offsets[b + line]
     let le = g_line_offsets[b + line + 1]
     let soff = g_src_slab_off[si]
     var snippet = ""
     if soff >= 0 {
-        var sb = StringBuilder.with_capacity(128)
-        var p = ls
-        var cnt: i64 = 0
-        while p < le && cnt < 120 {
-            sb.push_byte(g_src_slab[soff + p])
-            p += 1
-            cnt += 1
+        let slen = g_src_slab_len[si]
+        var end = if le < slen { le } else { slen }
+        if ls < 0 { ls = 0 }
+        if end < ls { end = ls }
+        while end > ls {
+            let ch = g_src_slab[soff + end - 1]
+            if ch == 10 || ch == 13 || ch == 32 || ch == 9 { end -= 1 } else { break }
         }
-        snippet = str.trim(sb.finish())
+        while ls < end {
+            let ch = g_src_slab[soff + ls]
+            if ch == 32 || ch == 9 { ls += 1 } else { break }
+        }
+        if ls < end {
+            var cap_end = if end - ls > 100 { ls + 100 } else { end }
+            if cap_end < end {
+                while cap_end > ls && (g_src_slab[soff + cap_end] & 0xC0) == 0x80 {
+                    cap_end -= 1
+                }
+            }
+            var sb = StringBuilder.with_capacity(cap_end - ls)
+            var p = ls
+            while p < cap_end {
+                sb.push_byte(g_src_slab[soff + p])
+                p += 1
+            }
+            snippet = sb.finish()
+        }
     } else {
         let text = g_src_text.get(si)
-        let end = if le < str.len(text) { le } else { str.len(text) }
-        snippet = str.trim(str.slice(text, ls, end))
+        let tlen = str.len(text)
+        var end = if le < tlen { le } else { tlen }
+        if ls < 0 { ls = 0 }
+        if end < ls { end = ls }
+        while end > ls {
+            let ch = str.byte_at(text, end - 1)
+            if ch == 10 || ch == 13 || ch == 32 || ch == 9 { end -= 1 } else { break }
+        }
+        while ls < end {
+            let ch = str.byte_at(text, ls)
+            if ch == 32 || ch == 9 { ls += 1 } else { break }
+        }
+        if ls < end {
+            var cap_end = if end - ls > 100 { ls + 100 } else { end }
+            if cap_end < end {
+                while cap_end > ls && (str.byte_at(text, cap_end) & 0xC0) == 0x80 {
+                    cap_end -= 1
+                }
+            }
+            snippet = str.slice(text, ls, cap_end)
+        }
     }
-    if str.len(snippet) > 100 { snippet = str.slice(snippet, 0, 100) }
     if str.len(snippet) == 0 { return loc }
     str.concat(loc, str.concat(" | ", snippet))
 }
