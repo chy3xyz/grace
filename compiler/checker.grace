@@ -650,6 +650,7 @@ struct ChkCtx {
     in_sync_lock: i64,
     chk_race_mode: i64,
     chk_race_lock: i64,
+    in_multi_thread: i64,
     cur_self_split: i64,
     in_use_close: i64,
     closure_loc_base: i64,
@@ -787,6 +788,7 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         in_sync_lock: 0,
         chk_race_mode: 0,
         chk_race_lock: 0,
+        in_multi_thread: 0,
         cur_self_split: 0,
         in_use_close: 0,
         closure_loc_base: 0,
@@ -3427,6 +3429,24 @@ fn chk_sym_in_vec(v: Vec[i64], sym: i64) -> bool {
     false
 }
 
+fn chk_is_sync_wrapper_tname(c: ChkCtx, tn: i64) -> bool {
+    if tn <= 0 { return false }
+    let s = c_sym_str(c, tn)
+    if str.contains(s, "__Mutex") || str.contains(s, "__RwLock") ||
+        str.contains(s, "__Shared") || str.contains(s, "__Channel") ||
+        str.contains(s, "__AtomicI64") || str.contains(s, "__AtomicBool") ||
+        str.contains(s, "__Condvar") || str.contains(s, "__Barrier") ||
+        str.contains(s, "__Once") || str.contains(s, "__Semaphore")
+    {
+        return true
+    }
+    str.starts_with(s, "Mutex") || str.starts_with(s, "RwLock") ||
+        str.starts_with(s, "AtomicI64") || str.starts_with(s, "AtomicBool") ||
+        str.starts_with(s, "Shared") || str.starts_with(s, "Channel") ||
+        str.starts_with(s, "Condvar") || str.starts_with(s, "Barrier") ||
+        str.starts_with(s, "Once") || str.starts_with(s, "Semaphore")
+}
+
 fn chk_scan_send_node(mut c: ChkCtx, node: i64, is_move: bool, mut bound: Vec[i64], mut reported: Vec[i64]) {
     if node < 0 { return }
     let k: i64 = g_n_kind[node]
@@ -3438,17 +3458,36 @@ fn chk_scan_send_node(mut c: ChkCtx, node: i64, is_move: bool, mut bound: Vec[i6
         // unsynchronized shared static mut across real OS threads is a data race.
         // Deterministic task.scope/task.deterministic remains single-threaded.
         if c.chk_race_mode != 0 {
-            let gsym = c_resolve_local_sym(mut c, c.cur_mod, sym)
-            if gsym >= 0 && c.chk_race_lock == 0 {
-                let gm = g_global_mut.get_or((c.res_mod << 32) | (c.res_sym & 0xFFFFFFFF), 0)
-                if gm == 2 {
-                    reported.push(sym)
-                    c_diag_error(mut c,
-                        "static_mut_data_race",
-                        str.concat("mutable static `", str.concat(c_sym_str(c, sym), "` is shared across a detached thread without synchronization")),
-                        g_n_start[node], g_n_end[node],
-                        "use std.sync.Shared[Mutex[T]] / AtomicI64, or guard the access with with_lock / read / write"
-                    )
+            if c.chk_race_lock == 0 {
+                let gsym = c_resolve_local_sym(mut c, c.cur_mod, sym)
+                if gsym >= 0 {
+                    let gm = g_global_mut.get_or((c.res_mod << 32) | (c.res_sym & 0xFFFFFFFF), 0)
+                    if gm == 2 {
+                        reported.push(sym)
+                        c_diag_error(mut c,
+                            "static_mut_data_race",
+                            str.concat("mutable static `", str.concat(c_sym_str(c, sym), "` is shared across a detached thread without synchronization")),
+                            g_n_start[node], g_n_end[node],
+                            "use std.sync.Shared[Mutex[T]] / AtomicI64, or guard the access with with_lock / read / write"
+                        )
+                    }
+                }
+                if c.chk_race_mode >= 2 {
+                    // Under `with task.multi_thread()`, `TaskScope.spawn` runs
+                    // child tasks on real OS threads; borrowed outer `var`
+                    // bindings are a data race unless lock-guarded. Deterministic
+                    // `task.deterministic` never reaches this mode.
+                    let li = loc_find_sym(mut c, sym)
+                    if li >= 0 && (c.loc_flags[li] & LF_MUT) != 0 &&
+                        !chk_is_sync_wrapper_tname(c, c.loc_tname[li]) {
+                        reported.push(sym)
+                        c_diag_error(mut c,
+                            "captured_mut_data_race",
+                            str.concat("mutable binding `", str.concat(c_sym_str(c, sym), "` is shared across multi-threaded child tasks without synchronization")),
+                            g_n_start[node], g_n_end[node],
+                            "wrap shared mutable state in std.sync.Mutex[T] / AtomicI64, or guard the access with with_lock / read / write"
+                        )
+                    }
                 }
             }
             return
@@ -8444,6 +8483,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     chk_check_send_closure(mut c, aval)
                     chk_check_send_closure_core(mut c, aval, 1)
                 }
+                var mn_base = mn_s
+                if str.starts_with(mn_base, "__mono_mth_") { mn_base = str.slice(mn_base, 11, str.len(mn_base)) }
+                let is_mt_scoped_spawn = !is_mod_call && r_tn > 0 &&
+                    str.eq(c_sym_str(c, r_tn), "TaskScope") && str.starts_with(mn_base, "spawn")
+                if is_mt_scoped_spawn && c.in_multi_thread > 0 {
+                    chk_check_send_closure_core(mut c, aval, 2)
+                }
             }
             let aty = check_expr(mut c, aval, false)
             let atn = c.last_tn
@@ -10361,6 +10407,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
     if k == NK_WITH {
         let nh = ast_clen(e)
         let mark = c.active_with_effs.len()
+        let saved_mt = c.in_multi_thread
         var is_arena_with = false
         var i: i64 = 0
         while i < nh {
@@ -10406,7 +10453,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         if !is_ro_sd { c.active_with_effs.push(CS_FS_WRITE) }
                     } else if rsym == SYM_TASK && (g_n_sym0[h] == SYM_DETERMINISTIC || g_n_sym0[h] == SYM_MULTI_THREAD) {
                         c.active_with_effs.push(SYM_TASK)
-                        if g_n_sym0[h] == SYM_DETERMINISTIC { c.active_with_effs.push(CS_CLOCK) }
+                        if g_n_sym0[h] == SYM_DETERMINISTIC {
+                            c.active_with_effs.push(CS_CLOCK)
+                            c.in_multi_thread = 0
+                        } else {
+                            c.in_multi_thread += 1
+                        }
                     } else {
                         c.active_with_effs.push(rsym)
                     }
@@ -10455,6 +10507,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if warena >= this_depth { warena = 0 }
         }
         c.active_with_effs.set_len(mark)
+        c.in_multi_thread = saved_mt
         c.last_tn = wtn
         c.last_tnode = wtnode
         c.last_tup = wtup

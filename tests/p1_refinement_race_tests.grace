@@ -99,3 +99,53 @@ test "integer refinement and contract checks remain intact" {
         "fn main() { let a: P = 3\n println(inc(a)) }\n")
     assert rc == 0
 }
+
+test "multi_thread TaskScope.spawn rejects captured mutable alias" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = check_snippet(base, "mt_bad",
+        "use std.task\n" +
+        "fn main() {\n" +
+        "  var out = Vec[i64].new()\n" +
+        "  let r = with task.multi_thread() {\n" +
+        "    task.scope[i64](|mut s| {\n" +
+        "      let t = s.spawn[i64](|| { out.push(1); out.len() })\n" +
+        "      t.join()\n" +
+        "    })\n" +
+        "  }\n" +
+        "  println(r)\n" +
+        "}\n")
+    assert rc != 0
+    assert sys.last_stderr().contains("captured_mut_data_race")
+}
+
+test "deterministic tasks and Mutex-guarded aliases are exempt" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc1 = check_snippet(base, "mt_det",
+        "use std.task\n" +
+        "fn main() {\n" +
+        "  var out = Vec[i64].new()\n" +
+        "  let r = with task.deterministic(7) {\n" +
+        "    task.scope[i64](|mut s| {\n" +
+        "      let t = s.spawn[i64](|| { out.push(1); out.len() })\n" +
+        "      t.join()\n" +
+        "    })\n" +
+        "  }\n" +
+        "  println(r)\n" +
+        "}\n")
+    assert rc1 == 0
+    let rc2 = check_snippet(base, "mt_lock",
+        "use std.task\nuse std.sync.{Mutex}\n" +
+        "fn main() {\n" +
+        "  var out = Mutex[Vec[i64]].new(Vec[i64].new())\n" +
+        "  let r = with task.multi_thread() {\n" +
+        "    task.scope[i64](|mut s| {\n" +
+        "      let t = s.spawn[i64](|| { out.with_lock(|mut v| { v.push(1); v.len() }) })\n" +
+        "      t.join()\n" +
+        "    })\n" +
+        "  }\n" +
+        "  println(r)\n" +
+        "}\n")
+    assert rc2 == 0
+}
