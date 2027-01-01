@@ -1,9 +1,10 @@
 // tests/tls_revocation_tests.grace — Explicit zero-default-cost TLS certificate revocation policy
 // and RFC 6960 OCSP response verification / TLS 1.3 status_request stapling.
 //
-// OCSP DER vectors below were generated with OpenSSL 4.1.1 `openssl ocsp` against a local
-// RFC 6960 index (ECDSA P-256 CA + delegated responder with id-kp-OCSPSigning EKU),
-// produced 2027-01-01 08:18:xx UTC, nextUpdate 2027-01-02 08:18:xx UTC.
+// OCSP DER vectors below were generated with OpenSSL 4.1.1 `openssl ocsp -ndays 25000` against a
+// local RFC 6960 index (ECDSA P-256 CA + delegated responder with id-kp-OCSPSigning EKU),
+// valid from 2027-01-01 through 2095-06-13 (certs valid through 2098) so CI stays portable
+// across Linux/macOS/Windows without requiring `openssl` at test runtime.
 
 use std.enc
 use std.crypto
@@ -12,183 +13,402 @@ use std.tls.{TlsConfig, TlsServerConfig, TlsStream, RevocationPolicy, OcspResult
 use std.net.{TcpListener}
 use std.thread
 
-const NOW: i64 = 1798791600         // 2027-01-01 08:20:00 UTC — inside vector validity window
-const LATER_NOW: i64 = 1798878000   // 2027-01-02 08:20:00 UTC — past nextUpdate
-const EARLIER_NOW: i64 = 1798791510 // 2027-01-01 08:18:30 UTC — after responder cert notBefore, before thisUpdate
+const NOW: i64 = 1798820185               // inside long-lived vector validity window (2027..2095)
+const LATER_NOW: i64 = 3958820185       // past OCSP nextUpdate (2095), still inside CA/resp validity (2098)
+const EARLIER_NOW: i64 = 1798820124   // after CA/resp notBefore, strictly before OCSP thisUpdate
+const CA_SHORT_EXPIRED: i64 = 1799020125  // past 1-day CA_SHORT notAfter, inside OCSP window
 
-// Self-signed ECDSA P-256 CA, CN=Grace OCSP Test CA (serial 01)
-const CA_B64 = "MIIBfzCCASagAwIBAgIUB8aC+yBw2f+HTjMPiLjwOPCncbAwCgYIKoZIzj0EAwIw" +
-    "HTEbMBkGA1UEAwwSR3JhY2UgT0NTUCBUZXN0IENBMCAXDTI3MDEwMTA4MTgyNloYDzIxMjYxMjA4MDgxODI2" +
-    "WjAdMRswGQYDVQQDDBJHcmFjZSBPQ1NQIFRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQlbNzt" +
-    "EleBLA3dDGB0YRGeZGFL9n0pDlWBswf1QbjI+JBSz8hl7Dw5t7CbnVBkVLgLcsk3FP3rJYMeo/+EB8CNo0Iw" +
-    "QDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQU3O7mAcrO5JWuAj4eSRJaS1NzN" +
-    "qgwCgYIKoZIzj0EAwIDRwAwRAIgbkEL58cdokt4MYnV78xJyJ+ZF5BEUCmia0d4fZdVfO0CIHWeeCwZSPrSw" +
-    "dr/7Qp6gwxxQLSbZr1CiSahgjD40wvl"
+// Self-signed ECDSA P-256 CA, CN=Grace OCSP Test CA (serial 01, valid 2027..2098)
+const CA_B64 = "MIIBbTCCAROgAwIBAgIBATAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJHcmFjZSBP" +
+    "Q1NQIFRlc3QgQ0EwIBcNMjcwMTAxMTYxNTIzWhgPMjA5ODAzMDkxNjE1MjNaMB0x" +
+    "GzAZBgNVBAMMEkdyYWNlIE9DU1AgVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49" +
+    "AwEHA0IABEiEM0eRO+etvPfLHtTw15SSs9c3XHn2NOFIv44SAk5bT6Cyk2gWWcbv" +
+    "dxTOYtOdU9Qylq7KLOku2k08D5+s6KWjQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYD" +
+    "VR0PAQH/BAQDAgEGMB0GA1UdDgQWBBQOQlyt2maSpddVbALmBrR6rxHxOjAKBggq" +
+    "hkjOPQQDAgNIADBFAiEAi/zglrh0E4zf1u5W70P6f/HXzhvPV3YiI0isavBv9CsC" +
+    "IChWTFy31O50TX8SFnN/A/gkbE2jTeeQmMFxnsraY7cM"
 
-// ECDSA P-256 server leaf, CN=localhost, SAN DNS:localhost, serial 1001 (issued by CA above)
-const LEAF_B64 = "MIIBcDCCARagAwIBAgICEAEwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2Ug" +
-    "T0NTUCBUZXN0IENBMCAXDTI3MDEwMTA4MTgyNloYDzIxMjYxMjA4MDgxODI2WjAUMRIwEAYDVQQDDAlsb2Nh" +
-    "bGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATrth8Djmb1YfLS+8dGGv2khRtSmEGFr15eDpKPXAWR" +
-    "PUCYGci1yH57pd6Po/7n4aY2kTnltmcGCtEvWlHocNkFo00wSzAJBgNVHRMEAjAAMB0GA1UdDgQWBBSF0GG4" +
-    "Fc0FRL0P/90mzpJMEgoO3jAfBgNVHSMEGDAWgBTc7uYBys7kla4CPh5JElpLU3M2qDAKBggqhkjOPQQDAgNI" +
-    "ADBFAiEA+k8eD8oXhvquM4PMC7Qul6b7IKxzGPjIMootHA0/tT8CIE4LqKYJ1P0I1V+kALEJxG0XCRb8PV8f" +
-    "AGh+zSfFXkKe"
+// Same CA key/subject with 1-day validity (expired at CA_SHORT_EXPIRED)
+const CA_SHORT_B64 = "MIIBajCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJHcmFjZSBP" +
+    "Q1NQIFRlc3QgQ0EwHhcNMjcwMTAxMTYxNTIzWhcNMjcwMTAyMTYxNTIzWjAdMRsw" +
+    "GQYDVQQDDBJHcmFjZSBPQ1NQIFRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMB" +
+    "BwNCAARIhDNHkTvnrbz3yx7U8NeUkrPXN1x59jThSL+OEgJOW0+gspNoFlnG73cU" +
+    "zmLTnVPUMpauyizpLtpNPA+frOilo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud" +
+    "DwEB/wQEAwIBBjAdBgNVHQ4EFgQUDkJcrdpmkqXXVWwC5ga0eq8R8TowCgYIKoZI" +
+    "zj0EAwIDRwAwRAIgDd/9CL3SXhEn7s+77a42uFTkOMZgjbmFuETKTKsmw5ACIDvZ" +
+    "egGZ8moFP3I2QXP0WR2PZkYOm9qir37uTnw4k4cW"
 
-// ECDSA P-256 leaf with serial 9999 (unknown status in local OCSP index), issued by CA above
-const LEAF_UNKNOWN_B64 = "MIIBRTCB7aADAgECAgMAmZkwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2Ug" +
-    "T0NTUCBUZXN0IENBMCAXDTI3MDEwMTA4MjM1M1oYDzIxMjYxMjA4MDgyMzUzWjAU" +
-    "MRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATr" +
-    "th8Djmb1YfLS+8dGGv2khRtSmEGFr15eDpKPXAWRPUCYGci1yH57pd6Po/7n4aY2" +
-    "kTnltmcGCtEvWlHocNkFoyMwITAJBgNVHRMEAjAAMBQGA1UdEQQNMAuCCWxvY2Fs" +
-    "aG9zdDAKBggqhkjOPQQDAgNHADBEAiAbgiK3mU3F0Me+QfEYURYDoy0qiUe/fGdE" +
-    "EdsmhxTC6QIgP6Ne1dDOcKSqtmOksTEkScnAjUw9OigufzILVYtDG84="
+// ECDSA P-256 server leaf, CN=localhost, SAN DNS:localhost, serial 1001 (issued by CA)
+const LEAF_B64 = "MIIBhzCCASygAwIBAgICEAEwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2Ug" +
+    "T0NTUCBUZXN0IENBMCAXDTI3MDEwMTE2MTUyM1oYDzIwOTgwMzA5MTYxNTIzWjAU" +
+    "MRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQc" +
+    "7x4y6IKv0OGZyU7AI7yHlvpJMP5qk8EGnFxs+EhH0a3GvRKR8kJHrudvgz0x3jpY" +
+    "okdf+FvlVciQEDaeMTSco2MwYTAJBgNVHRMEAjAAMBQGA1UdEQQNMAuCCWxvY2Fs" +
+    "aG9zdDAdBgNVHQ4EFgQUuoOUkaYJ+uXFg6kAHPsZ0JN+sCMwHwYDVR0jBBgwFoAU" +
+    "DkJcrdpmkqXXVWwC5ga0eq8R8TowCgYIKoZIzj0EAwIDSQAwRgIhALUZpxPPaWD6" +
+    "0VNc4xPkup7hGIrDCkHl4Ny08qISSwZGAiEAkqWLE/m7Tr3rtwHxsijNEWCqHIbS" +
+    "8fQ6pMZMoKIAIQY="
 
-const LEAF_KEY_B64 = "MHcCAQEEIO7sYydpFN4Zx/HoMa6xRsBZTODwtkWiuTjXq966TDdfoAoGCCqGSM49" +
-    "AwEHoUQDQgAE67YfA45m9WHy0vvHRhr9pIUbUphBha9eXg6Sj1wFkT1AmBnItch+e6Xej6P+5+GmNpE55bZ" +
-    "nBgrRL1pR6HDZBQ=="
+// ECDSA P-256 leaf with serial 9999 (unknown in OCSP index), issued by CA
+const LEAF_UNKNOWN_B64 = "MIIBhzCCAS2gAwIBAgIDAJmZMAoGCCqGSM49BAMCMB0xGzAZBgNVBAMMEkdyYWNl" +
+    "IE9DU1AgVGVzdCBDQTAgFw0yNzAxMDExNjE1MjNaGA8yMDk4MDMwOTE2MTUyM1ow" +
+    "FDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" +
+    "HO8eMuiCr9DhmclOwCO8h5b6STD+apPBBpxcbPhIR9Gtxr0SkfJCR67nb4M9Md46" +
+    "WKJHX/hb5VXIkBA2njE0nKNjMGEwCQYDVR0TBAIwADAUBgNVHREEDTALgglsb2Nh" +
+    "bGhvc3QwHQYDVR0OBBYEFLqDlJGmCfrlxYOpABz7GdCTfrAjMB8GA1UdIwQYMBaA" +
+    "FA5CXK3aZpKl11VsAuYGtHqvEfE6MAoGCCqGSM49BAMCA0gAMEUCIBk3xVw9ciFy" +
+    "+ADk8+EhxJ6qd1GgAWgrHUJCdq73+/I9AiEAgH2sFq5HdI5POJAEZsnEywIRazPv" +
+    "ET+MMVYpvVlegXM="
 
-// Delegated OCSP responder certificate, EKU=id-kp-OCSPSigning, serial 2002 (issued by CA above)
-const RESP_B64 = "MIIBkDCCATagAwIBAgICIAIwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2Ug" +
-    "T0NTUCBUZXN0IENBMCAXDTI3MDEwMTA4MTgyNloYDzIxMjYxMjA4MDgxODI2WjAfMR0wGwYDVQQDDBRHcmFj" +
-    "ZSBPQ1NQIFJlc3BvbmRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG4SHsGgpF7BYpf7b6UYB1IWe50F" +
-    "hI3RL+egskmJ51OPPsPySoeJ3ssI8LwxkFMabhT+6BYCNghl+a8EEEaF7r2jYjBgMAkGA1UdEwQCMAAwEwYD" +
-    "VR0lBAwwCgYIKwYBBQUHAwkwHQYDVR0OBBYEFGb2coT+4ztGzFRDCZprX4iruSSQMB8GA1UdIwQYMBaAFNzu" +
-    "5gHKzuSVrgI+HkkSWktTczaoMAoGCCqGSM49BAMCA0gAMEUCIEFkmv2tjCNcHXfrm2z2aQTlpwjCBTlA0chx2" +
-    "DPp0SRMAiEAx+YNsv2uAlNnrJri5MDM6JjXFIzehqvrKLvWr8BaeU0="
+// ECDSA P-256 leaf with serial 0x80 (+128, DER 02 02 00 80), issued by CA
+const LEAF_128_B64 = "MIIBhjCCASygAwIBAgICAIAwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2Ug" +
+    "T0NTUCBUZXN0IENBMCAXDTI3MDEwMTE2MTUyM1oYDzIwOTgwMzA5MTYxNTIzWjAU" +
+    "MRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQc" +
+    "7x4y6IKv0OGZyU7AI7yHlvpJMP5qk8EGnFxs+EhH0a3GvRKR8kJHrudvgz0x3jpY" +
+    "okdf+FvlVciQEDaeMTSco2MwYTAJBgNVHRMEAjAAMBQGA1UdEQQNMAuCCWxvY2Fs" +
+    "aG9zdDAdBgNVHQ4EFgQUuoOUkaYJ+uXFg6kAHPsZ0JN+sCMwHwYDVR0jBBgwFoAU" +
+    "DkJcrdpmkqXXVWwC5ga0eq8R8TowCgYIKoZIzj0EAwIDSAAwRQIgbHi9Upzv92Wc" +
+    "WiFzQ3Ikdy802WTMbGIauU5SLKPd2NwCIQCv9eL/My+YGW5ykPcyk/088a77TZ42" +
+    "Zuw2OW4PO8YCRg=="
+
+// SEC1 EC P-256 private key matching LEAF_B64 / LEAF_UNKNOWN_B64 / LEAF_128_B64
+const LEAF_KEY_B64 = "MHcCAQEEIKzMUGBE6iqzrBLWanyl5SBQyZ9HtzHacr7/VlOVCXkfoAoGCCqGSM49" +
+    "AwEHoUQDQgAEHO8eMuiCr9DhmclOwCO8h5b6STD+apPBBpxcbPhIR9Gtxr0SkfJC" +
+    "R67nb4M9Md46WKJHX/hb5VXIkBA2njE0nA=="
+
+// Delegated OCSP responder certificate, EKU=id-kp-OCSPSigning, serial 2002 (issued by CA)
+const RESP_B64 = "MIIBjzCCATagAwIBAgICIAIwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2Ug" +
+    "T0NTUCBUZXN0IENBMCAXDTI3MDEwMTE2MTUyM1oYDzIwOTgwMzA5MTYxNTIzWjAf" +
+    "MR0wGwYDVQQDDBRHcmFjZSBPQ1NQIFJlc3BvbmRlcjBZMBMGByqGSM49AgEGCCqG" +
+    "SM49AwEHA0IABHo0T7D2ie69V2icf+m1VE5P2bNdjnsw4MI4CrzFxISrriVK2ZVQ" +
+    "4snqtjtj3IuvnZ2Ix3O8eWgDFIjseCfSvW2jYjBgMAkGA1UdEwQCMAAwEwYDVR0l" +
+    "BAwwCgYIKwYBBQUHAwkwHQYDVR0OBBYEFHINP0h1ND1a/wj5RhAR7yPcgaiUMB8G" +
+    "A1UdIwQYMBaAFA5CXK3aZpKl11VsAuYGtHqvEfE6MAoGCCqGSM49BAMCA0cAMEQC" +
+    "ICp5fhV3VBmQjiEO5HFONKsaj2CKUyOKAdC9x3bNikOBAiAE6qEV4l2iASaujb+g" +
+    "qpPuoFnGPHeha+N9SMIM57pTMQ=="
 
 // RFC 6960 BasicOCSPResponse, delegated responder (byName), SHA-1 CertID, ECDSA-SHA256, good
-const OCSP_GOOD_B64 = "MIIC1AoBAKCCAs0wggLJBgkrBgEFBQcwAQEEggK6MIICtjCBwKEhMB8xHTAbBgNV" +
-    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTA4MTgzOVowZTBjMDswCQYFKw4DAhoFAAQU/RGP" +
-    "D8UtZOiCCbrpLpdnHoT+4rgEFNzu5gHKzuSVrgI+HkkSWktTczaoAgIQAYAAGA8yMDI3MDEwMTA4MTgzOVqg" +
-    "ERgPMjAyNzAxMDIwODE4MzlaoSMwITAfBgkrBgEFBQcwAQIEEgQQfEX4uO3QO8sfPTemlWlX4zAKBggqhkjO" +
-    "PQQDAgNJADBGAiEA83PDMyv4n+bhAthlOl8hClTcLbXwJBNVWHuBXO5PtO0CIQDnSxHZzA6wAJGCU796vhrp" +
-    "rW1B+UUQunGQk0j987uk8KCCAZgwggGUMIIBkDCCATagAwIBAgICIAIwCgYIKoZIzj0EAwIwHTEbMBkGA1UE" +
-    "AwwSR3JhY2UgT0NTUCBUZXN0IENBMCAXDTI3MDEwMTA4MTgyNloYDzIxMjYxMjA4MDgxODI2WjAfMR0wGwYD" +
-    "VQQDDBRHcmFjZSBPQ1NQIFJlc3BvbmRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG4SHsGgpF7BYpf7" +
-    "b6UYB1IWe50FhI3RL+egskmJ51OPPsPySoeJ3ssI8LwxkFMabhT+6BYCNghl+a8EEEaF7r2jYjBgMAkGA1Ud" +
-    "EwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwkwHQYDVR0OBBYEFGb2coT+4ztGzFRDCZprX4iruSSQMB8GA1Ud" +
-    "IwQYMBaAFNzu5gHKzuSVrgI+HkkSWktTczaoMAoGCCqGSM49BAMCA0gAMEUCIEFkmv2tjCNcHXfrm2z2aQTlp" +
-    "wjCBTlA0chx2DPp0SRMAiEAx+YNsv2uAlNnrJri5MDM6JjXFIzehqvrKLvWr8BaeU0="
+const OCSP_GOOD_B64 = "MIIC0goBAKCCAsswggLHBgkrBgEFBQcwAQEEggK4MIICtDCBwKEhMB8xHTAbBgNV" +
+    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTE2MTUyNVowZTBjMDsw" +
+    "CQYFKw4DAhoFAAQU/RGPD8UtZOiCCbrpLpdnHoT+4rgEFA5CXK3aZpKl11VsAuYG" +
+    "tHqvEfE6AgIQAYAAGA8yMDI3MDEwMTE2MTUyNVqgERgPMjA5NTA2MTMxNjE1MjVa" +
+    "oSMwITAfBgkrBgEFBQcwAQIEEgQQrQAAOIvKEcQSDeMWaPIy/zAKBggqhkjOPQQD" +
+    "AgNIADBFAiAOcO3B7X+YEUtvJ9reUfHu6nsmIBuBunS7Myemt3fE2wIhAPC9alu8" +
+    "EFgbMr7O3dBpprq13cvDZDwoNhFoUuuUTutNoIIBlzCCAZMwggGPMIIBNqADAgEC" +
+    "AgIgAjAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJHcmFjZSBPQ1NQIFRlc3QgQ0Ew" +
+    "IBcNMjcwMTAxMTYxNTIzWhgPMjA5ODAzMDkxNjE1MjNaMB8xHTAbBgNVBAMMFEdy" +
+    "YWNlIE9DU1AgUmVzcG9uZGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEejRP" +
+    "sPaJ7r1XaJx/6bVUTk/Zs12OezDgwjgKvMXEhKuuJUrZlVDiyeq2O2Pci6+dnYjH" +
+    "c7x5aAMUiOx4J9K9baNiMGAwCQYDVR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcD" +
+    "CTAdBgNVHQ4EFgQUcg0/SHU0PVr/CPlGEBHvI9yBqJQwHwYDVR0jBBgwFoAUDkJc" +
+    "rdpmkqXXVWwC5ga0eq8R8TowCgYIKoZIzj0EAwIDRwAwRAIgKnl+FXdUGZCOIQ7k" +
+    "cU40qxqPYIpTI4oB0L3Hds2KQ4ECIATqoRXiXaIBJq6Nv6Cqk+6gWcY8d6Fr431I" +
+    "wgznulMx"
 
 // RFC 6960 response signed directly by the issuing CA (no certs field), byName = CA, good
-const OCSP_GOOD_CA_B64 = "MIIBNAoBAKCCAS0wggEpBgkrBgEFBQcwAQEEggEaMIIBFjCBvqEfMB0xGzAZBgNV" +
-    "BAMMEkdyYWNlIE9DU1AgVGVzdCBDQRgPMjAyNzAxMDEwODE4MzlaMGUwYzA7MAkG" +
-    "BSsOAwIaBQAEFP0Rjw/FLWToggm66S6XZx6E/uK4BBTc7uYBys7kla4CPh5JElpL" +
-    "U3M2qAICEAGAABgPMjAyNzAxMDEwODE4MzlaoBEYDzIwMjcwMTAyMDgxODM5WqEj" +
-    "MCEwHwYJKwYBBQUHMAECBBIEEHxF+Ljt0DvLHz03ppVpV+MwCgYIKoZIzj0EAwID" +
-    "RwAwRAIgQluJp1mshIi09W060toRmqzpCW918aiOTB6czq/cUNACIG/rc+PLhGDU" +
-    "Oc+ma/fwmJ0S6cXz2iW53t/JcYU9oTu8"
+const OCSP_GOOD_CA_B64 = "MIIBNgoBAKCCAS8wggErBgkrBgEFBQcwAQEEggEcMIIBGDCBvqEfMB0xGzAZBgNV" +
+    "BAMMEkdyYWNlIE9DU1AgVGVzdCBDQRgPMjAyNzAxMDExNjE1MjVaMGUwYzA7MAkG" +
+    "BSsOAwIaBQAEFP0Rjw/FLWToggm66S6XZx6E/uK4BBQOQlyt2maSpddVbALmBrR6" +
+    "rxHxOgICEAGAABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1WqEj" +
+    "MCEwHwYJKwYBBQUHMAECBBIEEK0AADiLyhHEEg3jFmjyMv8wCgYIKoZIzj0EAwID" +
+    "SQAwRgIhANbk05RUyNK8JzNKBDG9eJsEgUH7iFVLux7hjBgeFFt5AiEAgmMxaAMD" +
+    "2KLCAEVlHC1sXqkRRsdv2heLnpgt72HuD5Y="
 
 // RFC 6960 response with byKey responderID (SHA-1 of responder subjectPublicKey), good
-const OCSP_GOOD_KEYID_B64 = "MIICyAoBAKCCAsEwggK9BgkrBgEFBQcwAQEEggKuMIICqjCBtaIWBBRm9nKE/uM7" +
-    "RsxUQwmaa1+Iq7kkkBgPMjAyNzAxMDEwODE4MzlaMGUwYzA7MAkGBSsOAwIaBQAE" +
-    "FP0Rjw/FLWToggm66S6XZx6E/uK4BBTc7uYBys7kla4CPh5JElpLU3M2qAICEAGA" +
-    "ABgPMjAyNzAxMDEwODE4MzlaoBEYDzIwMjcwMTAyMDgxODM5WqEjMCEwHwYJKwYB" +
-    "BQUHMAECBBIEEHxF+Ljt0DvLHz03ppVpV+MwCgYIKoZIzj0EAwIDSAAwRQIgbYu9" +
-    "v6gL5zDkfPZBUed9NABDfYQ/v4I9RzUwPI300w0CIQDUM9/KJq+bWJxS5BTxN+HY" +
-    "6hiBrZKF4ueU3xHujyayEKCCAZgwggGUMIIBkDCCATagAwIBAgICIAIwCgYIKoZI" +
-    "zj0EAwIwHTEbMBkGA1UEAwwSR3JhY2UgT0NTUCBUZXN0IENBMCAXDTI3MDEwMTA4" +
-    "MTgyNloYDzIxMjYxMjA4MDgxODI2WjAfMR0wGwYDVQQDDBRHcmFjZSBPQ1NQIFJl" +
-    "c3BvbmRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG4SHsGgpF7BYpf7b6UY" +
-    "B1IWe50FhI3RL+egskmJ51OPPsPySoeJ3ssI8LwxkFMabhT+6BYCNghl+a8EEEaF" +
-    "7r2jYjBgMAkGA1UdEwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwkwHQYDVR0OBBYE" +
-    "FGb2coT+4ztGzFRDCZprX4iruSSQMB8GA1UdIwQYMBaAFNzu5gHKzuSVrgI+HkkS" +
-    "WktTczaoMAoGCCqGSM49BAMCA0gAMEUCIEFkmv2tjCNcHXfrm2z2aQTlpwjCBTlA" +
-    "0chx2DPp0SRMAiEAx+YNsv2uAlNnrJri5MDM6JjXFIzehqvrKLvWr8BaeU0="
+const OCSP_GOOD_KEYID_B64 = "MIICxgoBAKCCAr8wggK7BgkrBgEFBQcwAQEEggKsMIICqDCBtaIWBBRyDT9IdTQ9" +
+    "Wv8I+UYQEe8j3IGolBgPMjAyNzAxMDExNjE1MjVaMGUwYzA7MAkGBSsOAwIaBQAE" +
+    "FP0Rjw/FLWToggm66S6XZx6E/uK4BBQOQlyt2maSpddVbALmBrR6rxHxOgICEAGA" +
+    "ABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1WqEjMCEwHwYJKwYB" +
+    "BQUHMAECBBIEEK0AADiLyhHEEg3jFmjyMv8wCgYIKoZIzj0EAwIDRwAwRAIgBiXb" +
+    "CHpVcUIwyGNPgRwnBnTuS8VsFjH0mV4/LYiOTGkCICHEU5JkCUYaDqHQn3rglkk9" +
+    "YdLBDBKOIPa6gNFtOSMNoIIBlzCCAZMwggGPMIIBNqADAgECAgIgAjAKBggqhkjO" +
+    "PQQDAjAdMRswGQYDVQQDDBJHcmFjZSBPQ1NQIFRlc3QgQ0EwIBcNMjcwMTAxMTYx" +
+    "NTIzWhgPMjA5ODAzMDkxNjE1MjNaMB8xHTAbBgNVBAMMFEdyYWNlIE9DU1AgUmVz" +
+    "cG9uZGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEejRPsPaJ7r1XaJx/6bVU" +
+    "Tk/Zs12OezDgwjgKvMXEhKuuJUrZlVDiyeq2O2Pci6+dnYjHc7x5aAMUiOx4J9K9" +
+    "baNiMGAwCQYDVR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcDCTAdBgNVHQ4EFgQU" +
+    "cg0/SHU0PVr/CPlGEBHvI9yBqJQwHwYDVR0jBBgwFoAUDkJcrdpmkqXXVWwC5ga0" +
+    "eq8R8TowCgYIKoZIzj0EAwIDRwAwRAIgKnl+FXdUGZCOIQ7kcU40qxqPYIpTI4oB" +
+    "0L3Hds2KQ4ECIATqoRXiXaIBJq6Nv6Cqk+6gWcY8d6Fr431IwgznulMx"
 
 // RFC 6960 response with SHA-256 CertID hash algorithm, good
-const OCSP_SHA256_B64 = "MIIC8QoBAKCCAuowggLmBgkrBgEFBQcwAQEEggLXMIIC0zCB3aEhMB8xHTAbBgNV" +
-    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTA4MTg1M1owgYEwfzBX" +
+const OCSP_SHA256_B64 = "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
-    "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"
+    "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"
 
 // RFC 6960 response with certStatus = revoked (reason keyCompromise)
-const OCSP_REVOKED_B64 = "MIIC5AoBAKCCAt0wggLZBgkrBgEFBQcwAQEEggLKMIICxjCB0aEhMB8xHTAbBgNV" +
-    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTA4MTg1NlowdjB0MDswCQYFKw4DAhoFAAQU/RGP" +
-    "D8UtZOiCCbrpLpdnHoT+4rgEFNzu5gHKzuSVrgI+HkkSWktTczaoAgIQAaERGA8yMDI3MDEwMTA4MDAwMFoY" +
-    "DzIwMjcwMTAxMDgxODU2WqARGA8yMDI3MDEwMjA4MTg1NlqhIzAhMB8GCSsGAQUFBzABAgQSBBB8Rfi47dA7" +
-    "yx89N6aVaVfjMAoGCCqGSM49BAMCA0gAMEUCIQDBI1mLlOB/sy/RxBhmTyE3Y+MELPx+ogm0dMGOoCSOHwIg" +
-    "a31sQ3gQKJBVZN22Hz4any1YmtXMUjUhqwE4GJw422OgggGYMIIBlDCCAZAwggE2oAMCAQICAiACMAoGCCqG" +
-    "SM49BAMCMB0xGzAZBgNVBAMMEkdyYWNlIE9DU1AgVGVzdCBDQTAgFw0yNzAxMDEwODE4MjZaGA8yMTI2MTIwO" +
-    "DA4MTgyNlowHzEdMBsGA1UEAwwUR3JhY2UgT0NTUCBSZXNwb25kZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBw" +
-    "NCAARuEh7BoKRewWKX+2+lGAdSFnudBYSN0S/noLJJiedTjz7D8kqHid7LCPC8MZBTGm4U/ugWAjYIZfmvBB" +
-    "BGhe69o2IwYDAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMJMB0GA1UdDgQWBBRm9nKE/uM7RsxUQwm" +
-    "aa1+Iq7kkkDAfBgNVHSMEGDAWgBTc7uYBys7kla4CPh5JElpLU3M2qDAKBggqhkjOPQQDAgNIADBFAiBBZJr9" +
-    "rYwjXB1365ts9mkE5acIwgU5QNHIcdgz6dEkTAIhAMfmDbL9rgJTZ6ya4uTAzOiY1xSM3oar6yi71q/AWnlN"
+const OCSP_REVOKED_B64 = "MIIC6AoBAKCCAuEwggLdBgkrBgEFBQcwAQEEggLOMIICyjCB1qEhMB8xHTAbBgNV" +
+    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTE2MTUyNVowezB5MDsw" +
+    "CQYFKw4DAhoFAAQU/RGPD8UtZOiCCbrpLpdnHoT+4rgEFA5CXK3aZpKl11VsAuYG" +
+    "tHqvEfE6AgIQAaEWGA8yMDI3MDEwMTA4MDAwMFqgAwoBARgPMjAyNzAxMDExNjE1" +
+    "MjVaoBEYDzIwOTUwNjEzMTYxNTI1WqEjMCEwHwYJKwYBBQUHMAECBBIEEK0AADiL" +
+    "yhHEEg3jFmjyMv8wCgYIKoZIzj0EAwIDSAAwRQIhAO9uxqt2omu0jD+Mzqn6NqFz" +
+    "u7mERCpE49jOudrbU9P+AiBlRrkx2bRabVp0hIyqwVigkjXFU7ON9YoHX4MXdqnM" +
+    "eKCCAZcwggGTMIIBjzCCATagAwIBAgICIAIwCgYIKoZIzj0EAwIwHTEbMBkGA1UE" +
+    "AwwSR3JhY2UgT0NTUCBUZXN0IENBMCAXDTI3MDEwMTE2MTUyM1oYDzIwOTgwMzA5" +
+    "MTYxNTIzWjAfMR0wGwYDVQQDDBRHcmFjZSBPQ1NQIFJlc3BvbmRlcjBZMBMGByqG" +
+    "SM49AgEGCCqGSM49AwEHA0IABHo0T7D2ie69V2icf+m1VE5P2bNdjnsw4MI4CrzF" +
+    "xISrriVK2ZVQ4snqtjtj3IuvnZ2Ix3O8eWgDFIjseCfSvW2jYjBgMAkGA1UdEwQC" +
+    "MAAwEwYDVR0lBAwwCgYIKwYBBQUHAwkwHQYDVR0OBBYEFHINP0h1ND1a/wj5RhAR" +
+    "7yPcgaiUMB8GA1UdIwQYMBaAFA5CXK3aZpKl11VsAuYGtHqvEfE6MAoGCCqGSM49" +
+    "BAMCA0cAMEQCICp5fhV3VBmQjiEO5HFONKsaj2CKUyOKAdC9x3bNikOBAiAE6qEV" +
+    "4l2iASaujb+gqpPuoFnGPHeha+N9SMIM57pTMQ=="
 
 // RFC 6960 response with certStatus = unknown (serial 9999 not in CA index)
-const OCSP_UNKNOWN_B64 = "MIIC1AoBAKCCAs0wggLJBgkrBgEFBQcwAQEEggK6MIICtjCBwaEhMB8xHTAbBgNV" +
-    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTA4MTg1NlowZjBkMDwwCQYFKw4DAhoFAAQU/RGP" +
-    "D8UtZOiCCbrpLpdnHoT+4rgEFNzu5gHKzuSVrgI+HkkSWktTczaoAgMAmZmCABgPMjAyNzAxMDEwODE4NTZa" +
-    "oBEYDzIwMjcwMTAyMDgxODU2WqEjMCEwHwYJKwYBBQUHMAECBBIEEOZ4BYvqGWnoSXiVDWBTT/EwCgYIKoZI" +
-    "zj0EAwIDSAAwRQIgFJhmoUSPuy3d+Nkxc7N5CBk7kqei2YjRSBQpJO0s/tgCIQClaos5RkMBPGtmeuhqXaa/" +
-    "Da8Di9PeurMLkck+yZGQGKCCAZgwggGUMIIBkDCCATagAwIBAgICIAIwCgYIKoZIzj0EAwIwHTEbMBkGA1UE" +
-    "AwwSR3JhY2UgT0NTUCBUZXN0IENBMCAXDTI3MDEwMTA4MTgyNloYDzIxMjYxMjA4MDgxODI2WjAfMR0wGwYD" +
-    "VQQDDBRHcmFjZSBPQ1NQIFJlc3BvbmRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG4SHsGgpF7BYpf7" +
-    "b6UYB1IWe50FhI3RL+egskmJ51OPPsPySoeJ3ssI8LwxkFMabhT+6BYCNghl+a8EEEaF7r2jYjBgMAkGA1Ud" +
-    "EwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwkwHQYDVR0OBBYEFGb2coT+4ztGzFRDCZprX4iruSSQMB8GA1Ud" +
-    "IwQYMBaAFNzu5gHKzuSVrgI+HkkSWktTczaoMAoGCCqGSM49BAMCA0gAMEUCIEFkmv2tjCNcHXfrm2z2aQTlp" +
-    "wjCBTlA0chx2DPp0SRMAiEAx+YNsv2uAlNnrJri5MDM6JjXFIzehqvrKLvWr8BaeU0="
+const OCSP_UNKNOWN_B64 = "MIIC0woBAKCCAswwggLIBgkrBgEFBQcwAQEEggK5MIICtTCBwaEhMB8xHTAbBgNV" +
+    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTE2MTUyNVowZjBkMDww" +
+    "CQYFKw4DAhoFAAQU/RGPD8UtZOiCCbrpLpdnHoT+4rgEFA5CXK3aZpKl11VsAuYG" +
+    "tHqvEfE6AgMAmZmCABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1" +
+    "WqEjMCEwHwYJKwYBBQUHMAECBBIEEGBPaDdfpADYyI/2XEjynsowCgYIKoZIzj0E" +
+    "AwIDSAAwRQIgVQ4KxkAQTUk6/VduC/kYaz+LghCYKIjmtcOrc7oC8boCIQD1F7ly" +
+    "R7u7i6NFxqUKwoa2/kkk/kvv7093UJat3CZ4JKCCAZcwggGTMIIBjzCCATagAwIB" +
+    "AgICIAIwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2UgT0NTUCBUZXN0IENB" +
+    "MCAXDTI3MDEwMTE2MTUyM1oYDzIwOTgwMzA5MTYxNTIzWjAfMR0wGwYDVQQDDBRH" +
+    "cmFjZSBPQ1NQIFJlc3BvbmRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABHo0" +
+    "T7D2ie69V2icf+m1VE5P2bNdjnsw4MI4CrzFxISrriVK2ZVQ4snqtjtj3IuvnZ2I" +
+    "x3O8eWgDFIjseCfSvW2jYjBgMAkGA1UdEwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUH" +
+    "AwkwHQYDVR0OBBYEFHINP0h1ND1a/wj5RhAR7yPcgaiUMB8GA1UdIwQYMBaAFA5C" +
+    "XK3aZpKl11VsAuYGtHqvEfE6MAoGCCqGSM49BAMCA0cAMEQCICp5fhV3VBmQjiEO" +
+    "5HFONKsaj2CKUyOKAdC9x3bNikOBAiAE6qEV4l2iASaujb+gqpPuoFnGPHeha+N9" +
+    "SMIM57pTMQ=="
 
 // RFC 6960 response with corrupted ECDSA signature (`openssl ocsp -badsig`)
-const OCSP_BADSIG_B64 = "MIIC0woBAKCCAswwggLIBgkrBgEFBQcwAQEEggK5MIICtTCBwKEhMB8xHTAbBgNV" +
-    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTA4MTgzOVowZTBjMDswCQYFKw4DAhoFAAQU/RGP" +
-    "D8UtZOiCCbrpLpdnHoT+4rgEFNzu5gHKzuSVrgI+HkkSWktTczaoAgIQAYAAGA8yMDI3MDEwMTA4MTgzOVqg" +
-    "ERgPMjAyNzAxMDIwODE4MzlaoSMwITAfBgkrBgEFBQcwAQIEEgQQfEX4uO3QO8sfPTemlWlX4zAKBggqhkjO" +
-    "PQQDAgNIADBFAiBPonh1/07pBKHOd+RFrxcjGDEH8sWaDTSywuUnH5CfywIhAPFVpLnk7R7uAjZetmUskgjv" +
-    "RvBK9UfbVJBnPd2v8zqqoIIBmDCCAZQwggGQMIIBNqADAgECAgIgAjAKBggqhkjOPQQDAjAdMRswGQYDVQQD" +
-    "DBJHcmFjZSBPQ1NQIFRlc3QgQ0EwIBcNMjcwMTAxMDgxODI2WhgPMjEyNjEyMDgwODE4MjZaMB8xHTAbBgNV" +
-    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbhIewaCkXsFil/tvp" +
-    "RgHUhZ7nQWEjdEv56CySYnnU48+w/JKh4neywjwvDGQUxpuFP7oFgI2CGX5rwQQRoXuvaNiMGAwCQYDVR0T" +
-    "BAIwADATBgNVHSUEDDAKBggrBgEFBQcDCTAdBgNVHQ4EFgQUZvZyhP7jO0bMVEMJmmtfiKu5JJAwHwYDVR0j" +
-    "BBgwFoAU3O7mAcrO5JWuAj4eSRJaS1NzNqgwCgYIKoZIzj0EAwIDSAAwRQIgQWSa/a2MI1wdd+ubbPZpBOWn" +
-    "CMIFOUDRyHHYM+nRJEwCIQDH5g2y/a4CU2esmuLkwMzomNcUjN6Gq+sou9avwFp5TQ=="
+const OCSP_BADSIG_B64 = "MIIC0goBAKCCAsswggLHBgkrBgEFBQcwAQEEggK4MIICtDCBwKEhMB8xHTAbBgNV" +
+    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTE2MTUyNVowZTBjMDsw" +
+    "CQYFKw4DAhoFAAQU/RGPD8UtZOiCCbrpLpdnHoT+4rgEFA5CXK3aZpKl11VsAuYG" +
+    "tHqvEfE6AgIQAYAAGA8yMDI3MDEwMTE2MTUyNVqgERgPMjA5NTA2MTMxNjE1MjVa" +
+    "oSMwITAfBgkrBgEFBQcwAQIEEgQQrQAAOIvKEcQSDeMWaPIy/zAKBggqhkjOPQQD" +
+    "AgNIADBFAiBSFLCi0694LOC+FlwoesnVlteno5SdwPwU+Z59CiMKDQIhALQ8IvIl" +
+    "yW59X37eMjZ533TAn+LbO3xvnQF75QN0m+oKoIIBlzCCAZMwggGPMIIBNqADAgEC" +
+    "AgIgAjAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJHcmFjZSBPQ1NQIFRlc3QgQ0Ew" +
+    "IBcNMjcwMTAxMTYxNTIzWhgPMjA5ODAzMDkxNjE1MjNaMB8xHTAbBgNVBAMMFEdy" +
+    "YWNlIE9DU1AgUmVzcG9uZGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEejRP" +
+    "sPaJ7r1XaJx/6bVUTk/Zs12OezDgwjgKvMXEhKuuJUrZlVDiyeq2O2Pci6+dnYjH" +
+    "c7x5aAMUiOx4J9K9baNiMGAwCQYDVR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcD" +
+    "CTAdBgNVHQ4EFgQUcg0/SHU0PVr/CPlGEBHvI9yBqJQwHwYDVR0jBBgwFoAUDkJc" +
+    "rdpmkqXXVWwC5ga0eq8R8TowCgYIKoZIzj0EAwIDRwAwRAIgKnl+FXdUGZCOIQ7k" +
+    "cU40qxqPYIpTI4oB0L3Hds2KQ4ECIATqoRXiXaIBJq6Nv6Cqk+6gWcY8d6Fr431I" +
+    "wgznulMx"
 
 // RFC 6960 response with ecdsa-with-SHA1 signature algorithm (explicitly unsupported)
-const OCSP_SHA1SIG_B64 = "MIIC0goBAKCCAsswggLHBgkrBgEFBQcwAQEEggK4MIICtDCBwKEhMB8xHTAbBgNV" +
-    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTA4MjcwN1owZTBjMDsw" +
-    "CQYFKw4DAhoFAAQU/RGPD8UtZOiCCbrpLpdnHoT+4rgEFNzu5gHKzuSVrgI+HkkS" +
-    "WktTczaoAgIQAYAAGA8yMDI3MDEwMTA4MjcwN1qgERgPMjAyNzAxMDIwODI3MDda" +
-    "oSMwITAfBgkrBgEFBQcwAQIEEgQQfEX4uO3QO8sfPTemlWlX4zAJBgcqhkjOPQQB" +
-    "A0gAMEUCIQCnMuLHFMO+tShFN1bLai0nsK+psbB8UmqhY3QbTimwggIgAVh2pJYL" +
-    "Sh57idMSmXS4/NkphBgbzfk12Dctu8C7JJKgggGYMIIBlDCCAZAwggE2oAMCAQIC" +
-    "AiACMAoGCCqGSM49BAMCMB0xGzAZBgNVBAMMEkdyYWNlIE9DU1AgVGVzdCBDQTAg" +
-    "Fw0yNzAxMDEwODE4MjZaGA8yMTI2MTIwODA4MTgyNlowHzEdMBsGA1UEAwwUR3Jh" +
-    "Y2UgT0NTUCBSZXNwb25kZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARuEh7B" +
-    "oKRewWKX+2+lGAdSFnudBYSN0S/noLJJiedTjz7D8kqHid7LCPC8MZBTGm4U/ugW" +
-    "AjYIZfmvBBBGhe69o2IwYDAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMJ" +
-    "MB0GA1UdDgQWBBRm9nKE/uM7RsxUQwmaa1+Iq7kkkDAfBgNVHSMEGDAWgBTc7uYB" +
-    "ys7kla4CPh5JElpLU3M2qDAKBggqhkjOPQQDAgNIADBFAiBBZJr9rYwjXB1365ts" +
-    "9mkE5acIwgU5QNHIcdgz6dEkTAIhAMfmDbL9rgJTZ6ya4uTAzOiY1xSM3oar6yi7" +
-    "1q/AWnlN"
+const OCSP_SHA1SIG_B64 = "MIIC0AoBAKCCAskwggLFBgkrBgEFBQcwAQEEggK2MIICsjCBwKEhMB8xHTAbBgNV" +
+    "BAMMFEdyYWNlIE9DU1AgUmVzcG9uZGVyGA8yMDI3MDEwMTE2MTUyNVowZTBjMDsw" +
+    "CQYFKw4DAhoFAAQU/RGPD8UtZOiCCbrpLpdnHoT+4rgEFA5CXK3aZpKl11VsAuYG" +
+    "tHqvEfE6AgIQAYAAGA8yMDI3MDEwMTE2MTUyNVqgERgPMjA5NTA2MTMxNjE1MjVa" +
+    "oSMwITAfBgkrBgEFBQcwAQIEEgQQrQAAOIvKEcQSDeMWaPIy/zAJBgcqhkjOPQQB" +
+    "A0cAMEQCIBR8ugDocWu7BdUlpI9R4yI8/CPfUZG4LMbr+HNelUzoAiAKEmZOWXYj" +
+    "9NpJfOV713Evu6vu6PDMTAm5FqGkBtvshaCCAZcwggGTMIIBjzCCATagAwIBAgIC" +
+    "IAIwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2UgT0NTUCBUZXN0IENBMCAX" +
+    "DTI3MDEwMTE2MTUyM1oYDzIwOTgwMzA5MTYxNTIzWjAfMR0wGwYDVQQDDBRHcmFj" +
+    "ZSBPQ1NQIFJlc3BvbmRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABHo0T7D2" +
+    "ie69V2icf+m1VE5P2bNdjnsw4MI4CrzFxISrriVK2ZVQ4snqtjtj3IuvnZ2Ix3O8" +
+    "eWgDFIjseCfSvW2jYjBgMAkGA1UdEwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwkw" +
+    "HQYDVR0OBBYEFHINP0h1ND1a/wj5RhAR7yPcgaiUMB8GA1UdIwQYMBaAFA5CXK3a" +
+    "ZpKl11VsAuYGtHqvEfE6MAoGCCqGSM49BAMCA0cAMEQCICp5fhV3VBmQjiEO5HFO" +
+    "NKsaj2CKUyOKAdC9x3bNikOBAiAE6qEV4l2iASaujb+gqpPuoFnGPHeha+N9SMIM" +
+    "57pTMQ=="
 
 // RFC 6960 response signed by a CA-issued responder WITHOUT id-kp-OCSPSigning EKU
-const OCSP_NOEKU_B64 = "MIICigoBAKCCAoMwggJ/BgkrBgEFBQcwAQEEggJwMIICbDCBvKEdMBsxGTAXBgNV" +
-    "BAMMEEdyYWNlIE9DU1AgTm9FS1UYDzIwMjcwMTAxMDgyNzA3WjBlMGMwOzAJBgUr" +
-    "DgMCGgUABBT9EY8PxS1k6IIJuukul2cehP7iuAQU3O7mAcrO5JWuAj4eSRJaS1Nz" +
-    "NqgCAhABgAAYDzIwMjcwMTAxMDgyNzA3WqARGA8yMDI3MDEwMjA4MjcwN1qhIzAh" +
-    "MB8GCSsGAQUFBzABAgQSBBB8Rfi47dA7yx89N6aVaVfjMAoGCCqGSM49BAMCA0gA" +
-    "MEUCIQDqex2ROZ9AxjVMXCWhxqGgiwEG9d7sI5rxxu1BYIT5YwIgWVxjrA/1JrHZ" +
-    "ZIctTYVBhThnE3av2bADrfdc5UcAx+WgggFTMIIBTzCCAUswgfKgAwIBAgICIAQw" +
+const OCSP_NOEKU_B64 = "MIICiwoBAKCCAoQwggKABgkrBgEFBQcwAQEEggJxMIICbTCBvKEdMBsxGTAXBgNV" +
+    "BAMMEEdyYWNlIE9DU1AgTm9FS1UYDzIwMjcwMTAxMTYxNTI1WjBlMGMwOzAJBgUr" +
+    "DgMCGgUABBT9EY8PxS1k6IIJuukul2cehP7iuAQUDkJcrdpmkqXXVWwC5ga0eq8R" +
+    "8ToCAhABgAAYDzIwMjcwMTAxMTYxNTI1WqARGA8yMDk1MDYxMzE2MTUyNVqhIzAh" +
+    "MB8GCSsGAQUFBzABAgQSBBCtAAA4i8oRxBIN4xZo8jL/MAoGCCqGSM49BAMCA0gA" +
+    "MEUCIBy0I/IBtZ6m6+e3+4f4zwCVKfH+FonuP2f7u6d9X/uiAiEAjYTkVSB2Iykh" +
+    "0CvMu0iL8u94j7/ubIoD7OFA8nMWRD2gggFUMIIBUDCCAUwwgfKgAwIBAgICIAQw" +
     "CgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2UgT0NTUCBUZXN0IENBMCAXDTI3" +
-    "MDEwMTA4MjcwN1oYDzIxMjYxMjA4MDgyNzA3WjAbMRkwFwYDVQQDDBBHcmFjZSBP" +
-    "Q1NQIE5vRUtVMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwvwhpl1CLZASAwDF" +
-    "Qxl0syHVHON47wIgfOQ5LqjxvWhC/nf8/eagBBvhxdltuMDxUUHCQa/Y4e8m3Tt7" +
-    "yBe44KMiMCAwCQYDVR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjO" +
-    "PQQDAgNIADBFAiEA5gUFGBsQaACtTds2JiJ6ZFxRyt4Y71mys0SvxnTzAOkCIAih" +
-    "uMv8x8re5BtzLgVf8x2XNKynCNVGw8Rq46uzq5/v"
+    "MDEwMTE2MTUyM1oYDzIwOTgwMzA5MTYxNTIzWjAbMRkwFwYDVQQDDBBHcmFjZSBP" +
+    "Q1NQIE5vRUtVMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEQQ+/WRqACkfx2vUK" +
+    "peMlA6/GgpIHDl4i0C4YBO4d2Jfex9F99YQzBIR/lXBercklEQNX16jKFdcnlsWo" +
+    "vtqCj6MiMCAwCQYDVR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjO" +
+    "PQQDAgNJADBGAiEA4QHvcIRM0T0Md3DoOfG2sTDwx2W0/GJXO0hBmTFD9HsCIQD3" +
+    "bKwIdz94b4jRhLSPHahHHjvMBsWJLGbs1VzlFMeLyw=="
+
+// CA-signed OCSP response with an unrecognized critical: TRUE responseExtension
+const OCSP_CRIT_RESP_EXT_B64 = "MIIBKAoBAKCCASEwggEdBgkrBgEFBQcwAQEEggEOMIIBCjCBsaEfMB0xGzAZBgNV" +
+    "BAMMEkdyYWNlIE9DU1AgVGVzdCBDQRgPMjAyNzAxMDExNjE1MjVaMGUwYzA7MAkG" +
+    "BSsOAwIaBQAEFP0Rjw/FLWToggm66S6XZx6E/uK4BBQOQlyt2maSpddVbALmBrR6" +
+    "rxHxOgICEAGAABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1WqEW" +
+    "MBQwEgYJKwYBBQUHMAEJAQH/BAIFADAKBggqhkjOPQQDAgNIADBFAiAL33jK/O38" +
+    "+JQ4C2SGA0yCvDk7zfvj4G3bz5zngxcI0QIhAJ2Vi11BVBGTslBNVuNv9mARp+ig" +
+    "uZNogKvvlN7yENXD"
+
+// CA-signed OCSP response with an unrecognized critical: TRUE singleExtension
+const OCSP_CRIT_SINGLE_EXT_B64 = "MIIBKAoBAKCCASEwggEdBgkrBgEFBQcwAQEEggEOMIIBCjCBsaEfMB0xGzAZBgNV" +
+    "BAMMEkdyYWNlIE9DU1AgVGVzdCBDQRgPMjAyNzAxMDExNjE1MjVaMH0wezA7MAkG" +
+    "BSsOAwIaBQAEFP0Rjw/FLWToggm66S6XZx6E/uK4BBQOQlyt2maSpddVbALmBrR6" +
+    "rxHxOgICEAGAABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1WqEW" +
+    "MBQwEgYJKwYBBQUHMAEJAQH/BAIFADAKBggqhkjOPQQDAgNIADBFAiBAo9zM6h/B" +
+    "V+8k6JX0obaJ+sDSDLM8Gl0OfqScGxMLdQIhAPfVrDLSfgayU5Lq4Pe75T9Jot/0" +
+    "FpZuh4JTIq2I43eX"
+
+// CA-signed OCSP response for positive serial +128 (DER 02 02 00 80)
+const OCSP_POS_128_B64 = "MIIBDwoBAKCCAQgwggEEBgkrBgEFBQcwAQEEgfYwgfMwgZmhHzAdMRswGQYDVQQD" +
+    "DBJHcmFjZSBPQ1NQIFRlc3QgQ0EYDzIwMjcwMTAxMTYxNTI1WjBlMGMwOzAJBgUr" +
+    "DgMCGgUABBT9EY8PxS1k6IIJuukul2cehP7iuAQUDkJcrdpmkqXXVWwC5ga0eq8R" +
+    "8ToCAgCAgAAYDzIwMjcwMTAxMTYxNTI1WqARGA8yMDk1MDYxMzE2MTUyNVowCgYI" +
+    "KoZIzj0EAwIDSQAwRgIhAKC/msuBJiFnaLnrK8tqRY2WazG/C9sOkcOmqezGUrZH" +
+    "AiEA4KOrKHWLqNivSsGiVLyXkujYtFgGEx2kqdpH0h24D/k="
+
+// CA-signed OCSP response with negative DER serial -128 (DER 02 01 80)
+const OCSP_NEG_128_B64 = "MIIBDQoBAKCCAQYwggECBgkrBgEFBQcwAQEEgfQwgfEwgZihHzAdMRswGQYDVQQD" +
+    "DBJHcmFjZSBPQ1NQIFRlc3QgQ0EYDzIwMjcwMTAxMTYxNTI1WjBkMGIwOjAJBgUr" +
+    "DgMCGgUABBT9EY8PxS1k6IIJuukul2cehP7iuAQUDkJcrdpmkqXXVWwC5ga0eq8R" +
+    "8ToCAYCAABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1WjAKBggq" +
+    "hkjOPQQDAgNIADBFAiBZuMXJvAy0XnwhS7eUD/S8K3OHsYK5KsZYyRNI0G8IDwIh" +
+    "ANFRo2x7sL0s23CoJu4gSAXClJrwTwcLbchxUZg0+DD8"
+
+// Helper to wrap `body` with an ASN.1 DER tag and length (supports up to 64 KiB)
+fn der_tlv(tag: i64, body: Bytes) -> Bytes {
+    let n = body.len()
+    var out = Bytes.with_capacity(n + 5)
+    out.push(tag)
+    if n < 0x80 {
+        out.push(n)
+    } else if n < 0x100 {
+        out.push(0x81)
+        out.push(n)
+    } else {
+        out.push(0x82)
+        out.push((n >> 8) & 0xff)
+        out.push(n & 0xff)
+    }
+    out.push_bytes(body)
+    out
+}
+
+// Re-wraps the valid CA-signed BasicOCSPResponse body from OCSP_GOOD_CA_B64 with `n_certs`
+// copies of RESP_B64 inside BasicOCSPResponse.certs [0] to exercise the DoS cert-count cap.
+fn build_ocsp_with_certs(n_certs: i64) -> Bytes {
+    let base = der(OCSP_GOOD_CA_B64)
+    // Locate inner BasicOCSPResponse SEQUENCE inside ResponseBytes OCTET STRING (after OID ..300101)
+    let oid = enc.hex_decode("06092b0601050507300101")
+    let off = find_bytes(base, oid)
+    assert(off >= 0, "locate basic OCSP OID")
+    var p = off + oid.len()
+    assert(base[p] == 0x04, "ResponseBytes response OCTET STRING")
+    p += 1
+    if (base[p] & 0x80) != 0 { p += 1 + (base[p] & 0x7f) } else { p += 1 }
+    assert(base[p] == 0x30, "BasicOCSPResponse SEQUENCE")
+    p += 1
+    var blen: i64 = 0
+    if (base[p] & 0x80) != 0 {
+        let nb = base[p] & 0x7f
+        p += 1
+        var k: i64 = 0
+        while k < nb { blen = (blen << 8) | base[p + k]; k += 1 }
+        p += nb
+    } else {
+        blen = base[p]
+        p += 1
+    }
+    let resp_der = der(RESP_B64)
+    var certs_seq_body = Bytes.with_capacity(resp_der.len() * n_certs)
+    var i: i64 = 0
+    while i < n_certs { certs_seq_body.push_bytes(resp_der); i += 1 }
+    var basic_body = Bytes.with_capacity(blen + certs_seq_body.len() + 16)
+    basic_body.push_bytes_slice(base, p, blen)
+    basic_body.push_bytes(der_tlv(0xa0, der_tlv(0x30, certs_seq_body)))
+    let basic = der_tlv(0x30, basic_body)
+    var rb_body = Bytes.with_capacity(oid.len() + basic.len() + 8)
+    rb_body.push_bytes(oid)
+    rb_body.push_bytes(der_tlv(0x04, basic))
+    var top_body = Bytes.with_capacity(rb_body.len() + 16)
+    top_body.push_bytes(enc.hex_decode("0a0100"))
+    top_body.push_bytes(der_tlv(0xa0, der_tlv(0x30, rb_body)))
+    der_tlv(0x30, top_body)
+}
+
+// OCSP response with trailing DER TLV inside ResponseBytes
+const OCSP_TRAIL_RB_B64 = "MIIBEQoBAKCCAQowggEGBgkrBgEFBQcwAQEEgfYwgfMwgZmhHzAdMRswGQYDVQQD" +
+    "DBJHcmFjZSBPQ1NQIFRlc3QgQ0EYDzIwMjcwMTAxMTYxNTI1WjBlMGMwOzAJBgUr" +
+    "DgMCGgUABBT9EY8PxS1k6IIJuukul2cehP7iuAQUDkJcrdpmkqXXVWwC5ga0eq8R" +
+    "8ToCAhABgAAYDzIwMjcwMTAxMTYxNTI1WqARGA8yMDk1MDYxMzE2MTUyNVowCgYI" +
+    "KoZIzj0EAwIDSQAwRgIhALLxjotXMC07eYqNGDvD/j/pLnWt5Os9+LSRxbPLu1Ob" +
+    "AiEAvd8IyFpatBR6sRC6CnNB1Hnm4c6e2wT8qQcS+4GVnvwFAA=="
+
+// OCSP response with trailing DER TLV inside version [0]
+const OCSP_TRAIL_VER_B64 = "MIIBFgoBAKCCAQ8wggELBgkrBgEFBQcwAQEEgf0wgfowgaCgBQIBAAUAoR8wHTEb" +
+    "MBkGA1UEAwwSR3JhY2UgT0NTUCBUZXN0IENBGA8yMDI3MDEwMTE2MTUyNVowZTBj" +
+    "MDswCQYFKw4DAhoFAAQU/RGPD8UtZOiCCbrpLpdnHoT+4rgEFA5CXK3aZpKl11Vs" +
+    "AuYGtHqvEfE6AgIQAYAAGA8yMDI3MDEwMTE2MTUyNVqgERgPMjA5NTA2MTMxNjE1" +
+    "MjVaMAoGCCqGSM49BAMCA0kAMEYCIQDtWAfyNoNxzbaUK1K5ZLo0zZy/DMLUNyoY" +
+    "HKjKZtOLMQIhAMo5SPR7/ZETTc1tq6VJIakNDi+EGcJC3sUWo5NCk6KI"
+
+// OCSP response with trailing DER TLV inside responderID byName [1]
+const OCSP_TRAIL_RID_B64 = "MIIBEAoBAKCCAQkwggEFBgkrBgEFBQcwAQEEgfcwgfQwgZuhITAdMRswGQYDVQQD" +
+    "DBJHcmFjZSBPQ1NQIFRlc3QgQ0EFABgPMjAyNzAxMDExNjE1MjVaMGUwYzA7MAkG" +
+    "BSsOAwIaBQAEFP0Rjw/FLWToggm66S6XZx6E/uK4BBQOQlyt2maSpddVbALmBrR6" +
+    "rxHxOgICEAGAABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1WjAK" +
+    "BggqhkjOPQQDAgNIADBFAiBNimWu32FOgyOEvzKtQab63xEm0ZAlC/lUE5yLmaMR" +
+    "ywIhAI40mfMh9zDdR/bzylol3FTcXjb4gqqG6kneSY+HJ4E3"
+
+// OCSP response with trailing DER TLV inside nextUpdate [0]
+const OCSP_TRAIL_NU_B64 = "MIIBDwoBAKCCAQgwggEEBgkrBgEFBQcwAQEEgfYwgfMwgZuhHzAdMRswGQYDVQQD" +
+    "DBJHcmFjZSBPQ1NQIFRlc3QgQ0EYDzIwMjcwMTAxMTYxNTI1WjBnMGUwOzAJBgUr" +
+    "DgMCGgUABBT9EY8PxS1k6IIJuukul2cehP7iuAQUDkJcrdpmkqXXVWwC5ga0eq8R" +
+    "8ToCAhABgAAYDzIwMjcwMTAxMTYxNTI1WqATGA8yMDk1MDYxMzE2MTUyNVoFADAK" +
+    "BggqhkjOPQQDAgNHADBEAiBWe8PwxRfxe/X0flN0viRKY/MdzqEaxvr0FZL0livf" +
+    "rwIga3S0dKMqrSMvsZsa+V9Js/SCaC0M0lCrphy2q63uQ4o="
+
+// OCSP response with non-NULL parameter in CertID.hashAlgorithm
+const OCSP_BAD_HASH_PARAM_B64 = "MIIBEAoBAKCCAQkwggEFBgkrBgEFBQcwAQEEgfcwgfQwgZqhHzAdMRswGQYDVQQD" +
+    "DBJHcmFjZSBPQ1NQIFRlc3QgQ0EYDzIwMjcwMTAxMTYxNTI1WjBmMGQwPDAKBgUr" +
+    "DgMCGgIBAAQU/RGPD8UtZOiCCbrpLpdnHoT+4rgEFA5CXK3aZpKl11VsAuYGtHqv" +
+    "EfE6AgIQAYAAGA8yMDI3MDEwMTE2MTUyNVqgERgPMjA5NTA2MTMxNjE1MjVaMAoG" +
+    "CCqGSM49BAMCA0kAMEYCIQCkhqWQ5g4k2BTqb0MsrLhaK/yD3lDr7yaDAqh4alk/" +
+    "owIhAITvrm/3XPMgWdNQeO+62cE3Gdkp1HJW+P5oYbbMAUD9"
+
+// CA-signed OCSP response carrying long-lived CA cert inside BasicOCSPResponse.certs
+const OCSP_CA_IN_CERTS_B64 = "MIICigoBAKCCAoMwggJ/BgkrBgEFBQcwAQEEggJwMIICbDCBmaEfMB0xGzAZBgNV" +
+    "BAMMEkdyYWNlIE9DU1AgVGVzdCBDQRgPMjAyNzAxMDExNjE1MjVaMGUwYzA7MAkG" +
+    "BSsOAwIaBQAEFP0Rjw/FLWToggm66S6XZx6E/uK4BBQOQlyt2maSpddVbALmBrR6" +
+    "rxHxOgICEAGAABgPMjAyNzAxMDExNjE1MjVaoBEYDzIwOTUwNjEzMTYxNTI1WjAK" +
+    "BggqhkjOPQQDAgNJADBGAiEAlTH/b5Eo2D6J/zyWgMf+QA0SCOJd1WGvrMa1kIwy" +
+    "TI8CIQC2DgqFi//9DYzvF+qvK/Rb2r8wPEucdQWVtPRO2lie+6CCAXUwggFxMIIB" +
+    "bTCCAROgAwIBAgIBATAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJHcmFjZSBPQ1NQ" +
+    "IFRlc3QgQ0EwIBcNMjcwMTAxMTYxNTIzWhgPMjA5ODAzMDkxNjE1MjNaMB0xGzAZ" +
+    "BgNVBAMMEkdyYWNlIE9DU1AgVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH" +
+    "A0IABEiEM0eRO+etvPfLHtTw15SSs9c3XHn2NOFIv44SAk5bT6Cyk2gWWcbvdxTO" +
+    "YtOdU9Qylq7KLOku2k08D5+s6KWjQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P" +
+    "AQH/BAQDAgEGMB0GA1UdDgQWBBQOQlyt2maSpddVbALmBrR6rxHxOjAKBggqhkjO" +
+    "PQQDAgNIADBFAiEAi/zglrh0E4zf1u5W70P6f/HXzhvPV3YiI0isavBv9CsCIChW" +
+    "TFy31O50TX8SFnN/A/gkbE2jTeeQmMFxnsraY7cM"
+
+// X.509 cert with impossible calendar date (Feb 30)
+const CERT_BAD_DATE_B64 = "MIIBhzCCASygAwIBAgICEAEwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2Ug" +
+    "T0NTUCBUZXN0IENBMCAXDTI3MDIzMDEyMDAwMFoYDzIwOTgwMzA5MTYxNTIzWjAU" +
+    "MRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQc" +
+    "7x4y6IKv0OGZyU7AI7yHlvpJMP5qk8EGnFxs+EhH0a3GvRKR8kJHrudvgz0x3jpY" +
+    "okdf+FvlVciQEDaeMTSco2MwYTAJBgNVHRMEAjAAMBQGA1UdEQQNMAuCCWxvY2Fs" +
+    "aG9zdDAdBgNVHQ4EFgQUuoOUkaYJ+uXFg6kAHPsZ0JN+sCMwHwYDVR0jBBgwFoAU" +
+    "DkJcrdpmkqXXVWwC5ga0eq8R8TowCgYIKoZIzj0EAwIDSQAwRgIhALUZpxPPaWD6" +
+    "0VNc4xPkup7hGIrDCkHl4Ny08qISSwZGAiEAkqWLE/m7Tr3rtwHxsijNEWCqHIbS" +
+    "8fQ6pMZMoKIAIQY="
+
+// X.509 cert with out-of-range hour (25)
+const CERT_BAD_HOUR_B64 = "MIIBhzCCASygAwIBAgICEAEwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSR3JhY2Ug" +
+    "T0NTUCBUZXN0IENBMCAXDTI3MDEwMTI1MDAwMFoYDzIwOTgwMzA5MTYxNTIzWjAU" +
+    "MRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQc" +
+    "7x4y6IKv0OGZyU7AI7yHlvpJMP5qk8EGnFxs+EhH0a3GvRKR8kJHrudvgz0x3jpY" +
+    "okdf+FvlVciQEDaeMTSco2MwYTAJBgNVHRMEAjAAMBQGA1UdEQQNMAuCCWxvY2Fs" +
+    "aG9zdDAdBgNVHQ4EFgQUuoOUkaYJ+uXFg6kAHPsZ0JN+sCMwHwYDVR0jBBgwFoAU" +
+    "DkJcrdpmkqXXVWwC5ga0eq8R8TowCgYIKoZIzj0EAwIDSQAwRgIhALUZpxPPaWD6" +
+    "0VNc4xPkup7hGIrDCkHl4Ny08qISSwZGAiEAkqWLE/m7Tr3rtwHxsijNEWCqHIbS" +
+    "8fQ6pMZMoKIAIQY="
 
 fn pem_wrap(label: str, b64: str) -> str {
     "-----BEGIN " + label + "-----\n" + b64 + "\n-----END " + label + "-----\n"
@@ -251,6 +471,10 @@ test "TlsConfig explicit revocation policy: .None default is zero-cost, .OCSPSta
     assert(policy_is_stapling(stapled.revocation), "with_revocation(.OCSPStapling)")
     assert(policy_is_stapling(stapled.copy().revocation), "TlsConfig.copy preserves policy")
     assert(policy_is_none(stapled.with_revocation(RevocationPolicy.None).revocation), "with_revocation(.None) restores default")
+
+    // Oversized OCSP staple (> 65527 bytes) must invalidate server config rather than overflow u16 extension length
+    let big = Bytes.zeroed(65528)
+    assert(!test_server().with_ocsp_staple(big).is_valid(), "oversized OCSP staple must be rejected")
 }
 
 test "RFC 6960 OCSP vectors (OpenSSL): good, CA-signed, byKey, SHA-256, revoked, unknown, bad signature" {
@@ -265,13 +489,13 @@ test "RFC 6960 OCSP vectors (OpenSSL): good, CA-signed, byKey, SHA-256, revoked,
 
     // RFC 6960 §4.1.1 CertID inputs: SHA-1(DN DER) and SHA-1(subjectPublicKey bits)
     assert(enc.hex_encode_bytes(enc_runtime_sha1(ca.subject_raw)) == "fd118f0fc52d64e88209bae92e97671e84fee2b8", "issuerNameHash input")
-    assert(enc.hex_encode_bytes(enc_runtime_sha1(ca.pubkey_bits)) == "dceee601cacee495ae023e1e49125a4b537336a8", "issuerKeyHash input")
+    assert(enc.hex_encode_bytes(enc_runtime_sha1(ca.pubkey_bits)) == "0e425cadda6692a5d7556c02e606b47aaf11f13a", "issuerKeyHash input")
     assert(enc.hex_encode_bytes(leaf.serial_raw) == "1001", "leaf serialNumber")
 
     let good = ocsp_check(OCSP_GOOD_B64, ca, leaf, NOW)
     assert(good.valid && good.status == 0 && good.err == "", "delegated byName good: " + good.err)
-    assert(good.this_update == 1798791519 && good.next_update == 1798877919, "RFC 6960 thisUpdate/nextUpdate")
-    assert(good.produced_at == 1798791519, "RFC 6960 producedAt")
+    assert(good.this_update == 1798820125 && good.next_update == 3958820125, "RFC 6960 thisUpdate/nextUpdate")
+    assert(good.produced_at == 1798820125, "RFC 6960 producedAt")
 
     let ca_signed = ocsp_check(OCSP_GOOD_CA_B64, ca, leaf, NOW)
     assert(ca_signed.valid && ca_signed.status == 0, "issuer-signed good: " + ca_signed.err)
@@ -303,13 +527,21 @@ test "RFC 6960 OCSP vectors (OpenSSL): good, CA-signed, byKey, SHA-256, revoked,
 
 test "RFC 6960 strict fail-closed parsing: status, responseType, CertID, DER, responder binding" {
     let ca = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CA_B64))
+    let ca_short = tls.parse_x509_pem(pem_wrap("CERTIFICATE", CA_SHORT_B64))
     let leaf = tls.parse_x509_pem(pem_wrap("CERTIFICATE", LEAF_B64))
+    let leaf_128 = tls.parse_x509_pem(pem_wrap("CERTIFICATE", LEAF_128_B64))
     let resp = tls.parse_x509_pem(pem_wrap("CERTIFICATE", RESP_B64))
     let good = der(OCSP_GOOD_B64)
 
-    // Empty / truncated DER
+    // Empty / truncated DER & non-positive verification timestamp
     assert(ocsp_check("", ca, leaf, NOW).err == "ocsp_malformed_response", "empty OCSP DER")
     assert(ocsp_check(OCSP_GOOD_B64.slice(0, 16), ca, leaf, NOW).err == "ocsp_malformed_response", "truncated OCSP DER")
+    assert(tls.verify_ocsp_response(good, ca, leaf, 0).err == "ocsp_bad_time", "now == 0 fails closed")
+    assert(tls.verify_ocsp_response(good, ca, leaf, -1).err == "ocsp_bad_time", "now < 0 fails closed")
+
+    // Invalid calendar dates / times in X.509 certificates must fail parsing rather than leave not_before <= 0
+    assert(!tls.parse_x509(der(CERT_BAD_DATE_B64)).valid, "Feb 30 X.509 cert rejected")
+    assert(!tls.parse_x509(der(CERT_BAD_HOUR_B64)).valid, "hour 25 X.509 cert rejected")
 
     // responseStatus ENUMERATED successful(0) -> tryLater(3)
     var bad_status = good.slice_copy(0, good.len())
@@ -325,21 +557,26 @@ test "RFC 6960 strict fail-closed parsing: status, responseType, CertID, DER, re
     bad_type[oid_off + 8] = 2
     assert(tls.verify_ocsp_response(bad_type, ca, leaf, NOW).err == "ocsp_unsupported_response_type", "unknown responseType")
 
-    // CertID issuerNameHash tampered -> no matching SingleResponse
+    // CertID issuerNameHash tampered -> breaks signature
     var bad_hash = good.slice_copy(0, good.len())
     let hash_off = find_bytes(bad_hash, enc.hex_decode("0414fd118f0fc52d64e88209bae92e97671e84fee2b8"))
     assert(hash_off >= 0, "locate issuerNameHash")
     bad_hash[hash_off + 2] = bad_hash[hash_off + 2] ^ 1
     assert(tls.verify_ocsp_response(bad_hash, ca, leaf, NOW).err == "ocsp_bad_signature", "issuerNameHash tamper breaks signature")
 
-    // CertID serialNumber tampered -> no matching SingleResponse
+    // CertID serialNumber tampered -> breaks signature
     var bad_serial = good.slice_copy(0, good.len())
     let ser_off = find_bytes(bad_serial, enc.hex_decode("02021001"))
     assert(ser_off >= 0, "locate serialNumber")
     bad_serial[ser_off + 3] = 9
     assert(tls.verify_ocsp_response(bad_serial, ca, leaf, NOW).err == "ocsp_bad_signature", "serialNumber tamper breaks signature")
 
-    // Wrong issuer / wrong subject -> no matching SingleResponse
+    // Negative DER serial (-128 = 0x80) must never collide with positive serial (+128 = 0x00 0x80)
+    assert(leaf_128.valid && enc.hex_encode_bytes(leaf_128.serial_raw) == "80", "leaf +128 serial normalized")
+    assert(ocsp_check(OCSP_POS_128_B64, ca, leaf_128, NOW).valid, "positive +128 serial accepted")
+    assert(ocsp_check(OCSP_NEG_128_B64, ca, leaf_128, NOW).err == "ocsp_malformed_cert_id", "negative DER serial rejected")
+
+    // Wrong issuer / wrong subject -> rejected
     assert(!tls.verify_ocsp_response(good, leaf, ca, NOW).valid, "wrong issuer rejected")
     assert(!tls.verify_ocsp_response(good, ca, resp, NOW).valid, "wrong subject rejected")
 
@@ -348,9 +585,30 @@ test "RFC 6960 strict fail-closed parsing: status, responseType, CertID, DER, re
     let r = tls.verify_ocsp_response(good, other_ca, leaf, NOW)
     assert(!r.valid, "untrusted responder chain rejected: " + r.err)
 
+    // Expired issuer must be rejected even if BasicOCSPResponse.certs carries a longer-lived cert
+    // with the same subject and public key (no is_ca_itself bypass via embedded certs)
+    assert(ca_short.valid, "short-lived CA parsed")
+    let exp_iss = ocsp_check(OCSP_CA_IN_CERTS_B64, ca_short, leaf, CA_SHORT_EXPIRED)
+    assert(!exp_iss.valid && exp_iss.err == "ocsp_responder_untrusted", "expired issuer cannot be bypassed: " + exp_iss.err)
+
     // Unsupported signature algorithm (SHA-1) and responder lacking id-kp-OCSPSigning: explicit reject
     assert(ocsp_check(OCSP_SHA1SIG_B64, ca, leaf, NOW).err == "ocsp_unsupported_sig_alg", "SHA-1 OCSP signature rejected")
     assert(ocsp_check(OCSP_NOEKU_B64, ca, leaf, NOW).err == "ocsp_responder_untrusted", "responder without OCSPSigning EKU rejected")
+
+    // Unrecognized critical: TRUE extensions in responseExtensions & singleExtensions rejected
+    assert(ocsp_check(OCSP_CRIT_RESP_EXT_B64, ca, leaf, NOW).err == "ocsp_unsupported_critical_ext", "critical responseExtension rejected")
+    assert(ocsp_check(OCSP_CRIT_SINGLE_EXT_B64, ca, leaf, NOW).err == "ocsp_unsupported_critical_ext", "critical singleExtension rejected")
+
+    // BasicOCSPResponse.certs DoS cap (16 allowed, 17 rejected)
+    assert(tls.verify_ocsp_response(build_ocsp_with_certs(16), ca, leaf, NOW).valid, "16 certs within DoS cap")
+    assert(tls.verify_ocsp_response(build_ocsp_with_certs(17), ca, leaf, NOW).err == "ocsp_too_many_certs", "excess certs rejected")
+
+    // Strict DER trailing-byte & hashAlgorithm parameter checks
+    assert(ocsp_check(OCSP_TRAIL_RB_B64, ca, leaf, NOW).err == "ocsp_malformed_response_bytes", "trailing ResponseBytes rejected")
+    assert(ocsp_check(OCSP_TRAIL_VER_B64, ca, leaf, NOW).err == "ocsp_malformed_tbs", "trailing version [0] rejected")
+    assert(ocsp_check(OCSP_TRAIL_RID_B64, ca, leaf, NOW).err == "ocsp_malformed_responder_id", "trailing responderID rejected")
+    assert(ocsp_check(OCSP_TRAIL_NU_B64, ca, leaf, NOW).err == "ocsp_malformed_single_response", "trailing nextUpdate [0] rejected")
+    assert(ocsp_check(OCSP_BAD_HASH_PARAM_B64, ca, leaf, NOW).err == "ocsp_unsupported_hash_alg", "non-NULL hashAlgorithm param rejected")
 }
 
 fn ocsp_handshake(scfg: TlsServerConfig, ccfg: TlsConfig, expect_ok: bool, expect_err: str) {
