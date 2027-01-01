@@ -22,7 +22,7 @@ GRACE = os.environ.get("GRACE", str(_DEFAULT_GRACE))
 
 
 def frame(obj):
-    body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
 
@@ -70,11 +70,14 @@ def main():
     send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
     init = next_response(1)
     caps = init.get("result", {}).get("capabilities", {})
-    assert caps.get("textDocumentSync") == 1, f"unexpected capabilities: {caps}"
+    assert caps.get("textDocumentSync") == 2, f"unexpected capabilities: {caps}"
+    assert caps.get("completionProvider", {}).get("triggerCharacters") == [".", ":"], f"unexpected capabilities: {caps}"
+    assert caps.get("renameProvider") is True, f"unexpected capabilities: {caps}"
+    assert init.get("result", {}).get("serverInfo", {}).get("version") == "0.3.0", f"unexpected serverInfo: {init}"
     assert caps.get("documentFormattingProvider") is True, f"unexpected capabilities: {caps}"
     for key in ("documentSymbolProvider", "definitionProvider", "hoverProvider"):
         assert caps.get(key) is True, f"unexpected capabilities: {caps}"
-    print("ok: initialize advertised capabilities")
+    print("ok: initialize advertised capabilities (sync=2, completion, rename)")
 
     clean_uri = "file:///tmp/grace_lsp_clean.grace"
     clean_src = (
@@ -244,6 +247,79 @@ def main():
         else:
             raise RuntimeError("no diagnostics published after fixing manifest")
     print("ok: invalid manifest published manifest_parse repeatedly and cleared when fixed")
+
+    # Incremental sync (textDocumentSync=2), completion and rename.
+    incr_uri = "file:///tmp/grace_lsp_incr.grace"
+    incr_src = (
+        "// 注释 alpha\n"
+        "fn alpha() -> i64 {\n"
+        "    let tag = \"alpha\"\n"
+        "    1\n"
+        "}\n"
+    )
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": incr_uri, "languageId": "grace", "version": 1,
+                                    "text": incr_src}},
+    })
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == incr_uri:
+            assert not any(d.get("severity") == 1 for d in msg["params"]["diagnostics"]), msg
+            break
+    else:
+        raise RuntimeError("no diagnostics published for incremental source")
+
+    # Replace byte `1` at line 3 col 4..5 with `42` (UTF-16 <-> byte conversion
+    # must handle the non-ASCII comment on line 0 without shifting later lines).
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {"textDocument": {"uri": incr_uri, "version": 2},
+                   "contentChanges": [{"range": {"start": {"line": 3, "character": 4},
+                                                 "end": {"line": 3, "character": 5}},
+                                       "text": "42"}]},
+    })
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == incr_uri:
+            assert not any(d.get("severity") == 1 for d in msg["params"]["diagnostics"]), msg
+            break
+    else:
+        raise RuntimeError("no diagnostics published after incremental edit")
+    incr_syms = {"jsonrpc": "2.0", "id": 11, "method": "textDocument/documentSymbol",
+                 "params": {"textDocument": {"uri": incr_uri}}}
+    send(incr_syms)
+    assert [s["name"] for s in next_response(11).get("result", [])] == ["alpha"], (
+        "incremental buffer state diverged"
+    )
+    print("ok: incremental didChange preserved UTF-8 offsets and buffer state")
+
+    send({"jsonrpc": "2.0", "id": 12, "method": "textDocument/completion",
+          "params": {"textDocument": {"uri": incr_uri},
+                     "position": {"line": 4, "character": 0}}})
+    labels = [it["label"] for it in next_response(12).get("result", [])]
+    assert "alpha" in labels and "fn" in labels, f"unexpected completions: {labels}"
+    send({"jsonrpc": "2.0", "id": 13, "method": "textDocument/completion",
+          "params": {"textDocument": {"uri": incr_uri},
+                     "position": {"line": 1, "character": 6}}})
+    prefix_labels = [it["label"] for it in next_response(13).get("result", [])]
+    assert prefix_labels == ["alpha"], f"unexpected prefix completions: {prefix_labels}"
+    print("ok: completion returned keywords, declarations and prefix matches")
+
+    send({"jsonrpc": "2.0", "id": 14, "method": "textDocument/rename",
+          "params": {"textDocument": {"uri": incr_uri},
+                     "position": {"line": 1, "character": 3}, "newName": "beta"}})
+    ren = next_response(14).get("result", {})
+    edits = ren.get("changes", {}).get(incr_uri, [])
+    assert len(edits) == 1, f"rename touched comments/strings or missed occurrences: {edits}"
+    assert edits[0]["range"]["start"] == {"line": 1, "character": 3}, f"bad rename range: {edits}"
+    assert apply_text_edits(incr_src.replace("    1\n", "    42\n"), edits) == (
+        "// 注释 alpha\nfn beta() -> i64 {\n    let tag = \"alpha\"\n    42\n}\n"
+    ), "rename corrupted comments or strings"
+    send({"jsonrpc": "2.0", "id": 15, "method": "textDocument/rename",
+          "params": {"textDocument": {"uri": incr_uri},
+                     "position": {"line": 1, "character": 3}, "newName": "9bad"}})
+    bad_ren = next_response(15)
+    assert bad_ren.get("error", {}).get("code") == -32602, f"expected invalid rename error: {bad_ren}"
+    print("ok: rename skipped strings/comments and rejected invalid identifier")
 
     send({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
     assert next_response(2).get("result") is None, "unexpected shutdown result"

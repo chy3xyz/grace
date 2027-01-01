@@ -890,7 +890,14 @@ fn parse_generic_params(mut p: ParseCtx) -> i64 {
             if p.pos == loop_pos { p_bump(mut p) }
             continue
         }
+        let const_st = p_start(p)
         let is_const = p_eat(mut p, TK_CONST)
+        if is_const {
+            p_diag_error(mut p, "post_v05_const_generics",
+                "const generic parameters are post-v0.5 and are never silently ignored",
+                const_st, p_prev_end(p),
+                "pass values as explicit function parameters or specialize with distinct functions")
+        }
         let psym = p_ident_sym(mut p)
         let bst = p.gp_bounds.len()
         if p_eat(mut p, TK_COLON) {
@@ -4254,7 +4261,17 @@ fn parse_item(mut p: ParseCtx) -> i64 {
                 var mf: i64 = parse_item_attrs(mut p) & 0xFFFF
                 if p_eat(mut p, TK_PUB) { mf = mf | FN_PUB }
                 if p_eat(mut p, TK_MUST) { mf = mf | FN_MUST }
-                if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, mf, nsym); p.kid_stk.push(_pk) }
+                if p_at(p, TK_TYPE) {
+                    let dst = p_start(p)
+                    p.pos += 1
+                    let _ = p_ident_sym(mut p)
+                    if p_eat(mut p, TK_EQ) { let _ = parse_type(mut p) }
+                    p_diag_error(mut p, "post_v05_associated_types",
+                        "associated types in traits are post-v0.5 and are never silently ignored",
+                        dst, p_prev_end(p),
+                        "use generic trait parameters `Trait[Item]` or concrete return types")
+                }
+                else if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, mf, nsym); p.kid_stk.push(_pk) }
                 else { p_bump(mut p) }
                 if p.pos == loop_pos { p_bump(mut p) }
             }
@@ -4291,7 +4308,17 @@ fn parse_item(mut p: ParseCtx) -> i64 {
                 var mf: i64 = parse_item_attrs(mut p) & 0xFFFF
                 if p_eat(mut p, TK_PUB) { mf = mf | FN_PUB }
                 if p_eat(mut p, TK_MUST) { mf = mf | FN_MUST }
-                if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, mf, target_sym); p.kid_stk.push(_pk) }
+                if p_at(p, TK_TYPE) {
+                    let dst = p_start(p)
+                    p.pos += 1
+                    let _ = p_ident_sym(mut p)
+                    if p_eat(mut p, TK_EQ) { let _ = parse_type(mut p) }
+                    p_diag_error(mut p, "post_v05_associated_types",
+                        "associated types in impls are post-v0.5 and are never silently ignored",
+                        dst, p_prev_end(p),
+                        "use generic trait parameters `Trait[Item]` or concrete return types")
+                }
+                else if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, mf, target_sym); p.kid_stk.push(_pk) }
                 else { p_bump(mut p) }
                 if p.pos == loop_pos { p_bump(mut p) }
             }

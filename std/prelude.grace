@@ -293,7 +293,6 @@ pub trait Default {
 
 /// Linear resource finalizer consumed by value (`take self`).
 pub trait Close {
-    type Error
     fn close(take self)
 }
 

@@ -1579,6 +1579,14 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
         while i < cl { check_type_node(mut c, ast_child(ty, i)); i += 1 }
         let full_sym: i64 = g_n_sym0[ty]
         let last_sym: i64 = g_n_sym1[ty]
+        let tname = c_sym_str(c, last_sym)
+        if str.eq(tname, "i128") || str.eq(tname, "u128") || str.eq(tname, "f16") {
+            c_diag_error(mut c,
+                "post_v05_scalar_type",
+                str.concat("primitive type `", str.concat(tname, "` is post-v0.5 and is never silently degraded to 64-bit")),
+                g_n_start[ty], g_n_end[ty],
+                "use i64/u64 (bits.mul_u128_hi for 128-bit intermediate math) and math.f16_to_f32/f32_to_f16 for half precision")
+        }
         if full_sym != last_sym {
             let full = c_sym_str(c, full_sym)
             let dot = str.find(full, ".")

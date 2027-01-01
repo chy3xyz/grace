@@ -273,6 +273,13 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
                 pi += 1
             }
             if gaps.len() > 0 { return 1 }
+            let lgaps = pkg_ast_grant_lock_gaps(pkg_ast, pkg_root)
+            var gi: i64 = 0
+            while gi < lgaps.len() {
+                io.eprintln(str.concat("error[grant_lock_attestation]: ", lgaps.get(gi)))
+                gi += 1
+            }
+            if lgaps.len() > 0 { return 1 }
         }
     } else if strict_prod {
         io.eprintln("error[strict_prod]: no package.grace found for production audit")
@@ -1036,6 +1043,385 @@ fn lsp_publish_diags(uri: str, src: str) with fs.Read {
     lsp_send(sb.finish())
 }
 
+/// Returns the byte span `{start, end}` of the JSON object beginning at or after `from`,
+/// respecting quoted strings and nested objects. Used for `contentChanges` parsing.
+fn lsp_json_obj_span(s: str, from: i64) -> (i64, i64) {
+    let n = str.len(s)
+    var p = from
+    while p < n && str.byte_at(s, p) != 123 { p += 1 }
+    if p >= n { return (-1, -1) }
+    var depth: i64 = 0
+    var in_str = false
+    var i = p
+    while i < n {
+        let c = str.byte_at(s, i)
+        if in_str {
+            if c == 92 { i += 2; continue }
+            if c == 34 { in_str = false }
+            i += 1
+            continue
+        }
+        if c == 34 { in_str = true; i += 1; continue }
+        if c == 123 { depth += 1 }
+        else if c == 125 {
+            depth -= 1
+            if depth == 0 { return (p, i + 1) }
+        }
+        i += 1
+    }
+    (-1, -1)
+}
+
+fn lsp_json_str_field(s: str, from: i64, to: i64, key: str) -> str {
+    let pat = str.concat("\"", str.concat(key, "\":\""))
+    let kp = str.find_from(s, pat, from)
+    if kp < 0 || kp + str.len(pat) > to { return "" }
+    let st = kp + str.len(pat)
+    var en = st
+    while en < to {
+        let c = str.byte_at(s, en)
+        if c == 92 { en += 2; continue }
+        if c == 34 { break }
+        en += 1
+    }
+    if en > to { en = to }
+    lsp_unescape_json_str(str.slice(s, st, en))
+}
+
+fn lsp_json_i64_field(s: str, from: i64, to: i64, key: str) -> i64 {
+    let pat = str.concat("\"", str.concat(key, "\":"))
+    let kp = str.find_from(s, pat, from)
+    if kp < 0 || kp + str.len(pat) > to { return -1 }
+    var p = kp + str.len(pat)
+    while p < to && (str.byte_at(s, p) == 32 || str.byte_at(s, p) == 9) { p += 1 }
+    var en = p
+    while en < to {
+        let c = str.byte_at(s, en)
+        if (c >= 48 && c <= 57) || c == 45 { en += 1 }
+        else { break }
+    }
+    if en <= p { return -1 }
+    str.parse_i64_or(str.slice(s, p, en), -1)
+}
+
+fn lsp_line_byte_start(src: str, line_no: i64) -> i64 {
+    if line_no <= 0 { return 0 }
+    var line: i64 = 0
+    var i: i64 = 0
+    let n = str.len(src)
+    while i < n {
+        if str.byte_at(src, i) == 10 {
+            line += 1
+            if line == line_no { return i + 1 }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn lsp_line_slice(src: str, line_no: i64) -> str {
+    let b = lsp_line_bounds(src, line_no)
+    if b.0 < 0 { return "" }
+    str.slice(src, b.0, b.1)
+}
+
+/// LSP positions are UTF-16 code units; Grace source buffers are UTF-8 bytes.
+fn lsp_utf16_to_byte_col(line: str, col: i64) -> i64 {
+    var u: i64 = 0
+    var i: i64 = 0
+    let n = str.len(line)
+    while i < n && u < col {
+        let c = str.byte_at(line, i)
+        if c < 128 { i += 1; u += 1 }
+        else if c < 224 { i += if i + 1 < n { 2 } else { 1 }; u += 1 }
+        else if c < 240 { i += if i + 2 < n { 3 } else { 1 }; u += 1 }
+        else { i += if i + 3 < n { 4 } else { 1 }; u += 2 }
+    }
+    i
+}
+
+fn lsp_byte_to_utf16_col(line: str, byte_col: i64) -> i64 {
+    var u: i64 = 0
+    var i: i64 = 0
+    let n = str.len(line)
+    while i < byte_col && i < n {
+        let c = str.byte_at(line, i)
+        if c < 128 { i += 1; u += 1 }
+        else if c < 224 { i += if i + 1 < n { 2 } else { 1 }; u += 1 }
+        else if c < 240 { i += if i + 2 < n { 3 } else { 1 }; u += 1 }
+        else { i += if i + 3 < n { 4 } else { 1 }; u += 2 }
+    }
+    u
+}
+
+/// Applies LSP `textDocument/didChange` `contentChanges` (full-text or incremental
+/// `range` edits) to the current buffer. Both positions and offsets are exact for UTF-8
+/// sources thanks to UTF-16 <-> byte-column conversion.
+fn lsp_apply_content_changes(src: str, body: str) -> str {
+    let arr_pos = str.find(body, "\"contentChanges\"")
+    if arr_pos < 0 { return str.concat(src, "") }
+    let br = str.find_from(body, "[", arr_pos)
+    if br < 0 { return str.concat(src, "") }
+    var text = src
+    var p = br + 1
+    let blen = str.len(body)
+    var guard: i64 = 0
+    while p < blen && guard < 64 {
+        let sp = lsp_json_obj_span(body, p)
+        if sp.0 < 0 { break }
+        let cs = sp.0
+        let ce = sp.1
+        let new_text = lsp_json_str_field(body, cs, ce, "text")
+        let rp = str.find_from(body, "\"range\":", cs)
+        if rp >= 0 && rp < ce {
+            let rspan = lsp_json_obj_span(body, rp)
+            if rspan.0 < 0 || rspan.1 > ce { break }
+            let stp = str.find_from(body, "\"start\":", rspan.0)
+            let enp = str.find_from(body, "\"end\":", rspan.0)
+            if stp < 0 || enp < 0 || stp >= rspan.1 || enp >= rspan.1 { break }
+            let sts = lsp_json_obj_span(body, stp)
+            let ens = lsp_json_obj_span(body, enp)
+            if sts.0 < 0 || ens.0 < 0 { break }
+            let sl = lsp_json_i64_field(body, sts.0, sts.1, "line")
+            let sc = lsp_json_i64_field(body, sts.0, sts.1, "character")
+            let el = lsp_json_i64_field(body, ens.0, ens.1, "line")
+            let ec = lsp_json_i64_field(body, ens.0, ens.1, "character")
+            if sl < 0 || sc < 0 || el < sl || ec < 0 { break }
+            let tlen = str.len(text)
+            let sb = lsp_line_byte_start(text, sl)
+            let eb = lsp_line_byte_start(text, el)
+            if sb < 0 || eb < 0 || eb > tlen { break }
+            let bst = sb + lsp_utf16_to_byte_col(lsp_line_slice(text, sl), sc)
+            let ben = eb + lsp_utf16_to_byte_col(lsp_line_slice(text, el), ec)
+            if bst > ben || ben > tlen { break }
+            text = str.concat(str.slice(text, 0, bst), str.concat(new_text, str.slice(text, ben, tlen)))
+        } else {
+            text = new_text
+        }
+        p = ce
+        guard += 1
+    }
+    text
+}
+
+/// Collects top-level declaration names and their keyword kinds as flat
+/// `(name, keyword)` pairs. Kept separate from JSON emission so mutable
+/// collections stay local to a single frame (no `mut Dict` parameters).
+fn lsp_decl_names(src: str) -> StrVec {
+    var items = StrVec.with_capacity(64)
+    var st = lsp_scan_state_new()
+    for ln in src.lines() {
+        let can_decl = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
+                       (st.brace_depth == 0 || (st.in_extern_block && st.brace_depth == 1))
+        if can_decl {
+            let d = lsp_parse_decl_line(ln)
+            if str.len(d.kw) > 0 && str.len(d.name) > 0 && items.len() < 240 {
+                items.push(d.name)
+                items.push(d.kw)
+            }
+        }
+        lsp_scan_advance_line(mut st, ln)
+    }
+    items
+}
+
+/// `textDocument/completion`: keyword + local/package declaration prefix completion.
+/// Pure lexical scanning keeps the response bounded and deterministic.
+fn lsp_completion(id: i64, uri: str, src: str, line: i64, col: i64) with fs.Read {
+    let prefix = lsp_word_at(src, line, col)
+    var items = StrVec.with_capacity(256)
+    let kw_csv = "and,as,async,await,break,catch,const,continue,defer,else,enum,extern,false,fn,for,if,impl,in,let,match,mut,not,or,pub,ref,return,self,Self,static,struct,trait,true,try,use,where,while,with"
+    var kp: i64 = 0
+    let kn = str.len(kw_csv)
+    while kp < kn {
+        var ke = kp
+        while ke < kn && str.byte_at(kw_csv, ke) != 44 { ke += 1 }
+        if items.len() < 240 {
+            items.push(str.slice(kw_csv, kp, ke))
+            items.push("kw")
+        }
+        kp = ke + 1
+    }
+    let local = lsp_decl_names(src)
+    var i: i64 = 0
+    while i < local.len() && items.len() < 320 {
+        items.push(local.get(i))
+        items.push(local.get(i + 1))
+        i += 2
+    }
+    let self_path = lsp_uri_to_path(uri)
+    let root = pkg_find_root(self_path)
+    if str.len(root) > 0 {
+        var files = fs.walk_dir(root)
+        var fi: i64 = 0
+        var scanned: i64 = 0
+        while fi < files.len() && scanned < 100 && items.len() < 320 {
+            let f = files.get(fi)
+            if str.ends_with(f, ".grace") && !lsp_should_skip_path(f) &&
+               !str.eq(self_path, str.replace_all(f, "\\", "/"))
+            {
+                scanned += 1
+                let more = lsp_decl_names(fs.read_text(f))
+                var mi: i64 = 0
+                while mi < more.len() && items.len() < 320 {
+                    items.push(more.get(mi))
+                    items.push(more.get(mi + 1))
+                    mi += 2
+                }
+            }
+            fi += 1
+        }
+    }
+    var sb = StringBuilder.with_capacity(1024)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":[")
+    var seen = StrVec.with_capacity(128)
+    var count: i64 = 0
+    i = 0
+    while i + 1 < items.len() && count < 120 {
+        let label = items.get(i)
+        let kw = items.get(i + 1)
+        var dup = false
+        var j: i64 = 0
+        while j < seen.len() {
+            if str.eq(seen.get(j), label) { dup = true; break }
+            j += 1
+        }
+        if str.len(label) > 0 && !dup && str.starts_with(label, prefix) {
+            seen.push(label)
+            if count > 0 { sb.push_byte(44) }
+            let kind = if str.eq(kw, "kw") { 14 }
+                       else if str.eq(kw, "fn") { 3 }
+                       else if str.eq(kw, "struct") { 22 }
+                       else { 6 }
+            sb.push_str("{\"label\":\"")
+            sb.push_str(lsp_json_escape(label))
+            sb.push_str("\",\"kind\":")
+            sb.push_i64(kind)
+            sb.push_str("}")
+            count += 1
+        }
+        i += 2
+    }
+    sb.push_str("]}")
+    lsp_send(sb.finish())
+}
+
+fn lsp_valid_rename_name(name: str) -> bool {
+    let n = str.len(name)
+    if n == 0 { return false }
+    var i: i64 = 0
+    while i < n {
+        if !lsp_is_ident_char(str.byte_at(name, i)) { return false }
+        i += 1
+    }
+    let c = str.byte_at(name, 0)
+    (c >= 65 && c <= 90) || c >= 97 && c <= 122 || c == 95
+}
+
+/// `textDocument/rename`: whole-word replacement within the active document,
+/// skipping comments, strings and character literals to avoid corrupting literals.
+fn lsp_rename(id: i64, uri: str, src: str, line: i64, col: i64, new_name: str) {
+    let old = lsp_word_at(src, line, col)
+    if str.len(old) == 0 || !lsp_valid_rename_name(new_name) {
+        var err = StringBuilder.with_capacity(128)
+        err.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        err.push_i64(id)
+        err.push_str(",\"error\":{\"code\":-32602,\"message\":\"invalid rename target or newName\"}}")
+        lsp_send(err.finish())
+        return
+    }
+    let old_len = str.len(old)
+    var sb = StringBuilder.with_capacity(256)
+    var count: i64 = 0
+    var st = lsp_scan_state_new()
+    var lno: i64 = 0
+    for ln in src.lines() {
+        let n = str.len(ln)
+        var i: i64 = 0
+        while i < n {
+            let c = str.byte_at(ln, i)
+            if st.comment_depth > 0 {
+                if c == 47 && i + 1 < n && str.byte_at(ln, i + 1) == 42 { st.comment_depth += 1; i += 2; continue }
+                if c == 42 && i + 1 < n && str.byte_at(ln, i + 1) == 47 { st.comment_depth -= 1; i += 2; continue }
+                i += 1
+                continue
+            }
+            if st.in_triple_str {
+                if c == 34 && i + 2 < n && str.byte_at(ln, i + 1) == 34 && str.byte_at(ln, i + 2) == 34 {
+                    st.in_triple_str = false; i += 3; continue
+                }
+                i += 1
+                continue
+            }
+            if st.in_str {
+                if c == 92 && i + 1 < n { i += 2; continue }
+                if c == 34 { st.in_str = false }
+                i += 1
+                continue
+            }
+            if c == 47 && i + 1 < n {
+                let nx = str.byte_at(ln, i + 1)
+                if nx == 47 { break }
+                if nx == 42 { st.comment_depth += 1; i += 2; continue }
+            }
+            if c == 34 {
+                if i + 2 < n && str.byte_at(ln, i + 1) == 34 && str.byte_at(ln, i + 2) == 34 {
+                    st.in_triple_str = true; i += 3; continue
+                }
+                st.in_str = true; i += 1; continue
+            }
+            if c == 39 {
+                if i + 1 < n && str.byte_at(ln, i + 1) == 92 {
+                    if i + 3 < n && str.byte_at(ln, i + 3) == 39 { i += 4; continue }
+                } else if i + 2 < n && str.byte_at(ln, i + 2) == 39 {
+                    i += 3; continue
+                }
+            }
+            if c == 123 { st.brace_depth += 1; i += 1; continue }
+            if c == 125 {
+                if st.brace_depth > 0 { st.brace_depth -= 1 }
+                i += 1
+                continue
+            }
+            if lsp_is_ident_char(c) {
+                let wst = i
+                while i < n && lsp_is_ident_char(str.byte_at(ln, i)) { i += 1 }
+                if i - wst == old_len && str.eq(str.slice(ln, wst, i), old) {
+                    if count > 0 { sb.push_byte(44) }
+                    sb.push_str("{\"range\":{\"start\":{\"line\":")
+                    sb.push_i64(lno)
+                    sb.push_str(",\"character\":")
+                    sb.push_i64(lsp_byte_to_utf16_col(ln, wst))
+                    sb.push_str("},\"end\":{\"line\":")
+                    sb.push_i64(lno)
+                    sb.push_str(",\"character\":")
+                    sb.push_i64(lsp_byte_to_utf16_col(ln, i))
+                    sb.push_str("}},\"newText\":\"")
+                    sb.push_str(lsp_json_escape(new_name))
+                    sb.push_str("\"}")
+                    count += 1
+                }
+                continue
+            }
+            i += 1
+        }
+        lsp_scan_advance_line(mut st, ln)
+        lno += 1
+    }
+    let edits_json = sb.finish()
+    var resp = StringBuilder.with_capacity(str.len(edits_json) + 128)
+    resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    resp.push_i64(id)
+    resp.push_str(",\"result\":{\"changes\":{\"")
+    resp.push_str(lsp_json_escape(uri))
+    resp.push_str("\":[")
+    resp.push_str(edits_json)
+    resp.push_str("]}}}")
+    lsp_send(resp.finish())
+}
+
 pub fn cmd_lsp() -> i64 with fs.Read {
     loop {
         var content_len: i64 = 0
@@ -1059,7 +1445,7 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             var resp = StringBuilder.with_capacity(256)
             resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             resp.push_i64(id)
-            resp.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"grace-lsp\",\"version\":\"0.2.0\"}}}")
+            resp.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"renameProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"grace-lsp\",\"version\":\"0.3.0\"}}}")
             lsp_send(resp.finish())
         } else if str.eq(method, "shutdown") {
             let id = doc.get_i64("id")
@@ -1072,23 +1458,31 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             return 0
         } else if str.eq(method, "textDocument/didOpen") || str.eq(method, "textDocument/didChange") {
             let uri_pos = str.find(body, "\"uri\":\"")
-            let txt_pos = str.find(body, "\"text\":\"")
-            if uri_pos >= 0 && txt_pos >= 0 {
+            if uri_pos >= 0 {
                 let u_st = uri_pos + 7
                 let u_en = str.find_from(body, "\"", u_st)
                 if u_en > u_st {
                     let uri = str.slice(body, u_st, u_en)
-                    let t_st = txt_pos + 8
-                    var t_en = t_st
-                    let blen = str.len(body)
-                    while t_en < blen {
-                        let c = str.byte_at(body, t_en)
-                        if c == 92 { t_en += 2; continue }
-                        if c == 34 { break }
-                        t_en += 1
+                    var unesc = ""
+                    if str.eq(method, "textDocument/didChange") {
+                        let prev = lsp_doc_get(uri)
+                        unesc = lsp_apply_content_changes(if prev.0 { prev.1 } else { "" }, body)
+                    } else {
+                        let txt_pos = str.find(body, "\"text\":\"")
+                        if txt_pos >= 0 {
+                            let t_st = txt_pos + 8
+                            var t_en = t_st
+                            let blen = str.len(body)
+                            while t_en < blen {
+                                let c = str.byte_at(body, t_en)
+                                if c == 92 { t_en += 2; continue }
+                                if c == 34 { break }
+                                t_en += 1
+                            }
+                            let raw_src = str.slice(body, t_st, t_en)
+                            unesc = lsp_unescape_json_str(raw_src)
+                        }
                     }
-                    let raw_src = str.slice(body, t_st, t_en)
-                    let unesc = lsp_unescape_json_str(raw_src)
                     lsp_doc_set(uri, unesc)
                     lsp_publish_diags(uri, unesc)
                 }
@@ -1107,6 +1501,21 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             lsp_symbol_result(method, doc.get_i64("id"), uri, src,
                 doc.get_path_i64("params.position.line"),
                 doc.get_path_i64("params.position.character"))
+        } else if str.eq(method, "textDocument/completion") {
+            let uri = doc.get_path("params.textDocument.uri")
+            let doc_res = lsp_doc_get(uri)
+            let src = if doc_res.0 { doc_res.1 } else { "" }
+            lsp_completion(doc.get_i64("id"), uri, src,
+                doc.get_path_i64("params.position.line"),
+                doc.get_path_i64("params.position.character"))
+        } else if str.eq(method, "textDocument/rename") {
+            let uri = doc.get_path("params.textDocument.uri")
+            let doc_res = lsp_doc_get(uri)
+            let src = if doc_res.0 { doc_res.1 } else { "" }
+            lsp_rename(doc.get_i64("id"), uri, src,
+                doc.get_path_i64("params.position.line"),
+                doc.get_path_i64("params.position.character"),
+                lsp_json_str_field(body, 0, str.len(body), "newName"))
         }
     }
     0

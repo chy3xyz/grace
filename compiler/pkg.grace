@@ -1718,6 +1718,105 @@ pub fn pkg_verify_lockfile(pkg_root: str) -> i64 with fs.Read {
     0
 }
 
+fn pkg_is_hex40(s: str) -> bool {
+    if str.len(s) != 40 { return false }
+    var i: i64 = 0
+    while i < 40 {
+        let c = str.byte_at(s, i)
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+fn pkg_gap_msg(prefix: str, a: str, mid: str, b: str, suffix: str) -> str {
+    str.concat(str.concat(str.concat(str.concat(prefix, a), mid), b), suffix)
+}
+
+/// Production attestation between `Grant { via: [...] }` and `grace.lock`:
+/// every granted path's root dependency must be content-pinned in the lockfile
+/// (with an installed directory matching its digest), and git dependencies must
+/// pin a full 40-character commit SHA. Fail-closed under `grace audit --strict-prod`.
+pub fn pkg_ast_grant_lock_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Read {
+    var gaps = StrVec.with_capacity(8)
+    var via_csv = StrVec.with_capacity(8)
+    var caps_csv = StrVec.with_capacity(8)
+    var ffi_tiers = StrVec.with_capacity(8)
+    var ffi_libs = StrVec.with_capacity(8)
+    pkg_ast_read_grants(ast, mut via_csv, mut caps_csv, mut ffi_tiers, mut ffi_libs)
+
+    var aliases = StrVec.with_capacity(8)
+    var kinds = StrVec.with_capacity(8)
+    var specs = StrVec.with_capacity(8)
+    var refs = StrVec.with_capacity(8)
+    pkg_ast_read_deps(ast, mut aliases, mut kinds, mut specs, mut refs)
+    var di: i64 = 0
+    while di < aliases.len() {
+        if str.eq(kinds.get(di), "git") && !pkg_is_hex40(refs.get(di)) {
+            gaps.push(pkg_gap_msg("git dependency `", aliases.get(di),
+                "` uses non-pinned rev `", refs.get(di),
+                "`; pin a 40-character commit SHA"))
+        }
+        di += 1
+    }
+
+    if via_csv.len() == 0 { return gaps }
+    let lpath = fs.path_join(pkg_root, "grace.lock")
+    if !fs.is_file(lpath) {
+        gaps.push("Grant.via present but grace.lock missing; run `grace pkg lock`")
+        return gaps
+    }
+    let raw_lock = fs.read_text(lpath)
+    var lock_lines = raw_lock.lines()
+    var vi: i64 = 0
+    while vi < via_csv.len() {
+        let via = via_csv.get(vi)
+        let slash = str.find(via, "/")
+        let root_alias = if slash >= 0 { str.slice(via, 0, slash) } else { via }
+        var row = ""
+        var li: i64 = 0
+        while li < lock_lines.len() {
+            let parts = str.split(lock_lines.get(li).trim(), "\t")
+            if parts.len() >= 5 && str.eq(parts.get(0), root_alias) {
+                row = lock_lines.get(li).trim()
+                break
+            }
+            li += 1
+        }
+        if str.len(row) == 0 {
+            gaps.push(pkg_gap_msg("Grant.via `", via,
+                "` root dependency `", root_alias, "` is not present in grace.lock"))
+            vi += 1
+            continue
+        }
+        let parts = str.split(row, "\t")
+        let expect = if parts.len() >= 6 { str.trim(parts.get(5)) } else { "" }
+        if !str.starts_with(expect, "sha256:") {
+            gaps.push(pkg_gap_msg("Grant.via `", via,
+                "` root dependency `", root_alias, "` has no sha256 content digest in grace.lock"))
+            vi += 1
+            continue
+        }
+        var pinned = Dict.new()
+        pinned.set(root_alias, parts.get(4))
+        let dir = pkg_dep_dir_ro(pkg_root, root_alias, parts.get(1), parts.get(2), parts.get(3), pinned)
+        if !fs.is_dir(dir) {
+            gaps.push(pkg_gap_msg("Grant.via `", via,
+                "` root dependency `", root_alias, "` is not installed at its locked path"))
+        } else if !str.eq(pkg_dir_digest(dir), str.slice(expect, 7, str.len(expect))) {
+            gaps.push(pkg_gap_msg("Grant.via `", via,
+                "` root dependency `", root_alias, "` content digest differs from grace.lock"))
+        }
+        vi += 1
+    }
+    gaps
+}
+
+pub fn pkg_prod_grant_gaps(pkg_root: str) -> StrVec with fs.Read {
+    pkg_ast_grant_lock_gaps(pkg_ast_load(pkg_root), pkg_root)
+}
+
 fn pkg_write_lockfile(
     pkg_root: str,
     aliases: StrVec,

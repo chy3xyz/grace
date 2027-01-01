@@ -68,4 +68,7 @@ python3 "$ROOT/tools/diff_fuzz.py" --grace "$GRACE" --count "$FUZZ_COUNT" --seed
 
 echo "==> security_baseline"
 sh "$ROOT/tools/security_baseline.sh"
+
+echo "==> release_attest selftest"
+python3 "$ROOT/tools/release_attest.py" selftest
 echo "==> All quality checks passed"
