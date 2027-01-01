@@ -4265,11 +4265,28 @@ fn parse_item(mut p: ParseCtx) -> i64 {
                     let dst = p_start(p)
                     p.pos += 1
                     let _ = p_ident_sym(mut p)
+                    if p_eat(mut p, TK_COLON) {
+                        let _ = parse_type(mut p)
+                        while p_eat(mut p, TK_PLUS) { let _ = parse_type(mut p) }
+                    }
                     if p_eat(mut p, TK_EQ) { let _ = parse_type(mut p) }
+                    let _ = p_eat(mut p, TK_SEMI)
                     p_diag_error(mut p, "post_v05_associated_types",
                         "associated types in traits are post-v0.5 and are never silently ignored",
                         dst, p_prev_end(p),
                         "use generic trait parameters `Trait[Item]` or concrete return types")
+                }
+                else if p_at(p, TK_CONST) {
+                    let dst = p_start(p)
+                    p.pos += 1
+                    let _ = p_ident_sym(mut p)
+                    if p_eat(mut p, TK_COLON) { let _ = parse_type(mut p) }
+                    if p_eat(mut p, TK_EQ) { let _ = parse_expr(mut p) }
+                    let _ = p_eat(mut p, TK_SEMI)
+                    p_diag_error(mut p, "post_v05_associated_types",
+                        "associated constants in traits are post-v0.5 and are never silently ignored",
+                        dst, p_prev_end(p),
+                        "use a module-level `const` or a trait method returning the constant")
                 }
                 else if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, mf, nsym); p.kid_stk.push(_pk) }
                 else { p_bump(mut p) }
@@ -4313,10 +4330,23 @@ fn parse_item(mut p: ParseCtx) -> i64 {
                     p.pos += 1
                     let _ = p_ident_sym(mut p)
                     if p_eat(mut p, TK_EQ) { let _ = parse_type(mut p) }
+                    let _ = p_eat(mut p, TK_SEMI)
                     p_diag_error(mut p, "post_v05_associated_types",
                         "associated types in impls are post-v0.5 and are never silently ignored",
                         dst, p_prev_end(p),
                         "use generic trait parameters `Trait[Item]` or concrete return types")
+                }
+                else if p_at(p, TK_CONST) {
+                    let dst = p_start(p)
+                    p.pos += 1
+                    let _ = p_ident_sym(mut p)
+                    if p_eat(mut p, TK_COLON) { let _ = parse_type(mut p) }
+                    if p_eat(mut p, TK_EQ) { let _ = parse_expr(mut p) }
+                    let _ = p_eat(mut p, TK_SEMI)
+                    p_diag_error(mut p, "post_v05_associated_types",
+                        "associated constants in impls are post-v0.5 and are never silently ignored",
+                        dst, p_prev_end(p),
+                        "use a module-level `const` or an impl method returning the constant")
                 }
                 else if p_at(p, TK_FN) { let _pk = parse_fn_item(mut p, mf, target_sym); p.kid_stk.push(_pk) }
                 else { p_bump(mut p) }

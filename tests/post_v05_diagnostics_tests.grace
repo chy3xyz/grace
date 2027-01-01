@@ -42,6 +42,23 @@ test "post-v0.5 scalar type annotations are rejected instead of silently degradi
     }
     let ok = check_src(gbin, dir, "use std.math\nfn main() -> i64 { let _x: i64 = math.f16_to_f32(0x3C00) as i64; 0 }\n")
     assert ok.0 == 0, str.concat(ok.1, ok.2)
+
+    // `extern` and `trait` method signatures must also fail closed on `i128`/`u128`/`f16`.
+    let r_ext = check_src(gbin, dir,
+        "extern \"C\" {\n    fn ext_mul(a: i128) -> f16\n}\nfn main() -> i64 { 0 }\n")
+    assert r_ext.0 != 0, r_ext.1
+    assert str.contains(r_ext.2, "post_v05_scalar_type"), r_ext.2
+
+    let r_trait_sig = check_src(gbin, dir,
+        "trait Half {\n    fn to_half(self, x: f16) -> u128\n}\nfn main() -> i64 { 0 }\n")
+    assert r_trait_sig.0 != 0, r_trait_sig.1
+    assert str.contains(r_trait_sig.2, "post_v05_scalar_type"), r_trait_sig.2
+
+    // User-defined module-qualified type `mymod.f16` must NOT be falsely rejected!
+    let _ = fs.write_text(fs.path_join(dir, "mymod.grace"), "pub struct f16 {\n    pub bits: i64,\n}\n")
+    let r_mod_ok = check_src(gbin, dir,
+        "use mymod\nfn main() -> i64 {\n    let v: mymod.f16 = mymod.f16 { bits: 1 }\n    v.bits - 1\n}\n")
+    assert r_mod_ok.0 == 0, str.concat(r_mod_ok.1, r_mod_ok.2)
 }
 
 test "const generic parameters fail closed instead of being discarded" {
@@ -54,7 +71,7 @@ test "const generic parameters fail closed instead of being discarded" {
     assert str.contains(r.2, "post_v05_const_generics"), r.2
 }
 
-test "associated types in traits and impls fail closed instead of being skipped" {
+test "associated types and constants in traits and impls fail closed instead of being skipped" {
     let dir = fs.path_join(sys.temp_dir(), str.concat("grace_p2_assoc_", str.from_i64(sys.pid())))
     defer { let _ = fs.remove_all(dir) }
     let _ = fs.mkdir_all(dir)
@@ -68,6 +85,16 @@ test "associated types in traits and impls fail closed instead of being skipped"
         "trait Iter { fn next(self) -> i64 }\nstruct C { v: i64 }\nimpl Iter for C { type Item = i64; fn next(self) -> i64 { self.v } }\nfn main() -> i64 { 0 }\n")
     assert r_impl.0 != 0, r_impl.1
     assert str.contains(r_impl.2, "post_v05_associated_types"), r_impl.2
+
+    let r_trait_const = check_src(gbin, dir,
+        "trait Sized { const BYTES: i64 = 8; fn size(self) -> i64 }\nfn main() -> i64 { 0 }\n")
+    assert r_trait_const.0 != 0, r_trait_const.1
+    assert str.contains(r_trait_const.2, "post_v05_associated_types"), r_trait_const.2
+
+    let r_impl_const = check_src(gbin, dir,
+        "trait Sized { fn size(self) -> i64 }\nstruct C { v: i64 }\nimpl Sized for C { const BYTES: i64 = 8; fn size(self) -> i64 { self.v } }\nfn main() -> i64 { 0 }\n")
+    assert r_impl_const.0 != 0, r_impl_const.1
+    assert str.contains(r_impl_const.2, "post_v05_associated_types"), r_impl_const.2
 
     let ok = check_src(gbin, dir,
         "trait Iter[Item] { fn next(self) -> Item }\nstruct C { v: i64 }\nimpl Iter[i64] for C { fn next(self) -> i64 { self.v } }\nfn main() -> i64 { C { v: 7 }.next() }\n")

@@ -1579,13 +1579,15 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
         while i < cl { check_type_node(mut c, ast_child(ty, i)); i += 1 }
         let full_sym: i64 = g_n_sym0[ty]
         let last_sym: i64 = g_n_sym1[ty]
-        let tname = c_sym_str(c, last_sym)
-        if str.eq(tname, "i128") || str.eq(tname, "u128") || str.eq(tname, "f16") {
-            c_diag_error(mut c,
-                "post_v05_scalar_type",
-                str.concat("primitive type `", str.concat(tname, "` is post-v0.5 and is never silently degraded to 64-bit")),
-                g_n_start[ty], g_n_end[ty],
-                "use i64/u64 (bits.mul_u128_hi for 128-bit intermediate math) and math.f16_to_f32/f32_to_f16 for half precision")
+        if full_sym == last_sym {
+            let tname = c_sym_str(c, last_sym)
+            if str.eq(tname, "i128") || str.eq(tname, "u128") || str.eq(tname, "f16") {
+                c_diag_error(mut c,
+                    "post_v05_scalar_type",
+                    str.concat("primitive type `", str.concat(tname, "` is post-v0.5 and is never silently degraded to 64-bit")),
+                    g_n_start[ty], g_n_end[ty],
+                    "use i64/u64 (bits.mul_u128_hi for 128-bit intermediate math) and math.f16_to_f32/f32_to_f16 for half precision")
+            }
         }
         if full_sym != last_sym {
             let full = c_sym_str(c, full_sym)
@@ -10785,11 +10787,40 @@ const CTASK_ENUM: i64   = 3
 const CTASK_ALIAS: i64  = 4
 const CTASK_GLOBAL: i64 = 5
 const CTASK_TEST: i64   = 6
+const CTASK_SIGS: i64   = 7
+
+fn check_fn_sig_types(mut c: ChkCtx, f: i64) {
+    c.cur_mod = g_n_mod[f]
+    let ret_ty: i64 = g_n_i1[f]
+    if ret_ty >= 0 { check_type_node(mut c, ret_ty) }
+    let n = ast_clen(f)
+    var i: i64 = 0
+    while i < n {
+        let ch = ast_child(f, i)
+        if g_n_kind[ch] == NK_PARAM {
+            let pty: i64 = g_n_i1[ch]
+            if pty >= 0 { check_type_node(mut c, pty) }
+        }
+        i += 1
+    }
+}
 
 fn chk_run_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
     c.cur_task_idx = task_idx
     if tk == CTASK_FN {
         check_fn_node(mut c, nid, owner)
+        return
+    }
+    if tk == CTASK_SIGS {
+        c.cur_mod = g_n_mod[nid]
+        var si: i64 = 0
+        while si < ast_clen(nid) {
+            let mf = ast_child(nid, si)
+            if g_n_kind[mf] == NK_FN {
+                check_fn_sig_types(mut c, mf)
+            }
+            si += 1
+        }
         return
     }
     if tk == CTASK_STRUCT {
@@ -11228,6 +11259,10 @@ pub fn check_module(mod_node: i64) -> i64 {
         } else if (k == NK_CONST || k == NK_STATIC) && g_mod_from_gmeta[mid] == 0 {
             let w = g_n_end[it] - g_n_start[it] + 1
             t_kind.push(CTASK_GLOBAL); t_nid.push(it); t_owner.push(0); t_wt.push(w)
+            total_wt += w
+        } else if (k == NK_TRAIT || k == NK_EXTERN) && g_mod_from_gmeta[mid] == 0 {
+            let w = g_n_end[it] - g_n_start[it] + 1
+            t_kind.push(CTASK_SIGS); t_nid.push(it); t_owner.push(0); t_wt.push(w)
             total_wt += w
         } else if k == NK_TEST {
             let w = g_n_end[it] - g_n_start[it] + 1

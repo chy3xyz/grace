@@ -121,14 +121,15 @@ do
   fi
 done
 
-(cd "${DIST_DIR}" && sha256sum grace-* | sort -k2 > SHA256SUMS.txt && cat SHA256SUMS.txt)
-
-# Generate SPDX 2.3 SBOM + provenance + checksums attestation.
+# Generate SHA256SUMS.txt, SPDX 2.3 SBOM, and PROVENANCE.json attestation.
 # Signing is explicit: pass --sign-cmd (and --require-signature for release gating).
+# SHA256SUMS.txt.sig is a detached signature over SHA256SUMS.txt (all archive digests).
 python3 tools/release_attest.py generate --dist "${DIST_DIR}" --version "${TAG}" \
   --require-signature \
-  --sign-cmd "gpg --detach-sign --armor --batch --yes --local-user ${SIGNING_KEY_ID}"
-python3 tools/release_attest.py verify --dist "${DIST_DIR}" --require-signature
+  --sign-cmd "gpg --detach-sign --armor --batch --yes --local-user ${SIGNING_KEY_ID} --output {file}.sig {file}"
+cat "${DIST_DIR}/SHA256SUMS.txt"
+python3 tools/release_attest.py verify --dist "${DIST_DIR}" --require-signature \
+  --verify-cmd "gpg --verify {sig} {file}"
 ```
 
 Verify the native host binary prints the expected version:
@@ -160,7 +161,7 @@ Verify the published release and assets:
 gh release view "${TAG}"
 ```
 
-If no signing key is configured, omit `--sign-cmd` and `--require-signature`; `PROVENANCE.json` then records `"signature": null` and the release is explicitly unsigned. Never claim a signature that was not produced. Consumers can verify any release with `python3 tools/release_attest.py verify --dist <dir> --require-signature [--verify-cmd "..."]`.
+If no signing key is configured, omit `--sign-cmd` and `--require-signature`; `PROVENANCE.json` then records `"signature": null` and the release is explicitly unsigned. Never claim a signature that was not produced. `SHA256SUMS.txt.sig` cryptographically covers `SHA256SUMS.txt` (all release archive digests); `PROVENANCE.json` and `sbom.spdx.json` are cross-checked for consistency against `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` by `release_attest.py verify` (they are not separately signed). Consumers can verify any release with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "gpg --verify {sig} {file}"`.
 
 ## Release Asset Naming
 

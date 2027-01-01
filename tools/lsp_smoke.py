@@ -21,8 +21,11 @@ _DEFAULT_GRACE = (
 GRACE = os.environ.get("GRACE", str(_DEFAULT_GRACE))
 
 
-def frame(obj):
-    body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+def frame(obj, compact=True, ensure_ascii=False):
+    if compact:
+        body = json.dumps(obj, separators=(",", ":"), ensure_ascii=ensure_ascii).encode("utf-8")
+    else:
+        body = json.dumps(obj, ensure_ascii=ensure_ascii).encode("utf-8")
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
 
@@ -57,8 +60,8 @@ def main():
     )
     messages = read_frames(proc.stdout)
 
-    def send(obj):
-        proc.stdin.write(frame(obj))
+    def send(obj, compact=True, ensure_ascii=False):
+        proc.stdin.write(frame(obj, compact=compact, ensure_ascii=ensure_ascii))
         proc.stdin.flush()
 
     def next_response(expected_id):
@@ -150,9 +153,19 @@ def main():
     # original range without leaving duplicated trailing lines.
     def apply_text_edits(text, edits):
         lines = text.splitlines(keepends=True)
+        def utf16_to_py_idx(line_str, u16_col):
+            u = 0
+            for idx, ch in enumerate(line_str):
+                if u >= u16_col:
+                    return idx
+                u += 2 if ord(ch) > 0xFFFF else 1
+            return len(line_str)
         def offset(pos):
             ln, ch = pos["line"], pos["character"]
-            return sum(len(lines[i]) for i in range(min(ln, len(lines)))) + ch
+            base = sum(len(lines[i]) for i in range(min(ln, len(lines))))
+            if ln < len(lines):
+                return base + utf16_to_py_idx(lines[ln], ch)
+            return base + ch
         for ed in reversed(edits):
             s = offset(ed["range"]["start"])
             e = offset(ed["range"]["end"])
@@ -320,6 +333,139 @@ def main():
     bad_ren = next_response(15)
     assert bad_ren.get("error", {}).get("code") == -32602, f"expected invalid rename error: {bad_ren}"
     print("ok: rename skipped strings/comments and rejected invalid identifier")
+
+    # 1. Regression: rename must ignore triple-quoted strings, NOT skip code after
+    #    multi-line `/* ... */` comments, and reject numeric literals, keywords, and
+    #    cursor-inside-string/comment rename targets.
+    edge_uri = "file:///tmp/grace_lsp_edges.grace"
+    edge_src = (
+        "fn alpha() -> i64 {\n"
+        "    let s = \"\"\"\n"
+        "alpha inside triple string\n"
+        "\"\"\"\n"
+        "    /*\n"
+        "    alpha inside block comment\n"
+        "    */\n"
+        "    let _ = \"中文😀\"; alpha()\n"
+        "    let n = 123\n"
+        "    n\n"
+        "}\n"
+        "fn also() -> i64 { 0 }\n"
+    )
+    # Use spaced JSON (`compact=False`) AND `\uXXXX` escapes (`ensure_ascii=True`)!
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": edge_uri, "languageId": "grace", "version": 1,
+                                    "text": edge_src}},
+    }, compact=False, ensure_ascii=True)
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == edge_uri:
+            break
+    else:
+        raise RuntimeError("no diagnostics published for spaced/unicode didOpen")
+
+    # Line 7: `    let _ = "中文😀"; alpha()`
+    # UTF-16 column of `alpha`: len("    let _ = \"") (13) + 1(中) + 1(文) + 2(😀) + len("\"; ") (3) = 20.
+    u16_alpha_col = 20
+    send({"jsonrpc": "2.0", "id": 16, "method": "textDocument/definition",
+          "params": {"textDocument": {"uri": edge_uri},
+                     "position": {"line": 7, "character": u16_alpha_col + 2}}}, compact=False)
+    edef = next_response(16).get("result")
+    assert edef and edef["range"]["start"] == {"line": 0, "character": 3}, f"UTF-16 definition failed: {edef}"
+    send({"jsonrpc": "2.0", "id": 17, "method": "textDocument/hover",
+          "params": {"textDocument": {"uri": edge_uri},
+                     "position": {"line": 7, "character": u16_alpha_col + 2}}}, compact=False)
+    ehov = next_response(17).get("result", {})
+    assert "fn alpha" in ehov.get("contents", {}).get("value", ""), f"UTF-16 hover failed: {ehov}"
+
+    # Mid-word completion at `al|pha` (UTF-16 col 22 on line 7 -> prefix "al") must return BOTH `alpha` and `also`!
+    send({"jsonrpc": "2.0", "id": 18, "method": "textDocument/completion",
+          "params": {"textDocument": {"uri": edge_uri},
+                     "position": {"line": 7, "character": u16_alpha_col + 2}}}, compact=False)
+    mid_labels = [it["label"] for it in next_response(18).get("result", [])]
+    assert "alpha" in mid_labels and "also" in mid_labels, f"mid-word UTF-16 completion failed: {mid_labels}"
+    print("ok: UTF-16 definition, hover, and mid-word completion (`al|pha`) succeeded")
+
+    # Rename from UTF-16 offset after non-ASCII + emoji: must rename BOTH line 0 AND line 7
+    # (after multi-line `/* ... */`), while skipping `"""..."""` (line 2) and `/* ... */` (line 5)!
+    send({"jsonrpc": "2.0", "id": 19, "method": "textDocument/rename",
+          "params": {"textDocument": {"uri": edge_uri},
+                     "position": {"line": 7, "character": u16_alpha_col + 1},
+                     "newName": "gamma"}}, compact=False)
+    eren = next_response(19).get("result", {})
+    eedits = eren.get("changes", {}).get(edge_uri, [])
+    assert len(eedits) == 2, f"expected 2 rename edits (decl + call after block comment), got: {eedits}"
+    assert eedits[0]["range"]["start"] == {"line": 0, "character": 3}, eedits
+    assert eedits[1]["range"]["start"] == {"line": 7, "character": u16_alpha_col}, eedits
+    renamed_src = apply_text_edits(edge_src, eedits)
+    assert "alpha inside triple string" in renamed_src, renamed_src
+    assert "alpha inside block comment" in renamed_src, renamed_src
+    assert 'let _ = "中文😀"; gamma()' in renamed_src, renamed_src
+    print("ok: rename skipped triple-string/block-comment and renamed UTF-16 call after block comment")
+
+    # Reject renaming numeric literal (`123`), keyword target (`fn`), keyword newName (`fn`),
+    # and cursors inside triple string, block comment, regular string (`"alpha"`), and line comment (`// 注释 alpha`)!
+    reject_cases = [
+        (20, edge_uri, {"line": 8, "character": 13}, "num_lit", "numeric literal 123"),
+        (21, edge_uri, {"line": 0, "character": 0}, "my_fn", "keyword target fn"),
+        (22, edge_uri, {"line": 0, "character": 3}, "fn", "keyword newName fn"),
+        (23, edge_uri, {"line": 2, "character": 2}, "gamma", "cursor inside triple string"),
+        (24, edge_uri, {"line": 5, "character": 6}, "gamma", "cursor inside block comment"),
+        (25, incr_uri, {"line": 2, "character": 16}, "gamma", "cursor inside regular string"),
+        (26, incr_uri, {"line": 0, "character": 7}, "gamma", "cursor inside line comment"),
+    ]
+    for rid, target_uri, pos, new_nm, desc in reject_cases:
+        send({"jsonrpc": "2.0", "id": rid, "method": "textDocument/rename",
+              "params": {"textDocument": {"uri": target_uri}, "position": pos, "newName": new_nm}}, compact=False)
+        r = next_response(rid)
+        assert r.get("error", {}).get("code") == -32602, f"expected -32602 for {desc}, got: {r}"
+    print("ok: rename rejected numeric literal, keywords, and string/comment cursor positions")
+
+    # 2. Regression: reversed JSON key order (`contentChanges` before `textDocument`,
+    #    `text` before `range`), spaced JSON + `\uXXXX` escapes, and >64 incremental edits (70 edits)!
+    rev_uri = "file:///tmp/grace_lsp_rev.grace"
+    rev_src = "fn init_fn() -> i64 { 0 }\n"
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": rev_uri, "languageId": "grace", "version": 1,
+                                    "text": rev_src}},
+    }, compact=False)
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == rev_uri:
+            break
+    # Reversed key order: contentChanges BEFORE textDocument, text BEFORE range; 70 incremental edits!
+    # Edit 0 inserts a Unicode comment `// 注释\n` encoded via `\uXXXX` (`ensure_ascii=True`).
+    # Edit 1 replaces `init_fn` on line 1 with `f` (len 1), then 68 edits append `a` one char at a time -> `f` + 68*'a' (69 chars).
+    changes = [
+        {"text": "// 注释\n", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}},
+        {"text": "f", "range": {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 10}}},
+    ]
+    for k in range(68):
+        col = 4 + k
+        changes.append({
+            "text": "a",
+            "range": {"start": {"line": 1, "character": col}, "end": {"line": 1, "character": col}},
+        })
+    assert len(changes) == 70
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didChange",
+        "params": {
+            "contentChanges": changes,
+            "textDocument": {"version": 2, "uri": rev_uri},
+        },
+    }, compact=False, ensure_ascii=True)
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == rev_uri:
+            assert msg["params"]["diagnostics"] == [], f"unexpected diagnostics after 70 edits: {msg}"
+            break
+    else:
+        raise RuntimeError("no diagnostics published after reversed-key 70-edit didChange")
+    send({"jsonrpc": "2.0", "id": 27, "method": "textDocument/documentSymbol",
+          "params": {"textDocument": {"uri": rev_uri}}}, compact=False)
+    rev_syms = next_response(27).get("result", [])
+    expected_name = "f" + ("a" * 68)
+    assert [s["name"] for s in rev_syms] == [expected_name], f"70 edits / reversed key order failed: {rev_syms}"
+    print("ok: reversed key order, spaced JSON, \\uXXXX escapes, and 70 incremental edits preserved buffer")
 
     send({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
     assert next_response(2).get("result") is None, "unexpected shutdown result"

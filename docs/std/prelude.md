@@ -79,7 +79,6 @@ Default zero/empty value constructor for a type.
 
 ```grace
 pub trait Close {
-    type Error
     fn close(take self)
 }
 ```
@@ -166,7 +165,7 @@ Result of a total ordering comparison between two values.
 
 ## Functions
 
-### `identity_i64` · [L301](https://github.com/egoist/grace/blob/master/std/prelude.grace#L301)
+### `identity_i64` · [L300](https://github.com/egoist/grace/blob/master/std/prelude.grace#L300)
 
 ```grace
 pub fn identity_i64(x: i64) -> i64
