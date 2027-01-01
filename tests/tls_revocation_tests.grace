@@ -11,6 +11,7 @@ use std.crypto
 use std.tls
 use std.tls.{TlsConfig, TlsServerConfig, TlsStream, RevocationPolicy, OcspResult}
 use std.net.{TcpListener}
+use std.sync.{AtomicI64}
 use std.thread
 
 const NOW: i64 = 1798820185               // inside long-lived vector validity window (2027..2095)
@@ -615,20 +616,20 @@ fn ocsp_handshake(scfg: TlsServerConfig, ccfg: TlsConfig, expect_ok: bool, expec
     var lst = TcpListener.bind("127.0.0.1", 0)
     assert(lst.is_valid(), "revocation listener bind")
     defer { lst.close() }
-    var srv_rc = Vec[i64].zeroed(1)
-    srv_rc[0] = -99
+    let accept_lst = TcpListener { fd: lst.fd, port: lst.port }
+    let srv_rc = AtomicI64.new(-99)
     thread.scope(|s| {
         let _ = s.spawn(|| {
-            let sock = lst.accept()
+            let sock = accept_lst.accept()
             sock.set_timeout_ms(3000)
             var srv = TlsStream.accept(sock, scfg)
             defer { srv.close() }
-            if !srv.is_valid() { srv_rc[0] = -1; return }
+            if !srv.is_valid() { srv_rc.store(-1); return }
             var req = Bytes.new()
             let n = srv.read_into(mut req, 64)
-            if n <= 0 { srv_rc[0] = -2; return }
-            if !srv.write_all(Bytes.from_str("pong:" + req.to_str())) { srv_rc[0] = -3; return }
-            srv_rc[0] = 0
+            if n <= 0 { srv_rc.store(-2); return }
+            if !srv.write_all(Bytes.from_str("pong:" + req.to_str())) { srv_rc.store(-3); return }
+            srv_rc.store(0)
         })
         var cli = TlsStream.connect_config("localhost", lst.port, ccfg)
         defer { cli.close() }
@@ -647,8 +648,8 @@ fn ocsp_handshake(scfg: TlsServerConfig, ccfg: TlsConfig, expect_ok: bool, expec
             }
         }
     })
-    if expect_ok { assert(srv_rc[0] == 0, "OCSP stapling server clean") }
-    else { assert(srv_rc[0] != 0, "OCSP stapling server rejected") }
+    if expect_ok { assert(srv_rc.load() == 0, "OCSP stapling server clean") }
+    else { assert(srv_rc.load() != 0, "OCSP stapling server rejected") }
 }
 
 test "TLS 1.3 status_request stapling: good accepted, missing/revoked/bad-signature fail closed" {

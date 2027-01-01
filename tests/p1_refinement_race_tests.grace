@@ -23,13 +23,18 @@ fn check_snippet(dir: str, name: str, source: str) -> i64 with fs.Write {
 }
 
 fn run_snippet(dir: str, name: str, source: str, opt: str) -> i64 with fs.Write {
+    run_snippet_args(dir, name, source, opt, "")
+}
+
+fn run_snippet_args(dir: str, name: str, source: str, opt1: str, opt2: str) -> i64 with fs.Write {
     let path = fs.path_join(dir, name + ".grace")
     assert fs.write_text(path, source)
     let grace_bin = sys.env("GRACE_TEST_BIN") ?? "./build/grace"
     var argv = StrVec.new()
     argv.push(grace_bin)
     argv.push("run")
-    if str.len(opt) > 0 { argv.push(opt) }
+    if str.len(opt1) > 0 { argv.push(opt1) }
+    if str.len(opt2) > 0 { argv.push(opt2) }
     argv.push(path)
     sys.exec_capture(argv)
 }
@@ -243,6 +248,94 @@ test "refined container aliases lower at runtime and integer refinements remain 
         "fn main() { let a: P = 3\n println(inc(a)) }\n") == 0
 }
 
+test "aliased refined zeroed and self-assignment trap refinement_failed under --release --verify-proofs" {
+    let base = test_dir("refine_unbox_self_assign")
+    defer { let _ = fs.remove_all(base) }
+
+    // 1. Aliased refined container initialized from runtime Vec.zeroed(0) must NOT skip
+    //    runtime refinement check via stack unboxing (no SIGSEGV / proof_violation).
+    let zeroed_src =
+        "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
+        "@noinline fn zero() -> i64 { 0 }\n" +
+        "fn main() {\n" +
+        "  let v: NonEmpty = Vec[i64].zeroed(zero())\n" +
+        "  println(v[0])\n" +
+        "}\n"
+    assert run_snippet_args(base, "zeroed_dyn_def", zeroed_src, "", "") != 0
+    assert sys.last_stderr().contains("refinement_failed")
+    assert !sys.last_stderr().contains("proof_violation")
+
+    assert run_snippet_args(base, "zeroed_dyn_rel_vp", zeroed_src, "--release", "--verify-proofs") != 0
+    assert sys.last_stderr().contains("refinement_failed")
+    assert !sys.last_stderr().contains("proof_violation")
+
+    // 2. Nested refined alias (`SmallNonEmpty` over `NonEmpty`) unwraps base_ty in ml_emit_refined_check
+    //    and traps `refinement_failed` even when the outer predicate (`v.len() < 10`) is statically proved.
+    let nested_src =
+        "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
+        "type SmallNonEmpty = { v: NonEmpty | v.len() < 10 }\n" +
+        "fn main() {\n" +
+        "  let v: SmallNonEmpty = Vec[i64].zeroed(0)\n" +
+        "  println(v[0])\n" +
+        "}\n"
+    assert run_snippet_args(base, "nested_rel", nested_src, "--release", "") != 0
+    assert sys.last_stderr().contains("refinement_failed")
+    assert !sys.last_stderr().contains("proof_violation")
+
+    assert run_snippet_args(base, "nested_rel_vp", nested_src, "--release", "--verify-proofs") != 0
+    assert sys.last_stderr().contains("refinement_failed")
+    assert !sys.last_stderr().contains("proof_violation")
+
+    // 3. Self-assignment `b = take b` and `b = b` after `b.clear()` must NOT skip runtime refinement check.
+    let self_take_src =
+        "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
+        "@noinline fn flag() -> bool { true }\n" +
+        "fn main() {\n" +
+        "  var b: NonEmpty = [1, 2]\n" +
+        "  if flag() { b.clear() }\n" +
+        "  b = take b\n" +
+        "  println(b[0])\n" +
+        "}\n"
+    assert run_snippet_args(base, "self_take_rel", self_take_src, "--release", "") != 0
+    assert sys.last_stderr().contains("refinement_failed")
+    assert !sys.last_stderr().contains("proof_violation")
+
+    assert run_snippet_args(base, "self_take_rel_vp", self_take_src, "--release", "--verify-proofs") != 0
+    assert sys.last_stderr().contains("refinement_failed")
+    assert !sys.last_stderr().contains("proof_violation")
+
+    let self_plain_src =
+        "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
+        "@noinline fn flag() -> bool { true }\n" +
+        "fn main() {\n" +
+        "  var b: NonEmpty = [1, 2]\n" +
+        "  if flag() { b.clear() }\n" +
+        "  b = b\n" +
+        "  println(b[0])\n" +
+        "}\n"
+    assert run_snippet_args(base, "self_plain_rel_vp", self_plain_src, "--release", "--verify-proofs") != 0
+    assert sys.last_stderr().contains("refinement_failed")
+    assert !sys.last_stderr().contains("proof_violation")
+
+    // 4. Positive case: valid refined zeroed(3) and non-cleared self-assign succeed under --release --verify-proofs.
+    let pos_src =
+        "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
+        "type SmallNonEmpty = { v: NonEmpty | v.len() < 10 }\n" +
+        "@noinline fn three() -> i64 { 3 }\n" +
+        "@noinline fn flag() -> bool { false }\n" +
+        "fn main() {\n" +
+        "  let v: SmallNonEmpty = Vec[i64].zeroed(three())\n" +
+        "  assert v.len() == 3\n" +
+        "  var b: NonEmpty = [10, 20]\n" +
+        "  if flag() { b.clear() }\n" +
+        "  b = take b\n" +
+        "  b = b\n" +
+        "  println(b[0] + v[0])\n" +
+        "}\n"
+    assert run_snippet_args(base, "refine_pos_rel_vp", pos_src, "--release", "--verify-proofs") == 0
+    assert sys.last_stdout().contains("10")
+}
+
 // ---------------------------------------------------------------------------
 // 2. Race freedom: zero false positives on idiomatic Grace
 // ---------------------------------------------------------------------------
@@ -356,9 +449,10 @@ test "race freedom allows Copy scalars, move ||, RwLock.write, lexical locks, an
         "  let _ = t2.join()\n" +
         "}\n") == 0
 
-    // 6. Deterministic tasks and genuine Mutex wrappers remain accepted
+    // 6. Deterministic tasks, Shared[Mutex].get().with_lock, and genuine Mutex wrappers remain accepted
     assert check_snippet(base, "fp_det_and_mutex",
-        "use std.task\nuse std.sync.{Mutex}\n" +
+        "use std.task\nuse std.thread\nuse std.sync.{Mutex, Shared}\n" +
+        "static mut g_shared_cnt: i64 = 0\n" +
         "fn main() {\n" +
         "  var out = Vec[i64].new()\n" +
         "  let r1 = with task.deterministic(7) {\n" +
@@ -374,7 +468,29 @@ test "race freedom allows Copy scalars, move ||, RwLock.write, lexical locks, an
         "      t.join()\n" +
         "    })\n" +
         "  }\n" +
-        "  println(r1 + r2)\n" +
+        "  let sm = Shared[Mutex[i64]].new(Mutex[i64].new(0))\n" +
+        "  let sm1 = sm.clone()\n" +
+        "  var th = thread.spawn(move || -> i64 { sm1.get().with_lock(|mut _x| { g_shared_cnt += 1; 0 }) })\n" +
+        "  println(r1 + r2 + th.join())\n" +
+        "}\n") == 0
+
+    // 7. Payloadless `copy enum` (and plain payloadless `enum`) are Copy captures under `||` and `move ||`
+    assert check_snippet(base, "fp_copy_enum",
+        "use std.task\nuse std.thread\n" +
+        "copy enum Mode { Fast, Slow }\n" +
+        "enum PlainTag { A, B }\n" +
+        "fn main() {\n" +
+        "  var m = Mode.Fast\n" +
+        "  var p = PlainTag.A\n" +
+        "  let r = task.scope[i64](|mut s| {\n" +
+        "    let t1 = s.spawn[i64](|| { match m { .Fast => 1, .Slow => 2 } })\n" +
+        "    let t2 = s.spawn[i64](move || { match m { .Fast => 3, .Slow => 4 } })\n" +
+        "    let t3 = s.spawn[i64](|| { match p { .A => 5, .B => 6 } })\n" +
+        "    let t4 = s.spawn[i64](move || { match p { .A => 7, .B => 8 } })\n" +
+        "    t1.join() + t2.join() + t3.join() + t4.join()\n" +
+        "  })\n" +
+        "  var th = thread.spawn(|| -> i64 { match m { .Fast => 9, .Slow => 10 } })\n" +
+        "  println(r + th.join())\n" +
         "}\n") == 0
 }
 
@@ -603,6 +719,177 @@ test "race freedom rejects RwLock.read/try_read, fake sync structs, post-unlock,
         "  let _ = t.join()\n" +
         "}\n") != 0
     assert sys.last_stderr().contains("static_mut_data_race")
+
+    // 5. Thread-local Mutex returned from a struct literal / struct method does NOT synchronize static mut
+    assert check_snippet(base, "factory_mutex_bad",
+        "use std.thread\nuse std.sync.{Mutex}\n" +
+        "static mut g_counter: i64 = 0\n" +
+        "struct Factory { x: i64 }\n" +
+        "impl Factory { pub fn fresh(self) -> Mutex[i64] { Mutex[i64].new(self.x) } }\n" +
+        "fn main() {\n" +
+        "  var t = thread.spawn(|| -> i64 {\n" +
+        "    Factory { x: 0 }.fresh().with_lock(|mut _x| { g_counter += 1; 0 })\n" +
+        "  })\n" +
+        "  let _ = t.join()\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("static_mut_data_race")
+
+    assert check_snippet(base, "captured_factory_mutex_bad",
+        "use std.thread\nuse std.sync.{Mutex}\n" +
+        "static mut g_counter: i64 = 0\n" +
+        "struct Factory { x: i64 }\n" +
+        "impl Factory { pub fn fresh(self) -> Mutex[i64] { Mutex[i64].new(self.x) } }\n" +
+        "fn main() {\n" +
+        "  let f = Factory { x: 0 }\n" +
+        "  var t = thread.spawn(|| -> i64 {\n" +
+        "    f.fresh().with_lock(|mut _x| { g_counter += 1; 0 })\n" +
+        "  })\n" +
+        "  let _ = t.join()\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("static_mut_data_race")
+
+    // 6. 2-hop container alias (`let b = a; let c = b`) is still a mutable shared capture
+    assert check_snippet(base, "two_hop_alias_bad",
+        "use std.task\n" +
+        "fn main() {\n" +
+        "  var a = Vec[i64].new()\n" +
+        "  let b = a\n" +
+        "  let c = b\n" +
+        "  let r = task.scope[i64](|mut s| {\n" +
+        "    let t = s.spawn[i64](|| { c.len() })\n" +
+        "    t.join()\n" +
+        "  })\n" +
+        "  println(r)\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("captured_mut_data_race")
+
+    // 7. Reassigning a held lexical guard to `try_lock()` drops the old guard without guaranteeing lock
+    assert check_snippet(base, "reassign_guard_bad",
+        "use std.thread\nuse std.sync.{Mutex}\n" +
+        "static mut g_counter: i64 = 0\n" +
+        "static g_lock: Mutex[i64] = Mutex[i64].new(0)\n" +
+        "fn main() {\n" +
+        "  var t = thread.spawn(|| -> i64 {\n" +
+        "    var g = g_lock.lock()\n" +
+        "    g = g_lock.try_lock()\n" +
+        "    g_counter += 1\n" +
+        "    0\n" +
+        "  })\n" +
+        "  let _ = t.join()\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("static_mut_data_race")
+
+    // 8. Closure created under a lock and invoked after unlock must not inherit lock protection
+    assert check_snippet(base, "closure_under_lock_bad",
+        "use std.thread\nuse std.sync.{Mutex}\n" +
+        "static mut g_counter: i64 = 0\n" +
+        "static g_lock: Mutex[i64] = Mutex[i64].new(0)\n" +
+        "fn main() {\n" +
+        "  var t = thread.spawn(|| -> i64 {\n" +
+        "    var g = g_lock.lock()\n" +
+        "    let f = || { g_counter += 1 }\n" +
+        "    g.unlock()\n" +
+        "    f()\n" +
+        "    0\n" +
+        "  })\n" +
+        "  let _ = t.join()\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("static_mut_data_race")
+
+    assert check_snippet(base, "closure_under_with_lock_bad",
+        "use std.thread\nuse std.sync.{Mutex}\n" +
+        "static mut g_counter: i64 = 0\n" +
+        "static g_lock: Mutex[i64] = Mutex[i64].new(0)\n" +
+        "fn main() {\n" +
+        "  var t = thread.spawn(|| -> i64 {\n" +
+        "    let f = g_lock.with_lock(|mut _x| { || { g_counter += 1 } })\n" +
+        "    f()\n" +
+        "    0\n" +
+        "  })\n" +
+        "  let _ = t.join()\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("static_mut_data_race")
+
+    // 9. Wrapped / conditional / match / take spawn arguments cannot bypass race or !Send checks
+    assert check_snippet(base, "spawn_block_wrap_bad",
+        "use std.task\n" +
+        "fn main() {\n" +
+        "  var out = Vec[i64].new()\n" +
+        "  let r = task.scope[i64](|mut s| {\n" +
+        "    let t = s.spawn[i64]({ || { out.push(1); out.len() } })\n" +
+        "    t.join()\n" +
+        "  })\n" +
+        "  println(r)\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("captured_mut_data_race")
+
+    assert check_snippet(base, "spawn_if_wrap_bad",
+        "use std.task\n" +
+        "fn main() {\n" +
+        "  var out = Vec[i64].new()\n" +
+        "  let cond = true\n" +
+        "  let r = task.scope[i64](|mut s| {\n" +
+        "    let t = s.spawn[i64](if cond { || { out.push(1); out.len() } } else { || { 0 } })\n" +
+        "    t.join()\n" +
+        "  })\n" +
+        "  println(r)\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("captured_mut_data_race")
+
+    assert check_snippet(base, "spawn_match_wrap_bad",
+        "use std.task\n" +
+        "fn main() {\n" +
+        "  var out = Vec[i64].new()\n" +
+        "  let cond = true\n" +
+        "  let r = task.scope[i64](|mut s| {\n" +
+        "    let t = s.spawn[i64](match cond { true => || { out.push(1); out.len() }, false => || { 0 } })\n" +
+        "    t.join()\n" +
+        "  })\n" +
+        "  println(r)\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("captured_mut_data_race")
+
+    assert check_snippet(base, "spawn_take_wrap_bad",
+        "use std.task\n" +
+        "fn main() {\n" +
+        "  var out = Vec[i64].new()\n" +
+        "  let cl = || -> i64 { out.push(1); out.len() }\n" +
+        "  let r = task.scope[i64](|mut s| {\n" +
+        "    let t = s.spawn[i64](take cl)\n" +
+        "    t.join()\n" +
+        "  })\n" +
+        "  println(r)\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("captured_mut_data_race")
+
+    assert check_snippet(base, "spawn_block_nonsend_bad",
+        "use std.task\nuse std.sync.{Mutex}\n" +
+        "fn main() {\n" +
+        "  let m = Mutex[i64].new(1)\n" +
+        "  var g = m.lock()\n" +
+        "  let r = task.scope[i64](|mut s| {\n" +
+        "    let t = s.spawn[i64]({ || { g.get() } })\n" +
+        "    t.join()\n" +
+        "  })\n" +
+        "  println(r)\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("non_send_capture")
+
+    // 10. Aliased `use std.task as t; with t.deterministic(7)` does not activate sim_is_active(),
+    //     so checker must keep race checks active.
+    assert check_snippet(base, "aliased_task_det_bad",
+        "use std.task as t\n" +
+        "fn main() {\n" +
+        "  var out = Vec[i64].new()\n" +
+        "  let r = with t.deterministic(7) {\n" +
+        "    t.scope[i64](|mut s| {\n" +
+        "      let h = s.spawn[i64](|| { out.push(1); out.len() })\n" +
+        "      h.join()\n" +
+        "    })\n" +
+        "  }\n" +
+        "  println(r)\n" +
+        "}\n") != 0
+    assert sys.last_stderr().contains("captured_mut_data_race")
 }
 
 // ---------------------------------------------------------------------------
