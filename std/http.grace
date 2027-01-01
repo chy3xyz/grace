@@ -69,6 +69,13 @@ impl HttpServer {
     pub fn start_bg_host(mut self, host: str, port: i64) -> i64 with net.Listen
     /// Sets the maximum allowed request body size in bytes (default 16 MiB; returns `413 Payload Too Large` when exceeded).
     pub fn max_body_bytes(mut self, max_bytes: i64)
+    /// Applies explicit opt-in resource limits; a `0` field leaves that limit unchanged.
+    pub fn with_limits(mut self, limits: ServerLimits) {
+        __rt.http_with_limits(
+            self, limits.max_body_bytes, limits.max_header_bytes,
+            limits.read_timeout_ms, limits.max_connections,
+        )
+    }
     /// Returns the TCP port currently bound by this server.
     pub fn bound_port(self) -> i64
     /// Gracefully stops all async event-loop workers and waits for active connections to drain.
@@ -105,6 +112,36 @@ impl HttpServer {
     pub fn listen_tls(mut self, port: i64, cert_path: str, key_path: str) -> i64 with net.Listen + fs.Read {
         if !self.tls(cert_path, key_path) { return 1 }
         self.listen(port)
+    }
+}
+
+/// Explicit opt-in resource limits for `HttpServer.with_limits`.
+/// All fields are `0` by default: zero behavioral change and zero extra cost
+/// until a limit is configured via `with_limits`.
+pub struct ServerLimits {
+    /// Maximum request body size in bytes; `0` keeps the existing 16 MiB default (413 when exceeded).
+    pub max_body_bytes: i64,
+    /// Maximum request header bytes including request line and terminating CRLFCRLF;
+    /// `0` keeps the existing 64 KiB hard cap, `> 0` returns `431 Request Header Fields Too Large`.
+    pub max_header_bytes: i64,
+    /// Per-connection read deadline in milliseconds for both idle connections and
+    /// incomplete requests (slow clients are closed with an explicit diagnostic);
+    /// `0` keeps the existing 5000 ms idle reap.
+    pub read_timeout_ms: i64,
+    /// Server-wide concurrent connection cap; `0` is unlimited, `> 0` rejects
+    /// excess connections immediately with `503 Service Unavailable` and a diagnostic.
+    pub max_connections: i64,
+}
+
+impl ServerLimits {
+    /// Returns limits with every field set to `0` (no opt-in limits).
+    pub fn new() -> ServerLimits {
+        ServerLimits {
+            max_body_bytes: 0,
+            max_header_bytes: 0,
+            read_timeout_ms: 0,
+            max_connections: 0,
+        }
     }
 }
 
@@ -188,7 +225,8 @@ impl HttpResp {
 // Internal Pure-Grace Server Trampolines (WS, SSE, TLS 1.3 + HTTP/2 & HTTP/1.1)
 // ===========================================================================
 
-fn __http_ws_trampoline(user_cl: i64, req: Request, fd: i64, rx_bytes: Bytes) -> i64 {
+fn __http_ws_trampoline(user_cl: i64, req: Request, fd: i64, rx_bytes: Bytes, app: HttpServer) -> i64 {
+    defer { __rt.http_conn_release(app) }
     let ws_key = req.header("Sec-WebSocket-Key")
     var wsc = ws.accept_tcp(TcpStream.from_fd(fd), ws_key, rx_bytes)
     if wsc.is_open() {
@@ -198,7 +236,8 @@ fn __http_ws_trampoline(user_cl: i64, req: Request, fd: i64, rx_bytes: Bytes) ->
     0
 }
 
-fn __http_sse_trampoline(user_cl: i64, req: Request, fd: i64, unused: i64) -> i64 {
+fn __http_sse_trampoline(user_cl: i64, req: Request, fd: i64, unused: i64, app: HttpServer) -> i64 {
+    defer { __rt.http_conn_release(app) }
     var ssew = SseWriter.from_raw_fd(fd)
     if ssew.is_open() {
         let _ = __rt.http_call_2arg(user_cl, req, ssew)
@@ -255,6 +294,9 @@ fn http_status_reason(code: i64) -> str {
 }
 
 fn __http_tls_conn_entry(app: HttpServer, fd: i64, remote_ip: str, scfg: TlsServerConfig) -> i64 {
+    defer { __rt.http_conn_release(app) }
+    let rd_timeout = __rt.http_read_timeout_ms(app)
+    if rd_timeout > 0 { __rt.net_fd_set_timeout_ms(fd, rd_timeout) }
     var conn = TlsStream.accept_fd(fd, scfg)
     if !conn.is_valid() {
         conn.close_and_recycle()
