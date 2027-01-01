@@ -10,6 +10,9 @@
 //!   SAN/CN wildcard hostname matching, and Ed25519 / ECDSA P-256 / ECDSA P-384 /
 //!   RSA-PKCS1v15 / RSA-PSS signature verification
 //! - Native SNI, ALPN (`h2`, `http/1.1`), `KeyUpdate`, `NewSessionTicket`, `close_notify`
+//! - Explicit, zero-default-cost TLS 1.3 OCSP stapling revocation policy (`RevocationPolicy`):
+//!   `.None` (default, no network I/O) and `.OCSPStapling` (RFC 6960 response stapled in the
+//!   Certificate entry via RFC 6066 `status_request`, verified fail-closed: no implicit live lookup)
 
 use std.str
 use std.bits
@@ -61,6 +64,7 @@ const HS_KEY_UPDATE: i64           = 24
 const HS_MESSAGE_HASH: i64         = 254
 
 const EXT_SERVER_NAME: i64          = 0
+const EXT_STATUS_REQUEST: i64       = 5   // RFC 6066 §8 / RFC 8446 §4.2.2.1
 const EXT_SUPPORTED_GROUPS: i64     = 10
 const EXT_SIGNATURE_ALGS: i64       = 13
 const EXT_ALPN: i64                 = 16
@@ -89,6 +93,28 @@ const SIGALG_ECDSA_512: i64  = 10
 // Recognized for RFC 5929 only. These algorithms are not accepted for
 // certificate-chain signature verification.
 const SIGALG_MD5_OR_SHA1: i64 = 11
+
+// RFC 6960 OCSP CertID hash algorithms & certStatus values
+const OCSP_HASH_UNKNOWN: i64 = 0
+const OCSP_HASH_SHA1: i64    = 1
+const OCSP_HASH_SHA256: i64  = 2
+const OCSP_HASH_SHA384: i64  = 3
+const OCSP_HASH_SHA512: i64  = 4
+
+const OCSP_CERT_GOOD: i64    = 0
+const OCSP_CERT_REVOKED: i64 = 1
+const OCSP_CERT_UNKNOWN: i64 = 2
+const OCSP_CERT_NONE: i64    = -1
+
+/// Explicit TLS certificate revocation policy.
+/// `.None` (default) performs zero revocation work and adds zero network I/O.
+/// `.OCSPStapling` accepts only a valid, fresh RFC 6960 OCSP response stapled by the
+/// server in the TLS 1.3 Certificate entry; it fails closed and never falls back to
+/// an implicit live OCSP/CRL lookup.
+pub enum RevocationPolicy {
+    None,
+    OCSPStapling,
+}
 
 // ===========================================================================
 // 1. Pure-Grace ASN.1 DER & PEM Parser
@@ -250,15 +276,18 @@ pub struct X509Cert {
     pub subject_raw: Bytes,
     pub subject_hash: str,
     pub issuer_hash: str,
+    pub serial_raw: Bytes,   // normalized big-endian serialNumber INTEGER contents
     pub common_name: str,
     pub san_dns: StrVec,
     pub san_ips: StrVec,
     pub not_before: i64,
     pub not_after: i64,
     pub is_ca: bool,
+    pub ocsp_signing: bool,  // EKU contains id-kp-OCSPSigning (RFC 6960 §4.2.2.2)
     pub pubkey_kind: i64,
     pub pubkey_a: Bytes, // RSA modulus `n`, or EC uncompressed point, or Ed25519 32B pub
     pub pubkey_b: Bytes, // RSA exponent `e`
+    pub pubkey_bits: Bytes, // subjectPublicKey BIT STRING value (for OCSP issuerKeyHash / KeyHash)
     pub sig_alg: i64,
     pub sig_bytes: Bytes,
 }
@@ -271,18 +300,33 @@ fn x509_empty_cert() -> X509Cert {
         subject_raw: Bytes.new(),
         subject_hash: "",
         issuer_hash: "",
+        serial_raw: Bytes.new(),
         common_name: "",
         san_dns: StrVec.new(),
         san_ips: StrVec.new(),
         not_before: 0,
         not_after: 0,
         is_ca: false,
+        ocsp_signing: false,
         pubkey_kind: PUBKEY_UNKNOWN,
         pubkey_a: Bytes.new(),
         pubkey_b: Bytes.new(),
+        pubkey_bits: Bytes.new(),
         sig_alg: SIGALG_UNKNOWN,
         sig_bytes: Bytes.new(),
     }
+}
+
+// Normalizes a DER INTEGER's content octets to minimal unsigned big-endian form
+// (strips the leading 0x00 sign byte and any redundant leading zeros).
+fn der_norm_uint(raw: Bytes) -> Bytes {
+    var i: i64 = 0
+    while i + 1 < raw.len() && raw[i] == 0 { i += 1 }
+    raw.slice_copy(i, raw.len() - i)
+}
+
+fn bytes_eq_bytes(a: Bytes, b: Bytes) -> bool {
+    a.len() == b.len() && crypto.ct_eq_bytes(a, b)
 }
 
 fn parse_2d(buf: Bytes, off: i64) -> i64 {
@@ -459,7 +503,8 @@ pub fn parse_x509(der: Bytes) -> X509Cert {
     if !der_read(der, tp, tbs_end, mut t) { return cert }
     if t[0] == 0xa0 { tp = t[3] } // optional [0] version
     // serialNumber
-    if !der_read(der, tp, tbs_end, mut t) || t[0] != 0x02 { return cert }
+    if !der_read(der, tp, tbs_end, mut t) || t[0] != 0x02 || t[2] == 0 { return cert }
+    cert.serial_raw = der_norm_uint(der.slice_copy(t[1], t[2]))
     tp = t[3]
     // signature AlgId
     if !der_read(der, tp, tbs_end, mut t) || t[0] != 0x30 { return cert }
@@ -496,6 +541,7 @@ pub fn parse_x509(der: Bytes) -> X509Cert {
     if !der_read(der, pk_bs_pos, spki_end, mut t) || t[0] != 0x03 || t[2] < 2 || der[t[1]] != 0 { return cert }
     let pk_raw_off = t[1] + 1
     let pk_raw_len = t[2] - 1
+    cert.pubkey_bits = der.slice_copy(pk_raw_off, pk_raw_len)
 
     if oid_eq(der, pk_oid_off, pk_oid_len, "2a864886f70d010101") {
         // rsaEncryption: BIT STRING wraps SEQUENCE { INTEGER n, INTEGER e }
@@ -554,6 +600,16 @@ pub fn parse_x509(der: Bytes) -> X509Cert {
                                 if der[t[1]] != 0 { cert.is_ca = true }
                             }
                         }
+                    } else if oid_eq(der, eoid_off, eoid_len, "551d25") {
+                        // ExtendedKeyUsage (2.5.29.37): id-kp-OCSPSigning (1.3.6.1.5.5.7.3.9)
+                        if der_read(der, ov_off, ov_end, mut t) && t[0] == 0x30 {
+                            var kp = t[1]; let kpend = t[1] + t[2]
+                            while kp < kpend {
+                                if !der_read(der, kp, kpend, mut t) || t[0] != 0x06 { break }
+                                if oid_eq(der, t[1], t[2], "2b06010505070309") { cert.ocsp_signing = true; break }
+                                kp = t[3]
+                            }
+                        }
                     } else if oid_eq(der, eoid_off, eoid_len, "551d11") {
                         // SubjectAltName (2.5.29.17): SEQUENCE OF GeneralName
                         if der_read(der, ov_off, ov_end, mut t) && t[0] == 0x30 {
@@ -594,42 +650,47 @@ fn der_parse_ecdsa_sig(sig: Bytes, mut r_out: Bytes, mut s_out: Bytes) -> bool {
     true
 }
 
+// Verifies `sig` over `tbs` using `alg` and the public key described by `pubkey_kind`/`pubkey_a`/`pubkey_b`.
+// Shared by X.509 certificate chain verification and RFC 6960 OCSP response verification.
+fn verify_sig_with_pubkey(alg: i64, pubkey_kind: i64, pubkey_a: Bytes, pubkey_b: Bytes, tbs: Bytes, sig: Bytes) -> bool {
+    if alg == SIGALG_RSA_SHA256 && pubkey_kind == PUBKEY_RSA {
+        return crypto.rsa_verify_pkcs1(pubkey_a, pubkey_b, 32, crypto.sha256_raw(tbs), sig)
+    }
+    if alg == SIGALG_RSA_SHA384 && pubkey_kind == PUBKEY_RSA {
+        return crypto.rsa_verify_pkcs1(pubkey_a, pubkey_b, 48, crypto.sha384_raw(tbs), sig)
+    }
+    if alg == SIGALG_RSA_SHA512 && pubkey_kind == PUBKEY_RSA {
+        return crypto.rsa_verify_pkcs1(pubkey_a, pubkey_b, 64, crypto.sha512_raw(tbs), sig)
+    }
+    if alg == SIGALG_PSS_256 && pubkey_kind == PUBKEY_RSA {
+        return crypto.rsa_verify_pss(pubkey_a, pubkey_b, 32, crypto.sha256_raw(tbs), sig)
+    }
+    if alg == SIGALG_PSS_384 && pubkey_kind == PUBKEY_RSA {
+        return crypto.rsa_verify_pss(pubkey_a, pubkey_b, 48, crypto.sha384_raw(tbs), sig)
+    }
+    if alg == SIGALG_PSS_512 && pubkey_kind == PUBKEY_RSA {
+        return crypto.rsa_verify_pss(pubkey_a, pubkey_b, 64, crypto.sha512_raw(tbs), sig)
+    }
+    if alg == SIGALG_ECDSA_256 && pubkey_kind == PUBKEY_P256 {
+        var rb = Bytes.new(); var sb = Bytes.new()
+        if !der_parse_ecdsa_sig(sig, mut rb, mut sb) { return false }
+        return crypto.p256_ecdsa_verify(pubkey_a, crypto.sha256_raw(tbs), rb, sb)
+    }
+    if alg == SIGALG_ECDSA_384 && pubkey_kind == PUBKEY_P384 {
+        var rb = Bytes.new(); var sb = Bytes.new()
+        if !der_parse_ecdsa_sig(sig, mut rb, mut sb) { return false }
+        return crypto.p384_ecdsa_verify(pubkey_a, crypto.sha384_raw(tbs), rb, sb)
+    }
+    if alg == SIGALG_ED25519 && pubkey_kind == PUBKEY_ED25519 {
+        return crypto.ed25519_verify(pubkey_a, tbs, sig)
+    }
+    false
+}
+
 // Verifies that `issuer` cryptographically signed `child`
 fn x509_verify_sig(child: X509Cert, issuer: X509Cert) -> bool {
     if !child.valid || !issuer.valid { return false }
-    let alg = child.sig_alg
-    if alg == SIGALG_RSA_SHA256 && issuer.pubkey_kind == PUBKEY_RSA {
-        return crypto.rsa_verify_pkcs1(issuer.pubkey_a, issuer.pubkey_b, 32, crypto.sha256_raw(child.tbs_raw), child.sig_bytes)
-    }
-    if alg == SIGALG_RSA_SHA384 && issuer.pubkey_kind == PUBKEY_RSA {
-        return crypto.rsa_verify_pkcs1(issuer.pubkey_a, issuer.pubkey_b, 48, crypto.sha384_raw(child.tbs_raw), child.sig_bytes)
-    }
-    if alg == SIGALG_RSA_SHA512 && issuer.pubkey_kind == PUBKEY_RSA {
-        return crypto.rsa_verify_pkcs1(issuer.pubkey_a, issuer.pubkey_b, 64, crypto.sha512_raw(child.tbs_raw), child.sig_bytes)
-    }
-    if alg == SIGALG_PSS_256 && issuer.pubkey_kind == PUBKEY_RSA {
-        return crypto.rsa_verify_pss(issuer.pubkey_a, issuer.pubkey_b, 32, crypto.sha256_raw(child.tbs_raw), child.sig_bytes)
-    }
-    if alg == SIGALG_PSS_384 && issuer.pubkey_kind == PUBKEY_RSA {
-        return crypto.rsa_verify_pss(issuer.pubkey_a, issuer.pubkey_b, 48, crypto.sha384_raw(child.tbs_raw), child.sig_bytes)
-    }
-    if alg == SIGALG_PSS_512 && issuer.pubkey_kind == PUBKEY_RSA {
-        return crypto.rsa_verify_pss(issuer.pubkey_a, issuer.pubkey_b, 64, crypto.sha512_raw(child.tbs_raw), child.sig_bytes)
-    }
-    if alg == SIGALG_ECDSA_256 && issuer.pubkey_kind == PUBKEY_P256 {
-        var rb = Bytes.new(); var sb = Bytes.new()
-        if !der_parse_ecdsa_sig(child.sig_bytes, mut rb, mut sb) { return false }
-        return crypto.p256_ecdsa_verify(issuer.pubkey_a, crypto.sha256_raw(child.tbs_raw), rb, sb)
-    }
-    if alg == SIGALG_ECDSA_384 && issuer.pubkey_kind == PUBKEY_P384 {
-        var rb = Bytes.new(); var sb = Bytes.new()
-        if !der_parse_ecdsa_sig(child.sig_bytes, mut rb, mut sb) { return false }
-        return crypto.p384_ecdsa_verify(issuer.pubkey_a, crypto.sha384_raw(child.tbs_raw), rb, sb)
-    }
-    if alg == SIGALG_ED25519 && issuer.pubkey_kind == PUBKEY_ED25519 {
-        return crypto.ed25519_verify(issuer.pubkey_a, child.tbs_raw, child.sig_bytes)
-    }
-    false
+    verify_sig_with_pubkey(child.sig_alg, issuer.pubkey_kind, issuer.pubkey_a, issuer.pubkey_b, child.tbs_raw, child.sig_bytes)
 }
 
 /// RFC 6125 / RFC 9525 hostname matching (exact case-insensitive or single-label left-most wildcard `*.example.com`).
@@ -980,10 +1041,323 @@ fn tls_verify_cert_verify(leaf: X509Cert, scheme: i64, sig: Bytes, transcript_ha
 }
 
 // ===========================================================================
+// 3-bis. RFC 6960 OCSP Response Verification (explicit stapling only)
+// ===========================================================================
+
+/// Result of verifying a stapled RFC 6960 OCSP response. `valid` is true only for
+/// `good`, fresh, signed responses from an authorized responder matching the leaf.
+pub struct OcspResult {
+    pub valid: bool,
+    pub status: i64, // OCSP_CERT_GOOD / OCSP_CERT_REVOKED / OCSP_CERT_UNKNOWN / OCSP_CERT_NONE
+    pub err: str,
+    pub this_update: i64,
+    pub next_update: i64,
+    pub produced_at: i64,
+}
+
+fn ocsp_fail(take code: str, status: i64) -> OcspResult {
+    OcspResult {
+        valid: false,
+        status: status,
+        err: code,
+        this_update: -1,
+        next_update: -1,
+        produced_at: -1,
+    }
+}
+
+fn ocsp_parse_gen_time(buf: Bytes, off: i64, len: i64) -> i64 {
+    if len != 15 || off + len > buf.len() || buf[off + 14] != 90 { return -1 }
+    parse_asn1_time(buf, 0x18, off, len)
+}
+
+// CertID.hashAlgorithm AlgorithmIdentifier OIDs (RFC 6960 §4.3 & RFC 5758).
+// `off`/`len` describe the AlgorithmIdentifier SEQUENCE contents (OID [+ NULL]).
+fn ocsp_hash_alg_id(buf: Bytes, off: i64, len: i64) -> i64 {
+    var t = Vec.zeroed(4)
+    if len < 2 || !der_read(buf, off, off + len, mut t) || t[0] != 0x06 { return OCSP_HASH_UNKNOWN }
+    if oid_eq(buf, t[1], t[2], "2b0e03021a") { return OCSP_HASH_SHA1 }
+    if oid_eq(buf, t[1], t[2], "608648016503040201") { return OCSP_HASH_SHA256 }
+    if oid_eq(buf, t[1], t[2], "608648016503040202") { return OCSP_HASH_SHA384 }
+    if oid_eq(buf, t[1], t[2], "608648016503040203") { return OCSP_HASH_SHA512 }
+    OCSP_HASH_UNKNOWN
+}
+
+fn ocsp_hash_bytes(kind: i64, data: Bytes) -> Bytes {
+    if kind == OCSP_HASH_SHA1 { return crypto.sha1_raw(data) }
+    if kind == OCSP_HASH_SHA256 { return crypto.sha256_raw(data) }
+    if kind == OCSP_HASH_SHA384 { return crypto.sha384_raw(data) }
+    if kind == OCSP_HASH_SHA512 { return crypto.sha512_raw(data) }
+    Bytes.new()
+}
+
+/// Verifies an RFC 6960 `OCSPResponse` DER for `subject` issued by `issuer` at `now` (Unix seconds).
+/// Rejects (never silently accepts) malformed DER, non-successful status, unknown responseType,
+/// unsupported hash/signature algorithms, untrusted responders, invalid signatures, mismatched
+/// CertIDs, missing `nextUpdate`, out-of-window times, `revoked` and `unknown` statuses.
+pub fn verify_ocsp_response(ocsp_der: Bytes, issuer: X509Cert, subject: X509Cert, now: i64) -> OcspResult {
+    if !issuer.valid || !subject.valid { return ocsp_fail("ocsp_invalid_inputs", OCSP_CERT_NONE) }
+    if ocsp_der.len() < 8 { return ocsp_fail("ocsp_malformed_response", OCSP_CERT_NONE) }
+    var t = Vec.zeroed(4)
+
+    // OCSPResponse ::= SEQUENCE { responseStatus ENUMERATED, responseBytes [0] EXPLICIT ResponseBytes OPTIONAL }
+    if !der_read(ocsp_der, 0, ocsp_der.len(), mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_response", OCSP_CERT_NONE) }
+    let oend = t[1] + t[2]
+    if t[3] != ocsp_der.len() { return ocsp_fail("ocsp_trailing_data", OCSP_CERT_NONE) }
+    var p = t[1]
+    if !der_read(ocsp_der, p, oend, mut t) || t[0] != 0x0a || t[2] != 1 { return ocsp_fail("ocsp_malformed_response", OCSP_CERT_NONE) }
+    if ocsp_der[t[1]] != 0 { return ocsp_fail("ocsp_bad_response_status", OCSP_CERT_NONE) }
+    p = t[3]
+    if p >= oend || !der_read(ocsp_der, p, oend, mut t) || t[0] != 0xa0 { return ocsp_fail("ocsp_missing_response_bytes", OCSP_CERT_NONE) }
+    let rb_off = t[1]; let rb_wrap_end = t[1] + t[2]
+    if t[3] != oend { return ocsp_fail("ocsp_trailing_data", OCSP_CERT_NONE) }
+    // ResponseBytes ::= SEQUENCE { responseType OBJECT IDENTIFIER, response OCTET STRING }
+    if !der_read(ocsp_der, rb_off, rb_wrap_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_response_bytes", OCSP_CERT_NONE) }
+    let rb_end = t[1] + t[2]
+    if t[3] != rb_wrap_end { return ocsp_fail("ocsp_malformed_response_bytes", OCSP_CERT_NONE) }
+    if !der_read(ocsp_der, t[1], rb_end, mut t) || t[0] != 0x06 { return ocsp_fail("ocsp_malformed_response_bytes", OCSP_CERT_NONE) }
+    // id-pkix-ocsp-basic = 1.3.6.1.5.5.7.48.1.1
+    if !oid_eq(ocsp_der, t[1], t[2], "2b0601050507300101") { return ocsp_fail("ocsp_unsupported_response_type", OCSP_CERT_NONE) }
+    if !der_read(ocsp_der, t[3], rb_end, mut t) || t[0] != 0x04 { return ocsp_fail("ocsp_malformed_response_bytes", OCSP_CERT_NONE) }
+    let basic = ocsp_der.slice_copy(t[1], t[2])
+
+    // BasicOCSPResponse ::= SEQUENCE { tbsResponseData, signatureAlgorithm, signature BIT STRING, certs [0] OPTIONAL }
+    if !der_read(basic, 0, basic.len(), mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_basic_response", OCSP_CERT_NONE) }
+    let b_end = t[1] + t[2]
+    if t[3] != basic.len() { return ocsp_fail("ocsp_trailing_data", OCSP_CERT_NONE) }
+    var bp = t[1]
+    let tbs_start = bp
+    if !der_read(basic, bp, b_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_tbs", OCSP_CERT_NONE) }
+    let tbs_end = t[3]
+    let tbs = basic.slice_copy(tbs_start, tbs_end - tbs_start)
+    bp = tbs_end
+    if !der_read(basic, bp, b_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_sig_alg", OCSP_CERT_NONE) }
+    let sig_alg = parse_sig_alg_id(basic, t[1], t[2])
+    bp = t[3]
+    if !der_read(basic, bp, b_end, mut t) || t[0] != 0x03 || t[2] < 2 || basic[t[1]] != 0 {
+        return ocsp_fail("ocsp_malformed_signature", OCSP_CERT_NONE)
+    }
+    let sig = basic.slice_copy(t[1] + 1, t[2] - 1)
+    bp = t[3]
+    var resp_der = Bytes.new()
+    var resp_offs = Vec.new()
+    var resp_lens = Vec.new()
+    if bp < b_end {
+        if !der_read(basic, bp, b_end, mut t) || t[0] != 0xa0 { return ocsp_fail("ocsp_malformed_certs", OCSP_CERT_NONE) }
+        let cw_off = t[1]; let cw_end = t[1] + t[2]
+        bp = t[3]
+        if !der_read(basic, cw_off, cw_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_certs", OCSP_CERT_NONE) }
+        let certs_end = t[1] + t[2]
+        if t[3] != cw_end { return ocsp_fail("ocsp_malformed_certs", OCSP_CERT_NONE) }
+        var cp = t[1]
+        while cp < certs_end {
+            let cs = cp
+            if !der_read(basic, cp, certs_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_certs", OCSP_CERT_NONE) }
+            resp_offs.push(resp_der.len())
+            resp_lens.push(t[3] - cs)
+            resp_der.push_bytes_slice(basic, cs, t[3] - cs)
+            cp = t[3]
+        }
+        if cp != certs_end { return ocsp_fail("ocsp_malformed_certs", OCSP_CERT_NONE) }
+    }
+    if bp != b_end { return ocsp_fail("ocsp_trailing_data", OCSP_CERT_NONE) }
+
+    // ResponseData ::= SEQUENCE { version [0] OPTIONAL, responderID, producedAt, responses, responseExtensions [1] OPTIONAL }
+    if !der_read(tbs, 0, tbs.len(), mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_tbs", OCSP_CERT_NONE) }
+    let rd_end = t[1] + t[2]
+    if t[3] != tbs.len() { return ocsp_fail("ocsp_trailing_data", OCSP_CERT_NONE) }
+    var rp = t[1]
+    if rp < rd_end && tbs[rp] == 0xa0 {
+        if !der_read(tbs, rp, rd_end, mut t) || t[0] != 0xa0 { return ocsp_fail("ocsp_malformed_tbs", OCSP_CERT_NONE) }
+        let voff = t[1]; let vend = t[1] + t[2]; rp = t[3]
+        if !der_read(tbs, voff, vend, mut t) || t[0] != 0x02 || t[2] != 1 || tbs[t[1]] != 0 {
+            return ocsp_fail("ocsp_unsupported_response_version", OCSP_CERT_NONE)
+        }
+    }
+    if !der_read(tbs, rp, rd_end, mut t) { return ocsp_fail("ocsp_malformed_responder_id", OCSP_CERT_NONE) }
+    let rid_tag = t[0]; let rid_off = t[1]; let rid_len = t[2]; rp = t[3]
+    var rid_kind: i64 = 0
+    var rid_bytes = Bytes.new()
+    if rid_tag == 0xa1 {
+        // byName [1] EXPLICIT Name (full DER Name TLV)
+        if !der_read(tbs, rid_off, rid_off + rid_len, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_responder_id", OCSP_CERT_NONE) }
+        rid_kind = 1
+        rid_bytes = tbs.slice_copy(rid_off, rid_len)
+    } else if rid_tag == 0xa2 {
+        // byKey [2] EXPLICIT KeyHash (RFC 6960): OCTET STRING = SHA-1 of responder subjectPublicKey bits
+        if !der_read(tbs, rid_off, rid_off + rid_len, mut t) || t[0] != 0x04 { return ocsp_fail("ocsp_malformed_responder_id", OCSP_CERT_NONE) }
+        rid_kind = 2
+        rid_bytes = tbs.slice_copy(t[1], t[2])
+    } else {
+        return ocsp_fail("ocsp_malformed_responder_id", OCSP_CERT_NONE)
+    }
+    if !der_read(tbs, rp, rd_end, mut t) || t[0] != 0x18 { return ocsp_fail("ocsp_malformed_tbs", OCSP_CERT_NONE) }
+    let produced_at = ocsp_parse_gen_time(tbs, t[1], t[2])
+    if produced_at < 0 { return ocsp_fail("ocsp_bad_time", OCSP_CERT_NONE) }
+    rp = t[3]
+    if !der_read(tbs, rp, rd_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_tbs", OCSP_CERT_NONE) }
+    let sr_off = t[1]; let sr_end = t[1] + t[2]; rp = t[3]
+    if rp < rd_end {
+        if !der_read(tbs, rp, rd_end, mut t) || t[0] != 0xa1 { return ocsp_fail("ocsp_malformed_tbs", OCSP_CERT_NONE) }
+        rp = t[3]
+    }
+    if rp != rd_end { return ocsp_fail("ocsp_trailing_data", OCSP_CERT_NONE) }
+
+    // RFC 6960 §4.2.2.2: reject SHA-1/MD5 / unknown signature algorithms explicitly.
+    if sig_alg == SIGALG_UNKNOWN || sig_alg == SIGALG_MD5_OR_SHA1 {
+        return ocsp_fail("ocsp_unsupported_sig_alg", OCSP_CERT_NONE)
+    }
+
+    // RFC 6960 §3.2(3-4) & §4.2.2.2: signer must be the issuing CA itself or a
+    // delegated responder with id-kp-OCSPSigning issued directly by that CA.
+    var signer_found = false
+    var sig_ok = false
+    let cand_count = 1 + resp_offs.len()
+    var ci: i64 = 0
+    while ci < cand_count {
+        let cand = if ci == 0 { issuer } else { parse_x509(resp_der.slice_copy(resp_offs[ci - 1], resp_lens[ci - 1])) }
+        if cand.valid && (cand.not_before <= 0 || now >= cand.not_before) && (cand.not_after <= 0 || now <= cand.not_after) {
+            let is_ca_itself = str.eq(cand.subject_hash, issuer.subject_hash) && bytes_eq_bytes(cand.pubkey_bits, issuer.pubkey_bits)
+            let is_delegated = !is_ca_itself && cand.ocsp_signing && str.eq(cand.issuer_hash, issuer.subject_hash) && x509_verify_sig(cand, issuer)
+            if is_ca_itself || is_delegated {
+                let rid_match = if rid_kind == 1 {
+                    bytes_eq_bytes(rid_bytes, cand.subject_raw)
+                } else {
+                    bytes_eq_bytes(rid_bytes, crypto.sha1_raw(cand.pubkey_bits))
+                }
+                if rid_match {
+                    signer_found = true
+                    if verify_sig_with_pubkey(sig_alg, cand.pubkey_kind, cand.pubkey_a, cand.pubkey_b, tbs, sig) {
+                        sig_ok = true
+                        break
+                    }
+                }
+            }
+        }
+        ci += 1
+    }
+    if !signer_found { return ocsp_fail("ocsp_responder_untrusted", OCSP_CERT_NONE) }
+    if !sig_ok { return ocsp_fail("ocsp_bad_signature", OCSP_CERT_NONE) }
+
+    // SingleResponse ::= SEQUENCE { certID, certStatus, thisUpdate, nextUpdate [0] OPTIONAL, singleExtensions [1] OPTIONAL }
+    var sp = sr_off
+    while sp < sr_end {
+        if !der_read(tbs, sp, sr_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_single_response", OCSP_CERT_NONE) }
+        let single_end = t[3]; var q = t[1]
+        if !der_read(tbs, q, single_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_cert_id", OCSP_CERT_NONE) }
+        let cid_end = t[3]; var cq = t[1]
+        if !der_read(tbs, cq, cid_end, mut t) || t[0] != 0x30 { return ocsp_fail("ocsp_malformed_cert_id", OCSP_CERT_NONE) }
+        let hash_kind = ocsp_hash_alg_id(tbs, t[1], t[2])
+        cq = t[3]
+        if hash_kind == OCSP_HASH_UNKNOWN { return ocsp_fail("ocsp_unsupported_hash_alg", OCSP_CERT_NONE) }
+        if !der_read(tbs, cq, cid_end, mut t) || t[0] != 0x04 { return ocsp_fail("ocsp_malformed_cert_id", OCSP_CERT_NONE) }
+        let name_ok = bytes_eq_bytes(tbs.slice_copy(t[1], t[2]), ocsp_hash_bytes(hash_kind, issuer.subject_raw))
+        cq = t[3]
+        if !der_read(tbs, cq, cid_end, mut t) || t[0] != 0x04 { return ocsp_fail("ocsp_malformed_cert_id", OCSP_CERT_NONE) }
+        let key_ok = bytes_eq_bytes(tbs.slice_copy(t[1], t[2]), ocsp_hash_bytes(hash_kind, issuer.pubkey_bits))
+        cq = t[3]
+        if !der_read(tbs, cq, cid_end, mut t) || t[0] != 0x02 || t[2] == 0 { return ocsp_fail("ocsp_malformed_cert_id", OCSP_CERT_NONE) }
+        let serial_ok = bytes_eq_bytes(der_norm_uint(tbs.slice_copy(t[1], t[2])), subject.serial_raw)
+        cq = t[3]
+        if cq != cid_end { return ocsp_fail("ocsp_malformed_cert_id", OCSP_CERT_NONE) }
+        q = cid_end
+        if name_ok && key_ok && serial_ok {
+            if !der_read(tbs, q, single_end, mut t) { return ocsp_fail("ocsp_malformed_cert_status", OCSP_CERT_NONE) }
+            var status: i64 = OCSP_CERT_NONE
+            if t[0] == 0x80 && t[2] == 0 { status = OCSP_CERT_GOOD }
+            else if t[0] == 0xa1 && t[2] > 0 { status = OCSP_CERT_REVOKED }
+            else if t[0] == 0x82 && t[2] == 0 { status = OCSP_CERT_UNKNOWN }
+            else { return ocsp_fail("ocsp_malformed_cert_status", OCSP_CERT_NONE) }
+            q = t[3]
+            if !der_read(tbs, q, single_end, mut t) || t[0] != 0x18 { return ocsp_fail("ocsp_malformed_single_response", OCSP_CERT_NONE) }
+            let this_up = ocsp_parse_gen_time(tbs, t[1], t[2])
+            if this_up < 0 { return ocsp_fail("ocsp_bad_time", OCSP_CERT_NONE) }
+            q = t[3]
+            var next_up: i64 = -1
+            if q < single_end && tbs[q] == 0xa0 {
+                if !der_read(tbs, q, single_end, mut t) || t[0] != 0xa0 { return ocsp_fail("ocsp_malformed_single_response", OCSP_CERT_NONE) }
+                let nu_off = t[1]; let nu_len = t[2]; q = t[3]
+                if !der_read(tbs, nu_off, nu_off + nu_len, mut t) || t[0] != 0x18 { return ocsp_fail("ocsp_malformed_single_response", OCSP_CERT_NONE) }
+                next_up = ocsp_parse_gen_time(tbs, t[1], t[2])
+                if next_up < 0 { return ocsp_fail("ocsp_bad_time", OCSP_CERT_NONE) }
+            }
+            if q < single_end && tbs[q] == 0xa1 {
+                if !der_read(tbs, q, single_end, mut t) || t[0] != 0xa1 { return ocsp_fail("ocsp_malformed_single_response", OCSP_CERT_NONE) }
+                q = t[3]
+            }
+            if q != single_end { return ocsp_fail("ocsp_malformed_single_response", OCSP_CERT_NONE) }
+            // Stapled OCSP requires nextUpdate: no unbounded freshness.
+            if next_up < 0 { return ocsp_fail("ocsp_missing_next_update", status) }
+            if next_up < this_up { return ocsp_fail("ocsp_bad_time", status) }
+            if now < this_up { return ocsp_fail("ocsp_not_yet_valid", status) }
+            if now > next_up { return ocsp_fail("ocsp_expired", status) }
+            if produced_at > now { return ocsp_fail("ocsp_bad_time", status) }
+            if status == OCSP_CERT_REVOKED { return ocsp_fail("ocsp_cert_revoked", OCSP_CERT_REVOKED) }
+            if status == OCSP_CERT_UNKNOWN { return ocsp_fail("ocsp_cert_unknown", OCSP_CERT_UNKNOWN) }
+            return OcspResult {
+                valid: true, status: OCSP_CERT_GOOD, err: "",
+                this_update: this_up, next_update: next_up, produced_at: produced_at,
+            }
+        }
+        sp = single_end
+    }
+    ocsp_fail("ocsp_no_matching_cert_id", OCSP_CERT_NONE)
+}
+
+// Finds the verified issuer certificate of the leaf for OCSP CertID / responder checks.
+fn tls_leaf_issuer(chain_der: Bytes, chain_offs: Vec, chain_lens: Vec, custom_ca_pem: str) -> X509Cert {
+    let n = chain_offs.len()
+    if n == 0 { return x509_empty_cert() }
+    let leaf = parse_x509(chain_der.slice_copy(chain_offs[0], chain_lens[0]))
+    if !leaf.valid { return x509_empty_cert() }
+    let now = time.unix_sec()
+    let use_custom = str.len(custom_ca_pem) > 0
+    var cust_der = Bytes.new()
+    var cust_offs = Vec.new()
+    var cust_lens = Vec.new()
+    if use_custom {
+        let _ = pem_extract_blocks(custom_ca_pem, "CERTIFICATE", mut cust_der, mut cust_offs, mut cust_lens)
+    } else {
+        ensure_system_ca_loaded()
+    }
+    let pool_n = if use_custom { cust_offs.len() } else { g_sys_ca_offs.len() }
+    var ri: i64 = 0
+    while ri < pool_n {
+        let cder = if use_custom {
+            cust_der.slice_copy(cust_offs[ri], cust_lens[ri])
+        } else {
+            g_sys_ca_der.slice_copy(g_sys_ca_offs[ri], g_sys_ca_lens[ri])
+        }
+        let root = parse_x509(cder)
+        if root.valid && str.eq(root.subject_hash, leaf.issuer_hash) &&
+           (root.not_before <= 0 || now >= root.not_before) && (root.not_after <= 0 || now <= root.not_after) &&
+           x509_verify_sig(leaf, root) { return root }
+        ri += 1
+    }
+    var ci: i64 = 1
+    while ci < n {
+        let cand = parse_x509(chain_der.slice_copy(chain_offs[ci], chain_lens[ci]))
+        if cand.valid && cand.is_ca && str.eq(cand.subject_hash, leaf.issuer_hash) &&
+           (cand.not_before <= 0 || now >= cand.not_before) && (cand.not_after <= 0 || now <= cand.not_after) &&
+           x509_verify_sig(leaf, cand) { return cand }
+        ci += 1
+    }
+    x509_empty_cert()
+}
+
+// Verifies the RFC 6066 CertificateStatus extension carried in a TLS 1.3 leaf CertificateEntry.
+fn tls_verify_stapled_ocsp(ext_data: Bytes, issuer: X509Cert, subject: X509Cert) -> OcspResult {
+    // RFC 8446 §4.4.2.1: extension_data = CertificateStatus { status_type, OCSPResponse }
+    if ext_data.len() < 2 || ext_data[0] != 1 { return ocsp_fail("ocsp_unsupported_status_type", OCSP_CERT_NONE) }
+    verify_ocsp_response(ext_data.slice_copy(1, ext_data.len() - 1), issuer, subject, time.unix_sec())
+}
+
+// ===========================================================================
 // 4. TLS 1.3 Configurations (`TlsConfig`, `TlsServerConfig`)
 // ===========================================================================
 
-/// Client TLS 1.3 configuration (CA verification, hostname verification, client certificates, ALPN, timeouts).
+/// Client TLS 1.3 configuration (CA verification, hostname verification, client certificates, ALPN, timeouts, revocation).
+/// `revocation` defaults to `RevocationPolicy.None`: zero revocation work and zero extra network I/O.
 pub struct TlsConfig {
     pub verify_peer: bool,
     pub verify_hostname: bool,
@@ -992,11 +1366,12 @@ pub struct TlsConfig {
     pub timeout_ms: i64,
     pub client_cert_pem: str,
     pub client_key_pem: str,
+    pub revocation: RevocationPolicy,
     client_cert_err: str,
 }
 
 impl TlsConfig {
-    /// Standard secure TLS 1.3 client config (verifies system Root CAs & hostname).
+    /// Standard secure TLS 1.3 client config (verifies system Root CAs & hostname; revocation `.None`).
     pub fn default() -> TlsConfig {
         TlsConfig {
             verify_peer: true,
@@ -1006,6 +1381,7 @@ impl TlsConfig {
             timeout_ms: 15000,
             client_cert_pem: "",
             client_key_pem: "",
+            revocation: RevocationPolicy.None,
             client_cert_err: "",
         }
     }
@@ -1020,6 +1396,7 @@ impl TlsConfig {
             timeout_ms: 15000,
             client_cert_pem: "",
             client_key_pem: "",
+            revocation: RevocationPolicy.None,
             client_cert_err: "",
         }
     }
@@ -1034,6 +1411,7 @@ impl TlsConfig {
             timeout_ms: 15000,
             client_cert_pem: "",
             client_key_pem: "",
+            revocation: RevocationPolicy.None,
             client_cert_err: "",
         }
     }
@@ -1048,6 +1426,7 @@ impl TlsConfig {
             timeout_ms: 15000,
             client_cert_pem: "",
             client_key_pem: "",
+            revocation: RevocationPolicy.None,
             client_cert_err: "",
         }
     }
@@ -1062,8 +1441,17 @@ impl TlsConfig {
             timeout_ms: self.timeout_ms,
             client_cert_pem: str.concat(self.client_cert_pem, ""),
             client_key_pem: str.concat(self.client_key_pem, ""),
+            revocation: self.revocation,
             client_cert_err: str.concat(self.client_cert_err, ""),
         }
+    }
+
+    /// Sets the explicit revocation policy. `.None` is the default (zero cost);
+    /// `.OCSPStapling` requires a valid stapled RFC 6960 response and fails closed otherwise.
+    /// Enabling `.OCSPStapling` on an insecure config is rejected (no verification to bind to).
+    pub fn with_revocation(take self, policy: RevocationPolicy) -> TlsConfig {
+        self.revocation = policy
+        self
     }
 
     /// Configures a client certificate chain and matching private key in PEM format (Ed25519 or ECDSA P-256).
@@ -1120,6 +1508,7 @@ pub struct TlsServerConfig {
     pub require_client_cert: bool,
     pub client_req_ctx: Bytes,
     pub client_sig_algs: Vec,
+    pub ocsp_staple: Bytes, // optional DER OCSPResponse (RFC 6960), stapled only if client requests status_request
 }
 
 fn p256_valid_scalar(d: Bytes) -> bool {
@@ -1472,6 +1861,7 @@ impl TlsServerConfig {
             require_client_cert: false,
             client_req_ctx: Bytes.new(),
             client_sig_algs: Vec.new(),
+            ocsp_staple: Bytes.new(),
         }
     }
 
@@ -1487,6 +1877,17 @@ impl TlsServerConfig {
         self.client_ca_pem = str.concat(ca_pem, "")
         self.request_client_cert = true
         self.require_client_cert = required
+        self
+    }
+
+    /// Configures a DER-encoded RFC 6960 `OCSPResponse` to staple in the leaf CertificateEntry
+    /// when the client sends `status_request`. Empty `response_der` clears any staple.
+    pub fn with_ocsp_staple(take self, response_der: Bytes) -> TlsServerConfig {
+        if response_der.len() == 0 {
+            self.ocsp_staple = Bytes.new()
+        } else {
+            self.ocsp_staple = response_der.slice_copy(0, response_der.len())
+        }
         self
     }
 
@@ -1805,7 +2206,7 @@ fn tls_read_hs_msg(mut st: TlsStream, mut msg_out: Bytes) -> i64 {
 
 fn build_client_hello(
     host: str, random32: Bytes, session_id: Bytes, alpn_csv: str,
-    ks_group: i64, ks_pub: Bytes, cookie: Bytes
+    ks_group: i64, ks_pub: Bytes, cookie: Bytes, send_ocsp: bool
 ) -> Bytes {
     var exts = Bytes.with_capacity(256)
 
@@ -1888,6 +2289,16 @@ fn build_client_hello(
         exts.push_u16_be(cookie.len() + 2)
         exts.push_u16_be(cookie.len())
         exts.push_bytes(cookie)
+    }
+
+    // 9. status_request (RFC 6066 §8 / RFC 8446 §4.2.2.1) only when revocation policy demands stapling
+    if send_ocsp {
+        // CertificateStatusRequest { ocsp(1), responder_id_list<0..2^16-1> = empty, request_extensions = empty }
+        exts.push_u16_be(EXT_STATUS_REQUEST)
+        exts.push_u16_be(5)
+        exts.push(1)
+        exts.push_u16_be(0)
+        exts.push_u16_be(0)
     }
 
     var body = Bytes.with_capacity(128 + exts.len())
@@ -2022,7 +2433,17 @@ fn tls_client_handshake(mut st: TlsStream, host: str, cfg: TlsConfig, bind: bool
     var p256_priv = Bytes.new()
     var cur_group = GROUP_X25519
 
-    var ch = build_client_hello(host, client_rand, session_id, cfg.alpn_csv, GROUP_X25519, x25519_pub, Bytes.new())
+    var send_ocsp = false
+    match cfg.revocation {
+        .None => send_ocsp = false,
+        .OCSPStapling => send_ocsp = true,
+    }
+    if send_ocsp && !cfg.verify_peer {
+        st.err = "ocsp_requires_verify_peer"
+        return false
+    }
+
+    var ch = build_client_hello(host, client_rand, session_id, cfg.alpn_csv, GROUP_X25519, x25519_pub, Bytes.new(), send_ocsp)
     if !tls_write_record(mut st, CT_HANDSHAKE, ch, 0, ch.len()) {
         st.err = "tls_send_client_hello_failed"
         return false
@@ -2115,7 +2536,7 @@ fn tls_client_handshake(mut st: TlsStream, host: str, cfg: TlsConfig, bind: bool
                 return false
             }
 
-            let ch2 = build_client_hello(host, client_rand, session_id, cfg.alpn_csv, cur_group, retry_pub, hrr_cookie)
+            let ch2 = build_client_hello(host, client_rand, session_id, cfg.alpn_csv, cur_group, retry_pub, hrr_cookie, send_ocsp)
             if !tls_write_record(mut st, CT_HANDSHAKE, ch2, 0, ch2.len()) {
                 st.err = "tls_send_ch2_failed"
                 return false
@@ -2215,6 +2636,8 @@ fn tls_client_handshake(mut st: TlsStream, host: str, cfg: TlsConfig, bind: bool
     var chain_der = Bytes.with_capacity(4096)
     var chain_offs = Vec.with_capacity(8)
     var chain_lens = Vec.with_capacity(8)
+    var leaf_ext_off: i64 = -1
+    var leaf_ext_len: i64 = 0
     if hs.len() < 8 { st.err = "tls_malformed_cert_msg"; return false }
     let ctx_len = hs[4]
     let list_off = 5 + ctx_len
@@ -2231,6 +2654,10 @@ fn tls_client_handshake(mut st: TlsStream, host: str, cfg: TlsConfig, bind: bool
         chain_der.push_bytes_slice(hs, cp, clen)
         cp += clen
         let cext_len = hs.read_u16_be(cp)
+        if chain_offs.len() == 1 {
+            leaf_ext_off = cp + 2
+            leaf_ext_len = cext_len
+        }
         cp += 2 + cext_len
     }
     if chain_offs.len() == 0 { st.err = "tls_empty_cert_chain"; return false }
@@ -2245,6 +2672,38 @@ fn tls_client_handshake(mut st: TlsStream, host: str, cfg: TlsConfig, bind: bool
             st.err = "tls_certificate_verify_failed"
             return false
         }
+    }
+
+    match cfg.revocation {
+        .None => {},
+        .OCSPStapling => {
+            var staple = Bytes.new()
+            if leaf_ext_off >= 0 && leaf_ext_len > 0 && leaf_ext_off + leaf_ext_len <= hs.len() {
+                var ep = leaf_ext_off
+                let eend = leaf_ext_off + leaf_ext_len
+                while ep + 4 <= eend {
+                    let et = hs.read_u16_be(ep)
+                    let el = hs.read_u16_be(ep + 2)
+                    ep += 4
+                    if ep + el > eend { break }
+                    if et == EXT_STATUS_REQUEST {
+                        staple = hs.slice_copy(ep, el)
+                        break
+                    }
+                    ep += el
+                }
+            }
+            if staple.len() == 0 {
+                st.err = "ocsp_no_response"
+                return false
+            }
+            let issuer = tls_leaf_issuer(chain_der, chain_offs, chain_lens, cfg.ca_pem)
+            let ores = tls_verify_stapled_ocsp(staple, issuer, leaf)
+            if !ores.valid {
+                st.err = ores.err
+                return false
+            }
+        },
     }
 
     // Read & verify CertificateVerify
@@ -2456,6 +2915,7 @@ fn tls_server_handshake(mut st: TlsStream, cfg: TlsServerConfig) -> bool {
     if eend > ch.len() { st.err = "tls_bad_ch_ext_len"; return false }
 
     var cli_tls13 = false
+    var cli_ocsp = false
     var cli_x25519 = Bytes.new()
     var cli_p256 = Bytes.new()
     var alpn_wire_off: i64 = 0
@@ -2498,6 +2958,9 @@ fn tls_server_handshake(mut st: TlsStream, cfg: TlsServerConfig) -> bool {
         } else if et == EXT_SERVER_NAME && el >= 5 {
             let snl = ch.read_u16_be(ep + 3)
             if 5 + snl <= el { st.peer_cn = ch.slice_str(ep + 5, snl) }
+        } else if et == EXT_STATUS_REQUEST && el >= 5 && ch[ep] == 1 {
+            // RFC 6066 ocsp status_type, empty responder list & extensions
+            if ch.read_u16_be(ep + 1) == 0 && ch.read_u16_be(ep + 3) == 0 { cli_ocsp = true }
         }
         ep += el
     }
@@ -2653,9 +3116,39 @@ fn tls_server_handshake(mut st: TlsStream, cfg: TlsServerConfig) -> bool {
         flight.push_bytes(cr)
     }
 
-    // 3b. Pre-built Certificate message (zero per-handshake serialization!)
-    transcript.push_bytes(cfg.cert_hs_msg)
-    flight.push_bytes(cfg.cert_hs_msg)
+    // 3b. Certificate message (pre-built; stapled variant only when client asked & staple configured)
+    var cert_msg = cfg.cert_hs_msg
+    if cli_ocsp && cfg.ocsp_staple.len() > 0 && cfg.cert_offs.len() > 0 {
+        var stapled_list = Bytes.with_capacity(cfg.cert_der.len() + 64)
+        var ci: i64 = 0
+        while ci < cfg.cert_offs.len() {
+            let cl = cfg.cert_lens[ci]
+            stapled_list.push_u24_be(cl)
+            stapled_list.push_bytes_slice(cfg.cert_der, cfg.cert_offs[ci], cl)
+            if ci == 0 {
+                // RFC 8446 §4.4.2.1: CertificateEntry.extensions carries status_request (5)
+                // with CertificateStatus { ocsp(1), OCSPResponse DER }
+                let ext_len = 1 + cfg.ocsp_staple.len()
+                stapled_list.push_u16_be(4 + ext_len)
+                stapled_list.push_u16_be(EXT_STATUS_REQUEST)
+                stapled_list.push_u16_be(ext_len)
+                stapled_list.push(1)
+                stapled_list.push_bytes(cfg.ocsp_staple)
+            } else {
+                stapled_list.push_u16_be(0)
+            }
+            ci += 1
+        }
+        var sm = Bytes.with_capacity(8 + stapled_list.len())
+        sm.push(HS_CERTIFICATE)
+        sm.push_u24_be(4 + stapled_list.len())
+        sm.push(0)
+        sm.push_u24_be(stapled_list.len())
+        sm.push_bytes(stapled_list)
+        cert_msg = sm
+    }
+    transcript.push_bytes(cert_msg)
+    flight.push_bytes(cert_msg)
 
     // 3c. CertificateVerify (signed with Ed25519 or ECDSA P-256)
     let th_before_cv = tls_hash(hlen, transcript)
