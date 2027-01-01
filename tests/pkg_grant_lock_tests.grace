@@ -235,7 +235,7 @@ test "Grant.via attestation rejects manifest-vs-lock mismatch, duplicates, undec
     let h_a = str.slice(crypto.sha256_str(str.concat(gurl, str.concat("@", sha_a))), 0, 12)
     let cache_a = fs.path_join(fs.path_join(cache, "pkgs"), str.concat("foreign-", h_a))
     let _ = fs.mkdir_all(fs.path_join(cache_a, "src"))
-    let trans_abs = fs.abs_path(fs.path_join(dir, "trans"))
+    let trans_abs = str.replace_all(fs.abs_path(fs.path_join(dir, "trans")), "\\", "/")
     let _ = fs.write_text(fs.path_join(cache_a, "package.grace"),
         "Package {\n    name: \"foreign\"\n    deps: { \"trans\": Dep { path: \"" + trans_abs + "\", caps: [], ffi: .Deny } }\n}\n")
     let _ = fs.write_text(fs.path_join(cache_a, "src/lib.grace"), "pub fn ping() -> i64 { 7 }\n")

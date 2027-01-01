@@ -525,10 +525,15 @@ def verify(args) -> int:
         if scope == "all":
             expected |= set(checksums)
         covered = prov_sig.get("covered_files")
-        covered_set = set(covered) if isinstance(covered, list) else set()
+        if not isinstance(covered, list) or not all(isinstance(x, str) for x in covered):
+            print(
+                f"error: malformed covered_files in provenance (scope={scope}): expected list of strings",
+                file=sys.stderr,
+            )
+            return 1
+        covered_set = set(covered)
         if (
-            not isinstance(covered, list)
-            or len(covered) != len(covered_set)
+            len(covered) != len(covered_set)
             or covered_set != expected
             or set(entries) != expected
         ):
