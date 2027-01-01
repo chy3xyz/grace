@@ -136,13 +136,16 @@ test "libc div (8B) and ldiv (16B) return C structs by value" {
     assert dneg.quot == -5
     assert dneg.rem == -3
 
-    let ld = ldiv(1000000000007, 1000)
-    assert ld.quot == 1000000000
-    assert ld.rem == 7
+    // MSVCRT declares `ldiv` with 32-bit `long` on Windows (LLP64), not i64.
+    if !str.eq(sys.os(), "windows") {
+        let ld = ldiv(1000000000007, 1000)
+        assert ld.quot == 1000000000
+        assert ld.rem == 7
 
-    let ld2 = ldiv(-9876543210123, 97)
-    assert ld2.quot == -101820033094
-    assert ld2.rem == -5
+        let ld2 = ldiv(-9876543210123, 97)
+        assert ld2.quot == -101820033094
+        assert ld2.rem == -5
+    }
 }
 
 test "defined extern C fn passes and returns 1B..16B structs including non-splitting boundaries" {

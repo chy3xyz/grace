@@ -70,7 +70,13 @@ else
     echo "skipped: macos-arm64 / macos-x64 (requires Apple Silicon host)"
 fi
 
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+# Docker Linux targets are covered on the Linux CI runners. On Windows hosts,
+# Git Bash /tmp paths cannot be bind-mounted into Linux containers verbatim.
+case "$host_os" in
+    MINGW*|MSYS*|CYGWIN*) docker_host_ok=0 ;;
+    *) docker_host_ok=1 ;;
+esac
+if [ "$docker_host_ok" = 1 ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     for spec in "linux-x64:linux/amd64" "linux-arm64:linux/arm64" "android-arm64:linux/arm64"; do
         target="${spec%%:*}"
         platform="${spec##*:}"
@@ -79,7 +85,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
             docker run --rm --platform "$platform" -v "$bin:/app/bin:ro" alpine /app/bin
     done
 else
-    echo "skipped: linux-x64 / linux-arm64 (docker unavailable)"
+    echo "skipped: linux-x64 / linux-arm64 / android-arm64 (docker unavailable or Windows host)"
 fi
 
 if [ "$host_os" = Darwin ] && command -v xcrun >/dev/null 2>&1; then
