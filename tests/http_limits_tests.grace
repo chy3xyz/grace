@@ -22,8 +22,14 @@ fn http_limits_raw_request(port: i64, payload: str) -> str {
     cli.set_timeout_ms(3000)
     if !cli.write_all(Bytes.from_str(payload)) { return "" }
     var resp = Bytes.new()
-    let n = cli.read_into(mut resp, 4096)
-    if n <= 0 { return "" }
+    // Short rejection responses may arrive in multiple segments on Windows;
+    // accumulate until EOF/timeout rather than assuming a single recv returns all.
+    var i: i64 = 0
+    while i < 32 && resp.len() < 4096 {
+        let n = cli.read_into(mut resp, 4096 - resp.len())
+        if n <= 0 { break }
+        i += 1
+    }
     resp.to_str()
 }
 
