@@ -434,10 +434,13 @@ static mut CS_REDUCE_ADD: i64 = 0
 static mut CS_REDUCE_MIN: i64 = 0
 static mut CS_REDUCE_MAX: i64 = 0
 static mut CS_LANE: i64 = 0
+static mut CS_TO_F32X4: i64 = 0
 static mut CS_TO_F32X8: i64 = 0
 static mut CS_TO_F32X16: i64 = 0
+static mut CS_TO_I32X4: i64 = 0
 static mut CS_TO_I32X8: i64 = 0
 static mut CS_TO_I32X16: i64 = 0
+static mut CS_AS_F32X4: i64 = 0
 static mut CS_AS_F32X8: i64 = 0
 static mut CS_AS_F32X16: i64 = 0
 static mut CS_AS_I32X4: i64 = 0
@@ -508,10 +511,13 @@ fn chk_init_syms() {
     CS_REDUCE_MIN = sym_intern_str("reduce_min")
     CS_REDUCE_MAX = sym_intern_str("reduce_max")
     CS_LANE = sym_intern_str("lane")
+    CS_TO_F32X4 = sym_intern_str("to_f32x4")
     CS_TO_F32X8 = sym_intern_str("to_f32x8")
     CS_TO_F32X16 = sym_intern_str("to_f32x16")
+    CS_TO_I32X4 = sym_intern_str("to_i32x4")
     CS_TO_I32X8 = sym_intern_str("to_i32x8")
     CS_TO_I32X16 = sym_intern_str("to_i32x16")
+    CS_AS_F32X4 = sym_intern_str("as_f32x4")
     CS_AS_F32X8 = sym_intern_str("as_f32x8")
     CS_AS_F32X16 = sym_intern_str("as_f32x16")
     CS_AS_I32X4 = sym_intern_str("as_i32x4")
@@ -2206,13 +2212,16 @@ fn chk_is_lossless_conv(dst_sym: i64, src_ty: i64, src_ity: i64) -> bool {
 }
 
 fn chk_simd_method_ret_tname(rt_rec: i64, msym: i64) -> i64 {
+    if msym == CS_TO_F32X4 || msym == CS_AS_F32X4 { return SYM_F32X4 }
     if msym == CS_TO_F32X8 || msym == CS_AS_F32X8 { return SYM_F32X8 }
     if msym == CS_TO_F32X16 || msym == CS_AS_F32X16 { return SYM_F32X16 }
+    if msym == CS_TO_I32X4 || msym == CS_AS_I32X4 { return SYM_I32X4 }
     if msym == CS_TO_I32X8 || msym == CS_AS_I32X8 { return SYM_I32X8 }
     if msym == CS_TO_I32X16 { return SYM_I32X16 }
-    if msym == CS_AS_I32X4 { return SYM_I32X4 }
     if msym == CS_AS_U8X16 { return SYM_U8X16 }
     if msym == CS_AS_U8X32 { return SYM_U8X32 }
+    if msym == CS_DOT_I8_VEC || msym == CS_DOT_U8_I8_VEC { return SYM_I32X8 }
+    if msym == CS_DOT_I8_VEC16 || msym == CS_DOT_U8_I8_VEC16 { return SYM_I32X16 }
     if msym == CS_CONCAT {
         if rt_rec == SYM_U8X16 { return SYM_U8X32 }
         if rt_rec == SYM_F32X8 { return SYM_F32X16 }
@@ -2220,8 +2229,9 @@ fn chk_simd_method_ret_tname(rt_rec: i64, msym: i64) -> i64 {
     if msym != SYM_STORE && msym != SYM_STORE_VEC && msym != CS_REDUCE_ADD &&
        msym != CS_REDUCE_MIN && msym != CS_REDUCE_MAX && msym != CS_LANE &&
        msym != CS_DOT_I8 && msym != CS_DOT_U8_I8 && msym != CS_SUM_I8 &&
-       msym != CS_DOT_I8_VEC && msym != CS_DOT_U8_I8_VEC &&
-       msym != CS_DOT_I8_VEC16 && msym != CS_DOT_U8_I8_VEC16
+       msym != CS_ANY && msym != CS_ALL_L && msym != CS_NONE &&
+       msym != CS_BITMASK && msym != CS_MOVEMASK && msym != CS_COUNT_ONES &&
+       msym != CS_FIRST_SET
     {
         return rt_rec
     }

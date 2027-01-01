@@ -449,6 +449,7 @@ pub static mut SYM_MOD_STD_WS: i64 = 0
 pub static mut SYM_MOD_STD_SSE: i64 = 0
 pub static mut SYM_OUTLET: i64 = 0
 pub static mut SYM_RENDER_VIEW: i64 = 0
+pub static mut SYM_F32X4: i64 = 0
 pub static mut SYM_F32X8: i64 = 0
 pub static mut SYM_F32X16: i64 = 0
 pub static mut SYM_I32X8: i64 = 0
@@ -1288,7 +1289,7 @@ pub fn sym_init() {
     SYM_I32X16 = sym_add_simd("i32x16", 64, 16, true)
     let _ = sym_add_simd("i64x2", 16, 2, true)
     let _ = sym_add_simd("i64x4", 32, 4, true)
-    let _ = sym_add_simd("f32x4", 16, 4, true)
+    SYM_F32X4 = sym_add_simd("f32x4", 16, 4, true)
     SYM_F32X8 = sym_add_simd("f32x8", 32, 8, true)
     SYM_F32X16 = sym_add_simd("f32x16", 64, 16, true)
     let _ = sym_add_simd("f64x2", 16, 2, true)

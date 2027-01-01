@@ -122,6 +122,24 @@ test "UI handle and SIMD instance methods enforce parameter types and arity" {
     assert_check_err(gbin, dir, "use std.simd.{u8x16}\nfn main() { u8x16.zero().store() }\n", "arity_mismatch", "u8x16.store()")
 }
 
+test "SIMD conversion return types propagate for chained, bound, and store_vec calls" {
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_sig_simd_conv_", str.from_i64(sys.pid())))
+    defer { let _ = fs.remove_all(dir) }
+    let _ = fs.mkdir_all(dir)
+    let gbin = grace_bin()
+    let valid_conv = "use std.str\nuse std.simd.{i32x4, f32x4, m32x4, u8x32}\nfn mask_pick_i(m: m32x4, a: i32x4, b: i32x4) -> i32x4 {\n    m.select(a, b).with_lane(0, 9)\n}\nfn mask_pick_f(m: m32x4, a: f32x4, b: f32x4) -> f32x4 {\n    m.select(a, b).with_lane(0, 9.5)\n}\nfn main() {\n    let cf = i32x4.splat(3).to_f32x4().with_lane(0, 1.5)\n    let ci = f32x4.splat(2.5).to_i32x4().with_lane(0, 7)\n    let bf = i32x4.splat(3).to_f32x4()\n    let bi = f32x4.splat(2.5).to_i32x4()\n    let bf2 = bf.with_lane(0, 1.5)\n    let bi2 = bi.with_lane(0, 7)\n    var fv = Vec[f32].zeroed(8)\n    var iv = Vec[i32].zeroed(16)\n    cf.store_vec(mut fv, 0)\n    bf2.store_vec(mut fv, 4)\n    ci.store_vec(mut iv, 0)\n    bi2.store_vec(mut iv, 4)\n    let d8 = u8x32.zero().dot_i8_vec(u8x32.zero())\n    let d8u = u8x32.zero().dot_u8_i8_vec(u8x32.zero()).with_lane(0, 5)\n    let d16 = u8x32.zero().dot_i8_vec16(u8x32.zero())\n    let d16u = u8x32.zero().dot_u8_i8_vec16(u8x32.zero()).with_lane(0, 6)\n    d8.with_lane(0, 4).store_vec(mut iv, 0)\n    d8u.store_vec(mut iv, 8)\n    d16.with_lane(0, 8).store_vec(mut iv, 0)\n    d16u.store_vec(mut iv, 0)\n    let _ = d8.to_f32x8().with_lane(0, 1.25)\n    let _ = d16.to_f32x16().with_lane(0, 2.25)\n    let _ = mask_pick_i(i32x4.splat(1).eq(i32x4.splat(1)), ci, bi2)\n    let _ = mask_pick_f(f32x4.splat(1.0).eq(f32x4.splat(1.0)), cf, bf2)\n    println(str.from_i64(iv[0]) + \",\" + str.from_i64(bi2.lane(0)) + \",\" + str.from_i64(ci.lane(1)))\n}\n"
+    assert_check_ok(gbin, dir, valid_conv, "valid SIMD conversions and store_vec")
+    let run_ok = run_tool(gbin, dir, "run", valid_conv)
+    assert run_ok.0 == 0, str.concat(run_ok.1, run_ok.2)
+    assert str.contains(run_ok.1, "6,7,2"), run_ok.1
+    assert_check_err(gbin, dir, "use std.simd.{i32x4}\nfn main() { let _ = i32x4.splat(3).to_f32x4().with_lane(0, 7) }\n", "type_mismatch", "to_f32x4().with_lane int")
+    assert_check_err(gbin, dir, "use std.simd.{f32x4}\nfn main() { let _ = f32x4.splat(2.5).to_i32x4().with_lane(0, 1.5) }\n", "type_mismatch", "to_i32x4().with_lane float")
+    assert_check_err(gbin, dir, "use std.simd.{i32x4}\nfn main() { let f = i32x4.splat(3).to_f32x4(); var iv = Vec[i32].zeroed(4); f.store_vec(mut iv, 0) }\n", "type_mismatch", "to_f32x4().store_vec Vec[i32]")
+    assert_check_err(gbin, dir, "use std.simd.{f32x4}\nfn main() { let n = f32x4.splat(2.5).to_i32x4(); var fv = Vec[f32].zeroed(4); n.store_vec(mut fv, 0) }\n", "type_mismatch", "to_i32x4().store_vec Vec[f32]")
+    assert_check_err(gbin, dir, "use std.simd.{u8x32}\nfn main() { let d = u8x32.zero().dot_i8_vec(u8x32.zero()); let _ = d.with_lane(0, 1.5) }\n", "type_mismatch", "dot_i8_vec().with_lane float")
+    assert_check_err(gbin, dir, "use std.simd.{u8x32}\nfn main() { let d = u8x32.zero().dot_i8_vec16(u8x32.zero()); let _ = d.with_lane(0, 1.5) }\n", "type_mismatch", "dot_i8_vec16().with_lane float")
+}
+
 test "ambient builtins and str instance methods enforce types and arity" {
     let dir = fs.path_join(sys.temp_dir(), str.concat("grace_sig_builtins_", str.from_i64(sys.pid())))
     defer { let _ = fs.remove_all(dir) }
