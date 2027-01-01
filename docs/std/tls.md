@@ -124,6 +124,7 @@ pub struct TlsStream {
     pub rx_ct: Bytes,
     pub rx_inner: Bytes,
     pub nonce_buf: Bytes,
+    pub read_deadline_ms: i64,
 }
 ```
 
@@ -206,7 +207,7 @@ pub fn validate_client_cert(cfg: TlsConfig) -> str
 Validates any client certificate & private key configured on `cfg`.
 Returns `""` if no client certificate is configured or if the certificate chain and private key are valid and match.
 
-### `connect` · [L3139](https://github.com/egoist/grace/blob/master/std/tls.grace#L3139)
+### `connect` · [L3176](https://github.com/egoist/grace/blob/master/std/tls.grace#L3176)
 
 ```grace
 pub fn connect(host: str, port: i64) -> TlsStream
@@ -214,7 +215,7 @@ pub fn connect(host: str, port: i64) -> TlsStream
 
 Convenience helper: connects to `host:port` over TLS 1.3 with system CA verification.
 
-### `connect_config` · [L3144](https://github.com/egoist/grace/blob/master/std/tls.grace#L3144)
+### `connect_config` · [L3181](https://github.com/egoist/grace/blob/master/std/tls.grace#L3181)
 
 ```grace
 pub fn connect_config(host: str, port: i64, cfg: TlsConfig) -> TlsStream
@@ -323,7 +324,7 @@ Requests (and optionally requires) a client certificate verified against `ca_pem
 pub fn is_valid(self) -> bool
 ```
 
-### `TlsStream.empty` · [L2893](https://github.com/egoist/grace/blob/master/std/tls.grace#L2893)
+### `TlsStream.empty` · [L2908](https://github.com/egoist/grace/blob/master/std/tls.grace#L2908)
 
 ```grace
 pub fn empty() -> TlsStream
@@ -331,7 +332,7 @@ pub fn empty() -> TlsStream
 
 Creates an inert, closed `TlsStream` placeholder with zero buffer pre-allocations and no handshake.
 
-### `TlsStream.connect` · [L2927](https://github.com/egoist/grace/blob/master/std/tls.grace#L2927)
+### `TlsStream.connect` · [L2943](https://github.com/egoist/grace/blob/master/std/tls.grace#L2943)
 
 ```grace
 pub fn connect(host: str, port: i64) -> TlsStream
@@ -339,7 +340,7 @@ pub fn connect(host: str, port: i64) -> TlsStream
 
 Connects to `host:port` using TLS 1.3 with default OS Root CA verification.
 
-### `TlsStream.connect_config` · [L2932](https://github.com/egoist/grace/blob/master/std/tls.grace#L2932)
+### `TlsStream.connect_config` · [L2948](https://github.com/egoist/grace/blob/master/std/tls.grace#L2948)
 
 ```grace
 pub fn connect_config(host: str, port: i64, cfg: TlsConfig) -> TlsStream
@@ -347,7 +348,7 @@ pub fn connect_config(host: str, port: i64, cfg: TlsConfig) -> TlsStream
 
 Connects to `host:port` using TLS 1.3 with custom `TlsConfig` (ALPN, custom CA, timeout).
 
-### `TlsStream.wrap_client` · [L2941](https://github.com/egoist/grace/blob/master/std/tls.grace#L2941)
+### `TlsStream.wrap_client` · [L2957](https://github.com/egoist/grace/blob/master/std/tls.grace#L2957)
 
 ```grace
 pub fn wrap_client(take sock: TcpStream, host: str, cfg: TlsConfig) -> TlsStream
@@ -355,7 +356,7 @@ pub fn wrap_client(take sock: TcpStream, host: str, cfg: TlsConfig) -> TlsStream
 
 Performs a TLS 1.3 client handshake over an already-connected `TcpStream`.
 
-### `TlsStream.wrap_client_bound` · [L2952](https://github.com/egoist/grace/blob/master/std/tls.grace#L2952)
+### `TlsStream.wrap_client_bound` · [L2968](https://github.com/egoist/grace/blob/master/std/tls.grace#L2968)
 
 ```grace
 pub fn wrap_client_bound(take sock: TcpStream, host: str, cfg: TlsConfig, mut endpoint: Bytes) -> TlsStream
@@ -364,7 +365,7 @@ pub fn wrap_client_bound(take sock: TcpStream, host: str, cfg: TlsConfig, mut en
 Like wrap_client, with the raw RFC 5929 tls-server-end-point digest
 in endpoint. The buffer is empty on failure or an unsupported signature.
 
-### `TlsStream.accept` · [L2962](https://github.com/egoist/grace/blob/master/std/tls.grace#L2962)
+### `TlsStream.accept` · [L2978](https://github.com/egoist/grace/blob/master/std/tls.grace#L2978)
 
 ```grace
 pub fn accept(take sock: TcpStream, cfg: TlsServerConfig) -> TlsStream
@@ -372,7 +373,7 @@ pub fn accept(take sock: TcpStream, cfg: TlsServerConfig) -> TlsStream
 
 Performs a TLS 1.3 server handshake over an accepted `TcpStream`.
 
-### `TlsStream.accept_fd` · [L2971](https://github.com/egoist/grace/blob/master/std/tls.grace#L2971)
+### `TlsStream.accept_fd` · [L2987](https://github.com/egoist/grace/blob/master/std/tls.grace#L2987)
 
 ```grace
 pub fn accept_fd(fd: i64, cfg: TlsServerConfig) -> TlsStream
@@ -380,49 +381,65 @@ pub fn accept_fd(fd: i64, cfg: TlsServerConfig) -> TlsStream
 
 High-speed server accept over raw socket `fd`, reusing thread-local recycled `TlsStream` buffers.
 
-### `TlsStream.is_valid` · [L2979](https://github.com/egoist/grace/blob/master/std/tls.grace#L2979)
+### `TlsStream.accept_fd_timeout` · [L2992](https://github.com/egoist/grace/blob/master/std/tls.grace#L2992)
+
+```grace
+pub fn accept_fd_timeout(fd: i64, cfg: TlsServerConfig, timeout_ms: i64) -> TlsStream
+```
+
+Server accept over raw socket `fd` with a total monotonic handshake deadline in milliseconds (`0` = no deadline).
+
+### `TlsStream.set_read_deadline_ms` · [L3005](https://github.com/egoist/grace/blob/master/std/tls.grace#L3005)
+
+```grace
+pub fn set_read_deadline_ms(mut self, deadline_ms: i64)
+```
+
+Sets an absolute monotonic read deadline in milliseconds (`0` clears the deadline).
+
+### `TlsStream.is_valid` · [L3009](https://github.com/egoist/grace/blob/master/std/tls.grace#L3009)
 
 ```grace
 pub fn is_valid(self) -> bool
 ```
 
-### `TlsStream.fd` · [L2980](https://github.com/egoist/grace/blob/master/std/tls.grace#L2980)
+### `TlsStream.fd` · [L3010](https://github.com/egoist/grace/blob/master/std/tls.grace#L3010)
 
 ```grace
 pub fn fd(self) -> i64
 ```
 
-### `TlsStream.has_buffered` · [L2981](https://github.com/egoist/grace/blob/master/std/tls.grace#L2981)
+### `TlsStream.has_buffered` · [L3011](https://github.com/egoist/grace/blob/master/std/tls.grace#L3011)
 
 ```grace
 pub fn has_buffered(self) -> bool
 ```
 
-### `TlsStream.last_error` · [L2982](https://github.com/egoist/grace/blob/master/std/tls.grace#L2982)
+### `TlsStream.last_error` · [L3012](https://github.com/egoist/grace/blob/master/std/tls.grace#L3012)
 
 ```grace
 pub fn last_error(self) -> str
 ```
 
-### `TlsStream.alpn` · [L2983](https://github.com/egoist/grace/blob/master/std/tls.grace#L2983)
+### `TlsStream.alpn` · [L3013](https://github.com/egoist/grace/blob/master/std/tls.grace#L3013)
 
 ```grace
 pub fn alpn(self) -> str
 ```
 
-### `TlsStream.cipher_name` · [L2984](https://github.com/egoist/grace/blob/master/std/tls.grace#L2984)
+### `TlsStream.cipher_name` · [L3014](https://github.com/egoist/grace/blob/master/std/tls.grace#L3014)
 
 ```grace
 pub fn cipher_name(self) -> str
 ```
 
-### `TlsStream.peer_cn` · [L2985](https://github.com/egoist/grace/blob/master/std/tls.grace#L2985)
+### `TlsStream.peer_cn` · [L3015](https://github.com/egoist/grace/blob/master/std/tls.grace#L3015)
 
 ```grace
 pub fn peer_cn(self) -> str
 ```
 
-### `TlsStream.read_into` · [L2990](https://github.com/egoist/grace/blob/master/std/tls.grace#L2990)
+### `TlsStream.read_into` · [L3020](https://github.com/egoist/grace/blob/master/std/tls.grace#L3020)
 
 ```grace
 pub fn read_into(mut self, mut buf: Bytes, max_bytes: i64) -> i64
@@ -432,7 +449,7 @@ Reads decrypted application bytes onto the end of `buf` (up to `max_bytes`).
 Transparently handles post-handshake `NewSessionTicket` and `KeyUpdate` messages.
 Returns bytes appended (> 0), `0` on clean EOF / `close_notify`, or `-1` on error.
 
-### `TlsStream.write_all` · [L3057](https://github.com/egoist/grace/blob/master/std/tls.grace#L3057)
+### `TlsStream.write_all` · [L3092](https://github.com/egoist/grace/blob/master/std/tls.grace#L3092)
 
 ```grace
 pub fn write_all(mut self, buf: Bytes) -> bool
@@ -440,7 +457,7 @@ pub fn write_all(mut self, buf: Bytes) -> bool
 
 Encrypts and writes all bytes of `buf` over the TLS 1.3 connection.
 
-### `TlsStream.write_all_slice` · [L3064](https://github.com/egoist/grace/blob/master/std/tls.grace#L3064)
+### `TlsStream.write_all_slice` · [L3099](https://github.com/egoist/grace/blob/master/std/tls.grace#L3099)
 
 ```grace
 pub fn write_all_slice(mut self, buf: Bytes, off: i64, len: i64) -> bool
@@ -448,7 +465,7 @@ pub fn write_all_slice(mut self, buf: Bytes, off: i64, len: i64) -> bool
 
 Encrypts and writes `buf[off..off+len]` over the TLS 1.3 connection.
 
-### `TlsStream.write_str` · [L3071](https://github.com/egoist/grace/blob/master/std/tls.grace#L3071)
+### `TlsStream.write_str` · [L3106](https://github.com/egoist/grace/blob/master/std/tls.grace#L3106)
 
 ```grace
 pub fn write_str(mut self, s: str) -> bool
@@ -456,7 +473,7 @@ pub fn write_str(mut self, s: str) -> bool
 
 Encrypts and writes string `s` over the TLS 1.3 connection.
 
-### `TlsStream.close` · [L3076](https://github.com/egoist/grace/blob/master/std/tls.grace#L3076)
+### `TlsStream.close` · [L3111](https://github.com/egoist/grace/blob/master/std/tls.grace#L3111)
 
 ```grace
 pub fn close(mut self)
@@ -464,7 +481,7 @@ pub fn close(mut self)
 
 Sends a TLS 1.3 `close_notify` alert (when peer hasn't closed), closes TCP, and releases record buffers.
 
-### `TlsStream.close_and_recycle` · [L3106](https://github.com/egoist/grace/blob/master/std/tls.grace#L3106)
+### `TlsStream.close_and_recycle` · [L3142](https://github.com/egoist/grace/blob/master/std/tls.grace#L3142)
 
 ```grace
 pub fn close_and_recycle(mut self)

@@ -109,7 +109,7 @@ pub fn mask_bytes(mut buf: Bytes, off: i64, len: i64, m0: i64, m1: i64, m2: i64,
 Applies RFC 6455 4-byte XOR masking in-place over `buf[off..off+len]`
 using portable 256-bit `u8x32` hardware SIMD (32 bytes per instruction).
 
-### `connect_config` · [L574](https://github.com/egoist/grace/blob/master/std/ws.grace#L574)
+### `connect_config` · [L575](https://github.com/egoist/grace/blob/master/std/ws.grace#L575)
 
 ```grace
 pub fn connect_config(url: str, headers_raw: str, tls_cfg: TlsConfig) -> WsConn
@@ -117,7 +117,7 @@ pub fn connect_config(url: str, headers_raw: str, tls_cfg: TlsConfig) -> WsConn
 
 Connects to a `ws://` or `wss://` endpoint with custom headers and `TlsConfig`.
 
-### `connect` · [L657](https://github.com/egoist/grace/blob/master/std/ws.grace#L657)
+### `connect` · [L658](https://github.com/egoist/grace/blob/master/std/ws.grace#L658)
 
 ```grace
 pub fn connect(url: str) -> WsConn
@@ -125,7 +125,7 @@ pub fn connect(url: str) -> WsConn
 
 Connects to a `ws://` or `wss://` endpoint with default OS Root CA verification.
 
-### `connect_with_headers` · [L662](https://github.com/egoist/grace/blob/master/std/ws.grace#L662)
+### `connect_with_headers` · [L663](https://github.com/egoist/grace/blob/master/std/ws.grace#L663)
 
 ```grace
 pub fn connect_with_headers(url: str, headers_raw: str) -> WsConn
@@ -133,7 +133,7 @@ pub fn connect_with_headers(url: str, headers_raw: str) -> WsConn
 
 Connects to a `ws://` or `wss://` endpoint with extra HTTP headers (e.g. `"Authorization: Bearer ..."`).
 
-### `build_upgrade_response` · [L667](https://github.com/egoist/grace/blob/master/std/ws.grace#L667)
+### `build_upgrade_response` · [L668](https://github.com/egoist/grace/blob/master/std/ws.grace#L668)
 
 ```grace
 pub fn build_upgrade_response(sec_ws_key: str) -> str
@@ -141,7 +141,7 @@ pub fn build_upgrade_response(sec_ws_key: str) -> str
 
 Builds the HTTP `101 Switching Protocols` response string for a client's `Sec-WebSocket-Key`.
 
-### `accept_tcp` · [L678](https://github.com/egoist/grace/blob/master/std/ws.grace#L678)
+### `accept_tcp` · [L679](https://github.com/egoist/grace/blob/master/std/ws.grace#L679)
 
 ```grace
 pub fn accept_tcp(sock: TcpStream, sec_ws_key: str, initial_rx: Bytes) -> WsConn
@@ -149,7 +149,7 @@ pub fn accept_tcp(sock: TcpStream, sec_ws_key: str, initial_rx: Bytes) -> WsConn
 
 Completes a server-side RFC 6455 WebSocket upgrade on a plaintext `TcpStream`.
 
-### `accept_tls` · [L690](https://github.com/egoist/grace/blob/master/std/ws.grace#L690)
+### `accept_tls` · [L691](https://github.com/egoist/grace/blob/master/std/ws.grace#L691)
 
 ```grace
 pub fn accept_tls(take stream: TlsStream, sec_ws_key: str, initial_rx: Bytes) -> WsConn
@@ -195,7 +195,7 @@ pub fn is_ping(self) -> bool
 pub fn is_pong(self) -> bool
 ```
 
-### `WsConn.from_raw_fd` · [L340](https://github.com/egoist/grace/blob/master/std/ws.grace#L340)
+### `WsConn.from_raw_fd` · [L341](https://github.com/egoist/grace/blob/master/std/ws.grace#L341)
 
 ```grace
 pub fn from_raw_fd(fd: i64, is_client: bool, initial_rx: Bytes) -> WsConn
@@ -203,7 +203,7 @@ pub fn from_raw_fd(fd: i64, is_client: bool, initial_rx: Bytes) -> WsConn
 
 Wraps an already-upgraded plaintext TCP fd as a `WsConn`.
 
-### `WsConn.from_tls` · [L358](https://github.com/egoist/grace/blob/master/std/ws.grace#L358)
+### `WsConn.from_tls` · [L359](https://github.com/egoist/grace/blob/master/std/ws.grace#L359)
 
 ```grace
 pub fn from_tls(take stream: TlsStream, is_client: bool, initial_rx: Bytes) -> WsConn
@@ -211,7 +211,7 @@ pub fn from_tls(take stream: TlsStream, is_client: bool, initial_rx: Bytes) -> W
 
 Wraps an already-upgraded `TlsStream` as a `WsConn`.
 
-### `WsConn.is_open` · [L377](https://github.com/egoist/grace/blob/master/std/ws.grace#L377)
+### `WsConn.is_open` · [L378](https://github.com/egoist/grace/blob/master/std/ws.grace#L378)
 
 ```grace
 pub fn is_open(self) -> bool
@@ -219,7 +219,7 @@ pub fn is_open(self) -> bool
 
 Returns `true` if the WebSocket connection is open and ready for I/O.
 
-### `WsConn.last_error` · [L380](https://github.com/egoist/grace/blob/master/std/ws.grace#L380)
+### `WsConn.last_error` · [L381](https://github.com/egoist/grace/blob/master/std/ws.grace#L381)
 
 ```grace
 pub fn last_error(self) -> str
@@ -227,7 +227,7 @@ pub fn last_error(self) -> str
 
 Returns the last error description (empty if healthy).
 
-### `WsConn.fd` · [L383](https://github.com/egoist/grace/blob/master/std/ws.grace#L383)
+### `WsConn.fd` · [L384](https://github.com/egoist/grace/blob/master/std/ws.grace#L384)
 
 ```grace
 pub fn fd(self) -> i64
@@ -235,7 +235,7 @@ pub fn fd(self) -> i64
 
 Returns the underlying OS socket file descriptor.
 
-### `WsConn.send_text` · [L389](https://github.com/egoist/grace/blob/master/std/ws.grace#L389)
+### `WsConn.send_text` · [L390](https://github.com/egoist/grace/blob/master/std/ws.grace#L390)
 
 ```grace
 pub fn send_text(mut self, msg: str) -> bool
@@ -243,7 +243,7 @@ pub fn send_text(mut self, msg: str) -> bool
 
 Sends a UTF-8 text WebSocket message.
 
-### `WsConn.send_binary` · [L395](https://github.com/egoist/grace/blob/master/std/ws.grace#L395)
+### `WsConn.send_binary` · [L396](https://github.com/egoist/grace/blob/master/std/ws.grace#L396)
 
 ```grace
 pub fn send_binary(mut self, data: Bytes) -> bool
@@ -251,7 +251,7 @@ pub fn send_binary(mut self, data: Bytes) -> bool
 
 Sends a binary WebSocket message.
 
-### `WsConn.send_ping` · [L400](https://github.com/egoist/grace/blob/master/std/ws.grace#L400)
+### `WsConn.send_ping` · [L401](https://github.com/egoist/grace/blob/master/std/ws.grace#L401)
 
 ```grace
 pub fn send_ping(mut self, payload: Bytes) -> bool
@@ -259,7 +259,7 @@ pub fn send_ping(mut self, payload: Bytes) -> bool
 
 Sends a WebSocket Ping control frame (payload <= 125 bytes).
 
-### `WsConn.send_pong` · [L407](https://github.com/egoist/grace/blob/master/std/ws.grace#L407)
+### `WsConn.send_pong` · [L408](https://github.com/egoist/grace/blob/master/std/ws.grace#L408)
 
 ```grace
 pub fn send_pong(mut self, payload: Bytes) -> bool
@@ -267,7 +267,7 @@ pub fn send_pong(mut self, payload: Bytes) -> bool
 
 Sends a WebSocket Pong control frame (payload <= 125 bytes).
 
-### `WsConn.recv` · [L415](https://github.com/egoist/grace/blob/master/std/ws.grace#L415)
+### `WsConn.recv` · [L416](https://github.com/egoist/grace/blob/master/std/ws.grace#L416)
 
 ```grace
 pub fn recv(mut self) -> WsMessage
@@ -276,7 +276,7 @@ pub fn recv(mut self) -> WsMessage
 Receives the next complete WebSocket message (reassembling fragmented frames
 and automatically responding to `Ping` frames with `Pong`).
 
-### `WsConn.close_with` · [L550](https://github.com/egoist/grace/blob/master/std/ws.grace#L550)
+### `WsConn.close_with` · [L551](https://github.com/egoist/grace/blob/master/std/ws.grace#L551)
 
 ```grace
 pub fn close_with(mut self, code: i64, reason: str)
@@ -284,7 +284,7 @@ pub fn close_with(mut self, code: i64, reason: str)
 
 Sends a WebSocket Close frame with `code` (e.g. `1000`) and `reason`, then closes the transport.
 
-### `WsConn.close` · [L564](https://github.com/egoist/grace/blob/master/std/ws.grace#L564)
+### `WsConn.close` · [L565](https://github.com/egoist/grace/blob/master/std/ws.grace#L565)
 
 ```grace
 pub fn close(mut self)

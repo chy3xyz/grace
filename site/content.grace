@@ -3,7 +3,7 @@
 use std.str
 use std.web
 
-pub const DOC_COUNT: i64 = 16
+pub const DOC_COUNT: i64 = 17
 
 pub fn doc_slug(idx: i64) -> str {
     if idx == 0  { return "index" }
@@ -21,7 +21,8 @@ pub fn doc_slug(idx: i64) -> str {
     if idx == 12 { return "guide-web-ui" }
     if idx == 13 { return "guide-testing" }
     if idx == 14 { return "guide-build" }
-    "guide-databases"
+    if idx == 15 { return "guide-databases" }
+    "api-stability"
 }
 
 pub fn doc_label(idx: i64) -> str {
@@ -40,7 +41,8 @@ pub fn doc_label(idx: i64) -> str {
     if idx == 12 { return "HTML / UI DSL & Islands" }
     if idx == 13 { return "Testing, Tooling & Docs" }
     if idx == 14 { return "Builds, Cache & Cross-Compile" }
-    "SQLite & PostgreSQL"
+    if idx == 15 { return "SQLite & PostgreSQL" }
+    "API Stability & Deprecation"
 }
 
 pub fn doc_kicker(idx: i64) -> str {
@@ -59,7 +61,8 @@ pub fn doc_kicker(idx: i64) -> str {
     if idx == 12 { return "GUIDE · WEB & UI DSL" }
     if idx == 13 { return "GUIDE · TOOLING & DOCS" }
     if idx == 14 { return "GUIDE · BUILD & CROSS" }
-    "GUIDE · DATABASES"
+    if idx == 15 { return "GUIDE · DATABASES" }
+    "GOVERNANCE · STABILITY"
 }
 
 pub fn doc_md(idx: i64) -> str {
@@ -78,7 +81,8 @@ pub fn doc_md(idx: i64) -> str {
     if idx == 12 { return include_str("docs/guide-web-ui.md") }
     if idx == 13 { return include_str("docs/guide-testing.md") }
     if idx == 14 { return include_str("docs/guide-build.md") }
-    include_str("docs/guide-databases.md")
+    if idx == 15 { return include_str("docs/guide-databases.md") }
+    include_str("docs/api-stability.md")
 }
 
 pub fn doc_path(idx: i64) -> str {
@@ -175,6 +179,13 @@ fn rewrite_editorial_links(html: str) -> str {
     if str.contains(out, "href=\"./std/INDEX.md") { out = str.replace_all(out, "href=\"./std/INDEX.md", "href=\"/std") }
     if str.contains(out, "href=\"../STDLIB.md") { out = str.replace_all(out, "href=\"../STDLIB.md", "href=\"/spec/stdlib") }
     if str.contains(out, "href=\"../GRACE.md") { out = str.replace_all(out, "href=\"../GRACE.md", "href=\"/spec/grammar") }
+    if str.contains(out, "href=\"../DESIGN.md") { out = str.replace_all(out, "href=\"../DESIGN.md", "href=\"/spec") }
+    if str.contains(out, "href=\"../SECURITY.md") { out = str.replace_all(out, "href=\"../SECURITY.md", "href=\"https://github.com/egoist/grace/blob/master/SECURITY.md") }
+    if str.contains(out, "href=\"../CONTRIBUTING.md") { out = str.replace_all(out, "href=\"../CONTRIBUTING.md", "href=\"https://github.com/egoist/grace/blob/master/CONTRIBUTING.md") }
+    if str.contains(out, "href=\"../RELEASING.md") { out = str.replace_all(out, "href=\"../RELEASING.md", "href=\"https://github.com/egoist/grace/blob/master/RELEASING.md") }
+    if str.contains(out, "href=\"../CHANGELOG.md") { out = str.replace_all(out, "href=\"../CHANGELOG.md", "href=\"https://github.com/egoist/grace/blob/master/CHANGELOG.md") }
+    if str.contains(out, "href=\"../bootstrap/") { out = str.replace_all(out, "href=\"../bootstrap/", "href=\"https://github.com/egoist/grace/blob/master/bootstrap/") }
+    if str.contains(out, "href=\"../.github/") { out = str.replace_all(out, "href=\"../.github/", "href=\"https://github.com/egoist/grace/blob/master/.github/") }
     if str.contains(out, "href=\"../bench/") { out = str.replace_all(out, "href=\"../bench/", "href=\"https://github.com/egoist/grace/blob/master/bench/") }
     if str.contains(out, "href=\"bench/") { out = str.replace_all(out, "href=\"bench/", "href=\"https://github.com/egoist/grace/blob/master/bench/") }
     if str.contains(out, "href=\"compiler/") { out = str.replace_all(out, "href=\"compiler/", "href=\"https://github.com/egoist/grace/blob/master/compiler/") }

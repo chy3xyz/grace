@@ -75,6 +75,7 @@ grace run
 | Build a GTK 4 or AppKit application | [Desktop UI](./guide-native-ui.md) |
 | Run tests, inspect diagnostics and generate API docs | [Testing and tools](./guide-testing.md) |
 | Inspect MIR, use the cache or build for another machine | [Builds and cross-compilation](./guide-build.md) |
+| Review pre-1.0 compatibility, tiers and deprecation rules | [API stability and deprecation](./api-stability.md) |
 
 Desktop `std.ui` targets Linux and macOS. Windows desktop UI is deferred. Native Windows builds are available for programs that do not import `std.ui`.
 

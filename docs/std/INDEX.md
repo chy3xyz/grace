@@ -19,10 +19,10 @@
 | [`std.ffi`](ffi.md) | 24 | Safe FFI ABI Primitives (`std.ffi`). |
 | [`std.fs`](fs.md) | 68 | Grace Capability-Gated Filesystem (`std.fs`). |
 | [`std.gguf`](gguf.md) | 87 | Grace Pure-Grace GGUF v3 Parser & Quantized (Q4_0 / Q8_0 / F32) Qwen3.5 Inference Engine (`std.gguf`). |
-| [`std.h2`](h2.md) | 49 | Pure-Grace HTTP/2 (`std.h2`) — RFC 9113 Binary Framing + RFC 7541 HPACK & Huffman. |
+| [`std.h2`](h2.md) | 52 | Pure-Grace HTTP/2 (`std.h2`) — RFC 9113 Binary Framing + RFC 7541 HPACK & Huffman. |
 | [`std.hash`](hash.md) | 7 | Grace Non-Cryptographic & Keyed Hashing (`std.hash`). |
 | [`std.hint`](hint.md) | 10 | Optimization and hardware hints for native Grace and WebAssembly. |
-| [`std.http`](http.md) | 88 | Grace Zero-Dependency Async HTTP/1.1, HTTPS (TLS 1.3), HTTP/2, WebSockets & SSE (`std.http`). |
+| [`std.http`](http.md) | 91 | Grace Zero-Dependency Async HTTP/1.1, HTTPS (TLS 1.3), HTTP/2, WebSockets & SSE (`std.http`). |
 | [`std.io`](io.md) | 7 | Grace Capability-Gated I/O (`std.io`). |
 | [`std.iter`](iter.md) | 28 | Grace Zero-Silent-Clone Lazy Iterator Pipelines (`std.iter`). |
 | [`std.json`](json.md) | 69 | Grace High-Performance Flat-Tape JSON Parser & Serializer (`std.json`). |
@@ -50,7 +50,7 @@
 | [`std.test`](test.md) | 13 | Grace Testing & Assertion Utilities (`std.test`). |
 | [`std.thread`](thread.md) | 19 | Native threads and a bounded worker pool. |
 | [`std.time`](time.md) | 10 | Grace Monotonic & Virtual Time (`std.time`). |
-| [`std.tls`](tls.md) | 48 | Grace 100% Pure-Grace TLS 1.3 (RFC 8446) & X.509 v3 PKI (`std.tls`). |
+| [`std.tls`](tls.md) | 50 | Grace 100% Pure-Grace TLS 1.3 (RFC 8446) & X.509 v3 PKI (`std.tls`). |
 | [`std.toml`](toml.md) | 37 | Grace Pure-Grace Zero-Copy SIMD TOML v1.0.0 Parser & Serializer (`std.toml`). |
 | [`std.ui`](ui.md) | 361 | Grace Native Cross-Platform UI Framework (`std.ui`). |
 | [`std.url`](url.md) | 45 | URL parsing, reference resolution and query parameters in Grace. |
