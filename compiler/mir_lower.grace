@@ -796,6 +796,11 @@ static mut g_ml_fn_raw_syms: Bytes = 0
 
 // Tag offsets for parallel wave-deferred cross-function/global/ext references
 const ML_EXTRA_SYM_BIT: i64 = 536870912 // 1 << 29
+// Compile-time metadata key namespace for `extern "C"` declarations. A raw C
+// symbol must stay the emitted link name (MOP_CALL_EXT), but it must never
+// share a signature-table key with a Grace function of the same name (module
+// prefixes are empty for the main module, so its functions also use raw names).
+const ML_EXT_C_SYM_BIT: i64 = 1152921504606846976 // 1 << 60
 const ML_TAG_FN: i64        = 1000000   // -(ML_TAG_FN + idx)
 const ML_TAG_SYNTH: i64     = 2000000   // -(ML_TAG_SYNTH + idx)
 const ML_TAG_GLOB: i64      = 3000000   // -(ML_TAG_GLOB + idx)
@@ -1577,6 +1582,16 @@ fn ml_resolve_member_sym(mut ml: MlCtx, target_mod: i64, mem_sym: i64) -> i64 {
     r.nid
 }
 
+@inline
+fn ml_ext_c_key(sym: i64) -> i64 {
+    if sym >= ML_EXT_C_SYM_BIT { sym } else { ML_EXT_C_SYM_BIT | (sym & (ML_EXT_C_SYM_BIT - 1)) }
+}
+
+@inline
+fn ml_sym_unext(id: i64) -> i64 {
+    if id >= ML_EXT_C_SYM_BIT { id & (ML_EXT_C_SYM_BIT - 1) } else { id }
+}
+
 fn ml_intern_local(mut ml: MlCtx, s: str) -> i64 {
     if str.len(s) == 0 { return 0 }
     if ml.is_par == 0 { return sym_intern_str(s) }
@@ -1592,18 +1607,20 @@ fn ml_intern_local(mut ml: MlCtx, s: str) -> i64 {
 
 @inline
 fn ml_sym_str(ml: MlCtx, id: i64) -> str {
-    if id >= ML_EXTRA_SYM_BIT { return ml.extra_syms.get(id & (ML_EXTRA_SYM_BIT - 1)) }
-    sym_str(id)
+    let k = ml_sym_unext(id)
+    if k >= ML_EXTRA_SYM_BIT { return ml.extra_syms.get(k & (ML_EXTRA_SYM_BIT - 1)) }
+    sym_str(k)
 }
 
 @inline
 fn ml_sym_first(ml: MlCtx, id: i64) -> i64 {
-    if id >= ML_EXTRA_SYM_BIT {
-        let s = ml.extra_syms.get(id & (ML_EXTRA_SYM_BIT - 1))
+    let k = ml_sym_unext(id)
+    if k >= ML_EXTRA_SYM_BIT {
+        let s = ml.extra_syms.get(k & (ML_EXTRA_SYM_BIT - 1))
         if str.len(s) > 0 { return str.byte_at(s, 0) }
         return 0
     }
-    sym_first(id)
+    sym_first(k)
 }
 
 @inline
@@ -1614,19 +1631,21 @@ fn ml_sym_flags(ml: MlCtx, id: i64) -> i64 {
 
 @inline
 fn ml_sym_find_dot(ml: MlCtx, id: i64) -> i64 {
-    if id >= ML_EXTRA_SYM_BIT { return str.find(ml.extra_syms.get(id & (ML_EXTRA_SYM_BIT - 1)), ".") }
-    sym_find_dot(id)
+    let k = ml_sym_unext(id)
+    if k >= ML_EXTRA_SYM_BIT { return str.find(ml.extra_syms.get(k & (ML_EXTRA_SYM_BIT - 1)), ".") }
+    sym_find_dot(k)
 }
 
 fn ml_sym_prefix(mut ml: MlCtx, id: i64, len: i64) -> i64 {
     if id <= 0 || len <= 0 { return 0 }
-    if ml.is_par == 0 { return sym_prefix_sym(id, len) }
-    if id >= ML_EXTRA_SYM_BIT {
-        return ml_intern_local(mut ml, str.slice(ml.extra_syms.get(id & (ML_EXTRA_SYM_BIT - 1)), 0, len))
+    let k = ml_sym_unext(id)
+    if ml.is_par == 0 { return sym_prefix_sym(k, len) }
+    if k >= ML_EXTRA_SYM_BIT {
+        return ml_intern_local(mut ml, str.slice(ml.extra_syms.get(k & (ML_EXTRA_SYM_BIT - 1)), 0, len))
     }
-    let ex = sym_prefix_lookup_ro(id, len)
+    let ex = sym_prefix_lookup_ro(k, len)
     if ex > 0 { return ex }
-    ml_intern_local(mut ml, str.slice(sym_str(id), 0, len))
+    ml_intern_local(mut ml, str.slice(sym_str(k), 0, len))
 }
 
 fn ml_mod_mangle_sym(mut ml: MlCtx, mid: i64, name_sym: i64) -> i64 {
@@ -5697,11 +5716,11 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
             if ml_loc_find_sym(mut ml, csym) < 0 {
                 let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, csym)
                 if nid >= 0 && g_n_kind[nid] == NK_FN {
-                    if (g_n_i0[nid] & FN_EXTERN) != 0 { return g_ml_fn_ret_stype.get_or(ml.res_sym, 0) }
+                    if (g_n_i0[nid] & FN_EXTERN) != 0 { return g_ml_fn_ret_stype.get_or(ml_ext_c_key(ml.res_sym), 0) }
                     return g_ml_fn_ret_stype.get_or(ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym), 0)
                 }
-                if g_ml_ext_fn_ret_lk.contains(csym) {
-                    return g_ml_fn_ret_stype.get_or(csym, 0)
+                if g_ml_ext_fn_ret_lk.contains(ml_ext_c_key(csym)) {
+                    return g_ml_fn_ret_stype.get_or(ml_ext_c_key(csym), 0)
                 }
                 if g_ml_enum_list.len() > 0 {
                     let en = ml_resolve_variant_en_sym(mut ml, csym, csym)
@@ -5736,7 +5755,7 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
                 if tmod >= 0 {
                     let nid = ml_resolve_member_sym(mut ml, tmod, msym)
                     if nid >= 0 && g_n_kind[nid] == NK_FN {
-                        if (g_n_i0[nid] & FN_EXTERN) != 0 { return g_ml_fn_ret_stype.get_or(msym, 0) }
+                        if (g_n_i0[nid] & FN_EXTERN) != 0 { return g_ml_fn_ret_stype.get_or(ml_ext_c_key(msym), 0) }
                         return g_ml_fn_ret_stype.get_or(ml_mod_mangle_sym(mut ml, tmod, msym), 0)
                     }
                     return 0
@@ -6593,7 +6612,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
         if cal >= 0 && g_n_kind[cal] == NK_PATH {
             let csym: i64 = g_n_sym0[cal]
             if ml_loc_find_sym(mut ml, csym) < 0 {
-                let ext = g_ml_ext_fn_ret_lk.get_or(csym, -1)
+                let ext = g_ml_ext_fn_ret_lk.get_or(ml_ext_c_key(csym), -1)
                 if ext >= 0 { return ext }
                 let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, csym)
                 if nid >= 0 && g_n_kind[nid] == NK_FN {
@@ -13077,7 +13096,7 @@ fn ml_declare_fn(mut ml: MlCtx, f: i64, owner_sym: i64) {
     if !external && g_n_i2[f] < 0 { return }
     var sym: i64 = 0
     if external {
-        sym = raw_sym
+        sym = ml_ext_c_key(raw_sym)
     } else if owner_sym > 0 {
         sym = ml_sym_concat_und(mut ml, owner_sym, raw_sym)
         g_ml_owner.insert(sym, owner_sym)
@@ -15339,7 +15358,7 @@ fn ml_nll_expr_may_drop(mut ml: MlCtx, e: i64) -> bool {
         if cal >= 0 && g_n_kind[cal] == NK_PATH {
             let csym: i64 = g_n_sym0[cal]
             if ml_loc_find_sym(mut ml, csym) < 0 {
-                let ext = g_ml_ext_fn_ret_lk.get_or(csym, -1)
+                let ext = g_ml_ext_fn_ret_lk.get_or(ml_ext_c_key(csym), -1)
                 if ext >= 0 { return ml_drop_sym_id(ext) > 0 }
                 let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, csym)
                 if nid >= 0 && g_n_kind[nid] == NK_FN {
@@ -17379,10 +17398,15 @@ fn ml_call(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
             }
             let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, csym)
             if nid >= 0 && g_n_kind[nid] == NK_FN {
+                if (g_n_i0[nid] & FN_EXTERN) != 0 {
+                    return ml_direct_sym(mut ml, mut m, e, ml_ext_c_key(ml.res_sym), -1, tail)
+                }
                 let sym = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
                 if g_ml_defined_fns.contains(sym) { return ml_direct_sym(mut ml, mut m, e, sym, -1, tail) }
             }
-            if g_ml_ext_fn_ret_lk.contains(csym) { return ml_direct_sym(mut ml, mut m, e, csym, -1, tail) }
+            if g_ml_ext_fn_ret_lk.contains(ml_ext_c_key(csym)) {
+                return ml_direct_sym(mut ml, mut m, e, ml_ext_c_key(csym), -1, tail)
+            }
             let en_sym = ml_resolve_variant_en_sym(mut ml, csym, csym)
             if en_sym > 0 { return ml_variant_sym(mut ml, mut m, en_sym, csym, e) }
             return ml_error(mut ml, mut m, e, str.concat("unknown function ", ml_sym_str(ml, csym)))
@@ -17596,10 +17620,10 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
         if mid >= 0 {
             let sym = ml_mod_mangle_sym(mut ml, mid, msym)
             if g_ml_defined_fns.contains(sym) { return ml_direct_sym(mut ml, mut m, e, sym, -1, tail) }
-            if g_ml_ext_fn_ret_lk.contains(msym) {
+            if g_ml_ext_fn_ret_lk.contains(ml_ext_c_key(msym)) {
                 let mnid = ml_resolve_member_sym(mut ml, mid, msym)
                 if mnid >= 0 && g_n_kind[mnid] == NK_FN && (g_n_i0[mnid] & FN_EXTERN) != 0 {
-                    return ml_direct_sym(mut ml, mut m, e, msym, -1, tail)
+                    return ml_direct_sym(mut ml, mut m, e, ml_ext_c_key(msym), -1, tail)
                 }
             }
         }
