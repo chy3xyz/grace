@@ -377,11 +377,12 @@ fn pk_ast_value(mut p: PkgAstParser) -> i64 {
         }
         if p.pos < p.n && str.byte_at(p.src, p.pos) == 123 && str.len(txt) > 0 {
             let last_dot = str.rfind(txt, ".")
-            let struct_name = if last_dot >= 0 { str.slice(txt, last_dot + 1, str.len(txt)) } else { txt }
-            let first = str.byte_at(struct_name, 0)
-            if first >= 65 && first <= 90 {
-                return pk_ast_struct_body(mut p, struct_name, line)
-            }
+            var struct_name = if last_dot >= 0 { str.slice(txt, last_dot + 1, str.len(txt)) } else { txt }
+            // Legacy manifests use lowercase `package { ... }` / `workspace { ... }`.
+            // Normalize the root names so both spellings share one strict grammar.
+            if str.eq(struct_name, "package") { struct_name = "Package" }
+            else if str.eq(struct_name, "workspace") { struct_name = "Workspace" }
+            return pk_ast_struct_body(mut p, struct_name, line)
         }
         let is_path = str.starts_with(txt, ".") || str.find(txt, ".") >= 0
         let kind = if is_path { PKG_AST_ENUM } else { PKG_AST_IDENT }
@@ -421,6 +422,12 @@ pub fn pkg_ast_parse(take src: str) -> PkgAst {
     pk_ast_ws(mut p)
     if p.ok && (root < 0 || p.kinds[root] != PKG_AST_STRUCT) {
         pk_ast_fail(mut p, "manifest root must be a `Package { ... }` or `Workspace { ... }` struct")
+    }
+    if p.ok {
+        let rname = p.texts.get(root)
+        if !str.eq(rname, "Package") && !str.eq(rname, "Workspace") {
+            pk_ast_fail(mut p, "manifest root must be a `Package { ... }` or `Workspace { ... }` struct")
+        }
     }
     if p.ok && p.pos < p.n && str.byte_at(p.src, p.pos) != 59 {
         pk_ast_fail(mut p, "unexpected trailing tokens in manifest")
@@ -570,6 +577,11 @@ static mut g_pkg_ast_err_seen: str = ""
 static mut g_pkg_ast_parse_failed: bool = false
 
 pub fn pkg_ast_had_error() -> bool { g_pkg_ast_parse_failed }
+
+/// Fail-closed check for a root manifest; does not depend on the last parsed file.
+pub fn pkg_manifest_is_valid(pkg_root: str) -> bool with fs.Read {
+    pkg_ast_load(pkg_root).ok
+}
 
 pub fn pkg_ast_load(pkg_root: str) -> PkgAst with fs.Read {
     g_pkg_ast_parse_failed = false

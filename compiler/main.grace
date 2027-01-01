@@ -118,7 +118,7 @@ fn chk_apply_pkg_policy(pkg_root: str) -> bool with fs.Read {
     chk_set_pkg_hash_policy(pkg_read_hash_policy(pkg_root))
     // Fail closed: a malformed manifest must never be treated as an empty
     // (unrestricted) capability/FFI grant set.
-    if pkg_ast_had_error() {
+    if pkg_ast_had_error() || !pkg_manifest_is_valid(pkg_root) {
         io.eprintln("error[manifest_parse]: refusing compilation with an invalid package.grace")
         return false
     }
@@ -578,8 +578,13 @@ fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
     }
-    if pkg_read_arith_policy(pkg_find_root(path)) == PKG_ARITH_TRAP {
+    let pkg_root = pkg_find_root(path)
+    if pkg_read_arith_policy(pkg_root) == PKG_ARITH_TRAP {
         checked_arith = true
+    }
+    if pkg_ast_had_error() || !pkg_manifest_is_valid(pkg_root) {
+        io.eprintln("error[manifest_parse]: refusing execution with an invalid package.grace")
+        return 1
     }
 
     let norm_target = bp_normalize_target(raw_target)
@@ -767,8 +772,13 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
     }
-    if pkg_read_arith_policy(pkg_find_root(path)) == PKG_ARITH_TRAP {
+    let pkg_root = pkg_find_root(path)
+    if pkg_read_arith_policy(pkg_root) == PKG_ARITH_TRAP {
         checked_arith = true
+    }
+    if pkg_ast_had_error() || !pkg_manifest_is_valid(pkg_root) {
+        io.eprintln("error[manifest_parse]: refusing execution with an invalid package.grace")
+        return 1
     }
 
     let norm_target = bp_normalize_target(raw_target)

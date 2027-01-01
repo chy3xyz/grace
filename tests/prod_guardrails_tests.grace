@@ -127,3 +127,25 @@ test "grace audit --strict-prod enforces explicit production guardrails" {
     assert r_bad.code != 0, r_bad.out
     assert str.contains(r_bad.err, "strict_prod"), r_bad.err
 }
+
+test "legacy lowercase package manifest parses and malformed manifests fail closed in run/build" {
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_prod_legacy_", str.from_i64(sys.pid())))
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let cache = fs.path_join(dir, "cache")
+    setup_app(dir,
+        "package {\n    name: \"legacy\"\n    version: \"0.1.0\"\n    libs: [\"libm.so.6\"],\n}\n",
+        "fn main() -> i64 { 42 }\n")
+    let r_ok = run_cmd(gbin, dir, cache, mk_args("check", "src/main.grace"))
+    assert r_ok.code == 0, str.concat(r_ok.err, r_ok.out)
+    assert !str.contains(r_ok.err, "manifest_parse"), r_ok.err
+
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"),
+        "package {\n    name: \"legacy\"\n    unknown_field: 1\n}\n")
+    let r_run = run_cmd(gbin, dir, cache, mk_args("run", "src/main.grace"))
+    assert r_run.code != 0, r_run.out
+    assert str.contains(r_run.err, "manifest_parse"), r_run.err
+    let r_build = run_cmd(gbin, dir, cache, mk_args("build", "src/main.grace"))
+    assert r_build.code != 0, r_build.out
+    assert str.contains(r_build.err, "manifest_parse"), r_build.err
+}
