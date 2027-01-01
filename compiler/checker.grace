@@ -114,6 +114,7 @@ const MV_IF_OWNED: i64 = 2
 const MV_STORED: i64 = 3 // see `chk_stored`
 const MV_INTO: i64 = 1000 // plus a local: like MV_IF_OWNED, for a local that may live longer than where the value comes from
 static mut g_chk_mod_std_ui: i64 = -1
+static mut g_chk_mod_std_simd: i64 = -1
 static mut g_chk_mod_std_collections: i64 = -2
 
 // Additional checker-specific well-known SymIds (cached once per process)
@@ -1104,7 +1105,7 @@ fn chk_init() {
     g_chk_mod_std_str = g_mod_by_key.get_or("std.str", -2)
     g_chk_mod_std_collections = g_mod_by_key.get_or("std.collections", -2)
     g_chk_mod_std_ui = g_mod_by_key.get_or("std.ui", -1)
-    g_chk_mod_std_collections = g_mod_by_key.get_or("std.collections", -2)
+    g_chk_mod_std_simd = g_mod_by_key.get_or("std.simd", -1)
     if g_chk_inited == 1 {
         g_eff_map.clear()
         g_ctl_ops.clear()
@@ -6666,6 +6667,190 @@ fn chk_fmt_ctx(kind: i64, s0: i64, s1: i64) -> str {
     "type mismatch: "
 }
 
+// Compact signature encoding for ambient builtins (`StrVec`, `StringBuilder`,
+// `Bytes`, `Arena`, `Vec` constructors) and `str` instance methods that have no
+// AST declaration loaded into the current module.
+const BSIG_NONE: i64  = 0
+const BSIG_INT: i64   = 1
+const BSIG_FLOAT: i64 = 2
+const BSIG_STR: i64   = 3
+const BSIG_BYTES: i64 = 4
+const BSIG_ANY: i64   = 5
+
+@inline
+fn chk_bsig(min_a: i64, max_a: i64, t0: i64, t1: i64, t2: i64, t3: i64) -> i64 {
+    min_a | (max_a << 4) | (t0 << 8) | (t1 << 12) | (t2 << 16) | (t3 << 20)
+}
+
+fn chk_builtin_target_label(target_ty: i64, target_tn: i64) -> str {
+    if target_tn == SYM_STRVEC { return "StrVec" }
+    if target_tn == SYM_SB { return "StringBuilder" }
+    if target_tn == SYM_BYTES { return "Bytes" }
+    if target_tn == SYM_ARENA { return "Arena" }
+    if target_tn == SYM_VEC { return "Vec" }
+    if target_ty == TY_STR { return "str" }
+    ""
+}
+
+fn chk_builtin_method_sig(c: ChkCtx, is_static: bool, target_ty: i64, target_tn: i64, msym: i64) -> i64 {
+    if is_static {
+        if target_tn == SYM_BYTES {
+            if msym == SYM_NEW { return chk_bsig(0, 0, 0, 0, 0, 0) }
+            if msym == SYM_WITH_CAPACITY || msym == SYM_ZEROED { return chk_bsig(1, 1, BSIG_INT, 0, 0, 0) }
+            if msym == CS_FROM_STR { return chk_bsig(1, 1, BSIG_STR, 0, 0, 0) }
+            return -1
+        }
+        if target_tn == SYM_STRVEC || target_tn == SYM_SB || target_tn == SYM_ARENA {
+            if msym == SYM_NEW { return chk_bsig(0, 0, 0, 0, 0, 0) }
+            if msym == SYM_WITH_CAPACITY { return chk_bsig(1, 1, BSIG_INT, 0, 0, 0) }
+            return -1
+        }
+        if target_tn == SYM_VEC {
+            if msym == SYM_NEW { return chk_bsig(0, 0, 0, 0, 0, 0) }
+            if msym == SYM_WITH_CAPACITY || msym == SYM_ZEROED { return chk_bsig(1, 1, BSIG_INT, 0, 0, 0) }
+            return -1
+        }
+        return -1
+    }
+    if target_tn == SYM_STRVEC {
+        let mn = c_sym_str(c, msym)
+        if str.eq(mn, "push") || str.eq(mn, "join") { return chk_bsig(1, 1, BSIG_STR, 0, 0, 0) }
+        if str.eq(mn, "get") { return chk_bsig(1, 1, BSIG_INT, 0, 0, 0) }
+        if str.eq(mn, "set") { return chk_bsig(2, 2, BSIG_INT, BSIG_STR, 0, 0) }
+        if str.eq(mn, "pop") || str.eq(mn, "len") || str.eq(mn, "is_empty") ||
+            str.eq(mn, "sort") || str.eq(mn, "clear") || str.eq(mn, "clone")
+        {
+            return chk_bsig(0, 0, 0, 0, 0, 0)
+        }
+        return -1
+    }
+    if target_tn == SYM_SB {
+        let mn = c_sym_str(c, msym)
+        if str.eq(mn, "push_str") { return chk_bsig(1, 1, BSIG_STR, 0, 0, 0) }
+        if str.eq(mn, "push_slice") { return chk_bsig(3, 3, BSIG_STR, BSIG_INT, BSIG_INT, 0) }
+        if str.eq(mn, "push_bytes_slice") { return chk_bsig(3, 3, BSIG_BYTES, BSIG_INT, BSIG_INT, 0) }
+        if str.eq(mn, "push_byte") || str.eq(mn, "push_i64") || str.eq(mn, "push_u64") || str.eq(mn, "reserve") {
+            return chk_bsig(1, 1, BSIG_INT, 0, 0, 0)
+        }
+        if str.eq(mn, "push_f64") { return chk_bsig(1, 1, BSIG_FLOAT, 0, 0, 0) }
+        if str.eq(mn, "capacity") || str.eq(mn, "len") || str.eq(mn, "clear") ||
+            str.eq(mn, "finish") || str.eq(mn, "clone")
+        {
+            return chk_bsig(0, 0, 0, 0, 0, 0)
+        }
+        return -1
+    }
+    if target_tn == SYM_BYTES {
+        let mn = c_sym_str(c, msym)
+        if str.eq(mn, "push_str") { return chk_bsig(1, 1, BSIG_STR, 0, 0, 0) }
+        if str.eq(mn, "push_bytes") || str.eq(mn, "eq") { return chk_bsig(1, 1, BSIG_BYTES, 0, 0, 0) }
+        if str.eq(mn, "push_bytes_slice") { return chk_bsig(3, 3, BSIG_BYTES, BSIG_INT, BSIG_INT, 0) }
+        if str.eq(mn, "slice_eq_str") { return chk_bsig(3, 3, BSIG_INT, BSIG_INT, BSIG_STR, 0) }
+        if str.eq(mn, "slice_eq") { return chk_bsig(4, 4, BSIG_INT, BSIG_INT, BSIG_BYTES, BSIG_INT) }
+        if str.eq(mn, "copy_from") { return chk_bsig(4, 4, BSIG_INT, BSIG_BYTES, BSIG_INT, BSIG_INT) }
+        if str.eq(mn, "push") || str.eq(mn, "push_byte") ||
+            str.eq(mn, "push_u16_le") || str.eq(mn, "push_u16_be") || str.eq(mn, "push_u24_be") ||
+            str.eq(mn, "push_u32_le") || str.eq(mn, "push_u32_be") ||
+            str.eq(mn, "push_u64_le") || str.eq(mn, "push_u64_be") ||
+            str.eq(mn, "shift_front") || str.eq(mn, "truncate") || str.eq(mn, "reserve") ||
+            str.eq(mn, "set_len") || str.eq(mn, "count_byte") || str.eq(mn, "fill")
+        {
+            return chk_bsig(1, 1, BSIG_INT, 0, 0, 0)
+        }
+        if str.eq(mn, "slice_copy") || str.eq(mn, "slice_str") ||
+            str.eq(mn, "slice_hash") || str.eq(mn, "slice_parse_i64") || str.eq(mn, "find_byte")
+        {
+            return chk_bsig(2, 2, BSIG_INT, BSIG_INT, 0, 0)
+        }
+        if str.starts_with(mn, "read_") && (str.ends_with(mn, "_le") || str.ends_with(mn, "_be")) {
+            return chk_bsig(1, 1, BSIG_INT, 0, 0, 0)
+        }
+        if str.starts_with(mn, "write_") && (str.ends_with(mn, "_le") || str.ends_with(mn, "_be")) {
+            let vty = if str.find(mn, "_f") >= 0 { BSIG_FLOAT } else { BSIG_INT }
+            return chk_bsig(2, 2, BSIG_INT, vty, 0, 0)
+        }
+        if str.eq(mn, "pop") || str.eq(mn, "to_str") || str.eq(mn, "to_str_lossy") ||
+            str.eq(mn, "len") || str.eq(mn, "cap") || str.eq(mn, "is_empty") ||
+            str.eq(mn, "clear") || str.eq(mn, "clone")
+        {
+            return chk_bsig(0, 0, 0, 0, 0, 0)
+        }
+        return -1
+    }
+    if target_tn == SYM_ARENA {
+        let mn = c_sym_str(c, msym)
+        if str.eq(mn, "reset") || str.eq(mn, "bytes_used") { return chk_bsig(0, 0, 0, 0, 0, 0) }
+        if str.eq(mn, "alloc_raw") { return chk_bsig(1, 1, BSIG_INT, 0, 0, 0) }
+        if str.eq(mn, "alloc") { return chk_bsig(1, 1, BSIG_ANY, 0, 0, 0) }
+        return -1
+    }
+    if target_ty == TY_STR {
+        let mn = c_sym_str(c, msym)
+        if str.eq(mn, "contains") || str.eq(mn, "starts_with") || str.eq(mn, "ends_with") ||
+            str.eq(mn, "split") || str.eq(mn, "find") || str.eq(mn, "rfind") ||
+            str.eq(mn, "eq") || str.eq(mn, "cmp") ||
+            str.eq(mn, "strip_prefix") || str.eq(mn, "strip_suffix") || str.eq(mn, "is_match")
+        {
+            return chk_bsig(1, 1, BSIG_STR, 0, 0, 0)
+        }
+        if str.eq(mn, "replace") || str.eq(mn, "replace_all") {
+            return chk_bsig(2, 2, BSIG_STR, BSIG_STR, 0, 0)
+        }
+        if str.eq(mn, "find_from") { return chk_bsig(2, 2, BSIG_STR, BSIG_INT, 0, 0) }
+        if str.eq(mn, "byte_at") || str.eq(mn, "count_byte") || str.eq(mn, "repeat") {
+            return chk_bsig(1, 1, BSIG_INT, 0, 0, 0)
+        }
+        if str.eq(mn, "slice") { return chk_bsig(2, 2, BSIG_INT, BSIG_INT, 0, 0) }
+        if str.eq(mn, "pad_left") || str.eq(mn, "pad_right") {
+            return chk_bsig(2, 2, BSIG_INT, BSIG_STR, 0, 0)
+        }
+        if str.eq(mn, "parse_i64") || str.eq(mn, "parse_i64_or") ||
+            str.eq(mn, "parse_u64") || str.eq(mn, "parse_u64_or")
+        {
+            return chk_bsig(0, 1, BSIG_INT, 0, 0, 0)
+        }
+        if str.eq(mn, "parse_f64") || str.eq(mn, "parse_f64_or") {
+            return chk_bsig(0, 1, BSIG_FLOAT, 0, 0, 0)
+        }
+        if str.eq(mn, "len") || str.eq(mn, "is_empty") || str.eq(mn, "trim") ||
+            str.eq(mn, "to_lower") || str.eq(mn, "to_upper") ||
+            str.eq(mn, "to_ascii_lower") || str.eq(mn, "to_ascii_upper") ||
+            str.eq(mn, "lines") || str.eq(mn, "is_valid_utf8") || str.eq(mn, "clone")
+        {
+            return chk_bsig(0, 0, 0, 0, 0, 0)
+        }
+        return -1
+    }
+    -1
+}
+
+fn chk_check_builtin_arg(mut c: ChkCtx, bsig: i64, idx: i64, b_tname: str, msym: i64, aty: i64, atnode: i64, atup: i64, aval: i64) {
+    if bsig < 0 || idx >= 4 || aty == TY_ANY { return }
+    let ek = (bsig >> (8 + idx * 4)) & 15
+    if ek == BSIG_NONE || ek == BSIG_ANY { return }
+    var ok = true
+    var exp_lbl = ""
+    if ek == BSIG_INT {
+        if aty != TY_INT { ok = false; exp_lbl = "i64" }
+    } else if ek == BSIG_FLOAT {
+        if aty != TY_FLOAT { ok = false; exp_lbl = "f64" }
+    } else if ek == BSIG_STR {
+        if aty != TY_STR { ok = false; exp_lbl = "str" }
+    } else if ek == BSIG_BYTES {
+        if aty != TY_NAMED || (atnode != TNODE_NONE && atnode != (0 - SYM_BYTES - 100)) {
+            ok = false
+            exp_lbl = "Bytes"
+        }
+    }
+    if !ok {
+        c_diag_error(mut c,
+            "type_mismatch",
+            str.concat("argument type mismatch for `", str.concat(b_tname, str.concat(".", str.concat(c_sym_str(c, msym), str.concat("`: expected `", str.concat(exp_lbl, str.concat("`, found `", str.concat(chk_type_label_full(mut c, aty, atnode, atup), "`")))))))),
+            g_n_start[aval], g_n_end[aval], ""
+        )
+    }
+}
+
 fn chk_check_value_lazy(mut c: ChkCtx, 
     exp_ty: i64, exp_tnode: i64, exp_tup: i64, exp_ity: i64, exp_ty_node: i64,
     act_ty: i64, act_tnode: i64, act_tup: i64, act_ity: i64, val_e: i64,
@@ -9850,6 +10035,10 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             var imf: i64 = -1
             if r_tnode >= 1 { imf = chk_impl_method_by_tnode(r_tnode, msym) }
             if imf < 0 && r_tn > 0 { imf = chk_impl_method(mut c, r_tn, msym) }
+            if imf < 0 && recv_ty == TY_SIMD && r_tn > 0 && g_chk_mod_std_simd >= 0 {
+                let pair = sym_concat_dot_ro(r_tn, msym)
+                imf = g_impl_fn.get_or((g_chk_mod_std_simd << 32) | (pair & 0xFFFFFFFF), -1)
+            }
             impl_fn_node = imf
             if is_ui_handle {
                 ui_method = imf
@@ -9954,15 +10143,21 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if g_n_kind[p0] == NK_PARAM && g_n_i2[p0] != 0 { chk_fn_skip_self = 1 }
             }
         }
-        // Body-less declarations (e.g. std runtime handle methods) have no body node
-        // (`g_n_i2 < 0`), so `chk_fn_node` stays -1. Their `NK_PARAM` type signatures
-        // are still authoritative: use a separate signature node for parameter type
-        // checking so an `i64` cannot be passed where a `str` pointer is expected.
+        // Body-less declarations (e.g. std runtime handle, UI, and SIMD methods)
+        // have no body node (`g_n_i2 < 0`), so `chk_fn_node` stays -1. Their
+        // `NK_PARAM` type signatures and arities are still authoritative: use a
+        // separate signature node so mismatched pointers/types/arities are rejected.
         var sig_fn_node: i64 = chk_fn_node
         var sig_skip_self: i64 = chk_fn_skip_self
         if sig_fn_node < 0 && static_impl_fn >= 0 {
             sig_fn_node = static_impl_fn
-        } else if sig_fn_node < 0 && impl_fn_node >= 0 && !is_ui_handle && r_tnode >= 1 {
+        } else if sig_fn_node < 0 && is_ui_handle && ui_method >= 0 && (r_tnode < 1 || g_n_mod[r_tnode - 1] == g_n_mod[ui_method]) {
+            sig_fn_node = ui_method
+            if ast_clen(ui_method) > 0 {
+                let p0 = ast_child(ui_method, 0)
+                if g_n_kind[p0] == NK_PARAM && g_n_i2[p0] != 0 { sig_skip_self = 1 }
+            }
+        } else if sig_fn_node < 0 && impl_fn_node >= 0 && !is_ui_handle && (r_tnode >= 1 || recv_ty == TY_SIMD) {
             sig_fn_node = impl_fn_node
             if ast_clen(impl_fn_node) > 0 {
                 let p0 = ast_child(impl_fn_node, 0)
@@ -9970,16 +10165,23 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         }
         var sfcl: i64 = if sig_fn_node >= 0 { ast_clen(sig_fn_node) } else { 0 }
-        // `Response.html/text/json` accept a 1-arg form `(body: str)` defaulting
-        // status to 200; mir_lower inserts the status argument. Their body-less
-        // declaration lists the 2-arg form `(status: i64, body: str)`.
+        // `std.http.Response` has short overloads handled in mir_lower:
+        //   html/text/json(body: str)  -> status defaults to 200 (shift param index by 1)
+        //   redirect(location: str)    -> status defaults to 302
+        //   empty()                    -> status defaults to 204
         var sig_param_shift: i64 = 0
-        if sig_fn_node >= 0 && chk_fn_node < 0 && static_impl_fn >= 0 && nargs == 1 &&
-            str.eq(g_mod_key.get(g_n_mod[static_impl_fn]), "std.http")
+        var sig_short_overload = false
+        if sig_fn_node >= 0 && chk_fn_node < 0 && sig_fn_node == static_impl_fn &&
+            g_n_mod[static_impl_fn] >= 0 &&
+            g_mod_key_sym[g_n_mod[static_impl_fn]] == SYM_MOD_STD_HTTP &&
+            g_n_sym1[static_impl_fn] == SYM_RESPONSE
         {
             let rms = c_sym_str(c, msym)
-            if str.eq(rms, "html") || str.eq(rms, "text") || str.eq(rms, "json") {
+            if nargs == 1 && (str.eq(rms, "html") || str.eq(rms, "text") || str.eq(rms, "json")) {
                 sig_param_shift = 1
+                sig_short_overload = true
+            } else if (nargs == 1 && str.eq(rms, "redirect")) || (nargs == 0 && str.eq(rms, "empty")) {
+                sig_short_overload = true
             }
         }
         var mfcl: i64 = if chk_fn_node >= 0 { ast_clen(chk_fn_node) } else { 0 }
@@ -9987,21 +10189,58 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         if msym == SYM_CLONE && nargs == 0 && chk_fn_node < 0 && static_impl_fn < 0 && !is_mod_call && !is_ui_handle && (recv_ty != TY_ANY || r_tn > 0) {
             return chk_clone(mut c, e, if recv_is_path { loc_find_sym(mut c, recv_sym) } else { -1 }, recv_ty, r_tn, r_tnode, r_tup, r_ity, r_fty)
         }
-        if chk_fn_node >= 0 {
+        var bsig: i64 = -1
+        var b_tname: str = ""
+        if sig_fn_node < 0 && !is_mod_call {
+            if chk_is_vec_init(e) {
+                bsig = chk_builtin_method_sig(c, true, TY_NAMED, SYM_VEC, msym)
+                if bsig >= 0 { b_tname = "Vec" }
+            } else if recv_is_path && loc_find_sym(mut c, recv_sym) < 0 &&
+                (recv_sym == SYM_BYTES || recv_sym == SYM_STRVEC || recv_sym == SYM_SB || recv_sym == SYM_ARENA || recv_sym == SYM_VEC)
+            {
+                bsig = chk_builtin_method_sig(c, true, TY_NAMED, recv_sym, msym)
+                if bsig >= 0 { b_tname = chk_builtin_target_label(TY_NAMED, recv_sym) }
+            } else if r_tnode < 1 && (recv_ty == TY_STR || r_tn == SYM_STRVEC || r_tn == SYM_SB || r_tn == SYM_BYTES || r_tn == SYM_ARENA) {
+                bsig = chk_builtin_method_sig(c, false, recv_ty, r_tn, msym)
+                if bsig >= 0 { b_tname = chk_builtin_target_label(recv_ty, r_tn) }
+            } else if r_tnode < 1 && r_tn == SYM_VEC && recv_is_path && msym != SYM_PUSH {
+                let rli_sv = loc_find_sym(mut c, recv_sym)
+                if rli_sv >= 0 && c.loc_velem[rli_sv] == TY_STR {
+                    bsig = chk_builtin_method_sig(c, false, TY_NAMED, SYM_STRVEC, msym)
+                    if bsig >= 0 { b_tname = "StrVec" }
+                }
+            }
+        }
+        if sig_fn_node >= 0 && !sig_short_overload {
             var expected_params: i64 = 0
             var pi: i64 = 0
-            while pi < mfcl {
-                if g_n_kind[ast_child(chk_fn_node, pi)] == NK_PARAM { expected_params += 1 }
+            while pi < sfcl {
+                if g_n_kind[ast_child(sig_fn_node, pi)] == NK_PARAM { expected_params += 1 }
                 pi += 1
             }
-            expected_params -= chk_fn_skip_self
-            let is_var = (g_n_i0[chk_fn_node] & FN_VARIADIC) != 0
+            expected_params -= sig_skip_self
+            let is_var = (g_n_i0[sig_fn_node] & FN_VARIADIC) != 0
             if (is_var && nargs < expected_params) || (!is_var && nargs != expected_params) {
                 let lbl = if recv_is_path { str.concat(c_sym_str(c, recv_sym), str.concat(".", c_sym_str(c, msym))) } else { c_sym_str(c, msym) }
                 let quant = if is_var { "at least " } else { "" }
                 c_diag_error(mut c, 
                     "arity_mismatch",
                     str.concat("function `", str.concat(lbl, str.concat("` expects ", str.concat(quant, str.concat(str.from_i64(expected_params), str.concat(" argument(s), got ", str.from_i64(nargs))))))),
+                    g_n_start[e], g_n_end[e], ""
+                )
+            }
+        } else if bsig >= 0 {
+            let bmin = bsig & 15
+            let bmax = (bsig >> 4) & 15
+            if nargs < bmin || nargs > bmax {
+                let exp_s = if bmin == bmax {
+                    str.from_i64(bmin)
+                } else {
+                    str.concat(str.from_i64(bmin), str.concat("..", str.from_i64(bmax)))
+                }
+                c_diag_error(mut c,
+                    "arity_mismatch",
+                    str.concat("function `", str.concat(b_tname, str.concat(".", str.concat(c_sym_str(c, msym), str.concat("` expects ", str.concat(exp_s, str.concat(" argument(s), got ", str.from_i64(nargs)))))))),
                     g_n_start[e], g_n_end[e], ""
                 )
             }
@@ -10107,24 +10346,29 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let ptk: i64 = g_n_kind[param_ty_node]
                 let pty_m = chk_ty_from_type_node(mut c, param_ty_node)
                 let p_may_alias = g_chk_has_alias != 0 && ptk == NK_TY_PATH && (sym_flags(g_n_sym1[param_ty_node]) & SYMF_PRIM_ANY) == 0
-                // Body-less std UI declarations deliberately allow i64 <-> f64
-                // numeric conversion (ml_to_f64_numeric / ml_to_i64_numeric).
-                // Only pointer/string/non-numeric mismatches are memory-unsafe.
-                let allow_num_coerce = chk_fn_node < 0 &&
-                    (pty_m == TY_INT || pty_m == TY_FLOAT) &&
-                    (aty == TY_INT || aty == TY_FLOAT)
+                // Body-less `std.ui` declarations and `UiNode.prop_f64` explicitly
+                // convert numeric `i64 <-> f64` arguments in mir_lower (`ml_ui_method`
+                // / `ml_to_f64_numeric`). Keep all other body-less stdlib calls strict
+                // so `i64`/`f64` bitcast mismatches and narrow-int/refinement checks
+                // are never bypassed.
+                let allow_num_coerce = chk_fn_node < 0 && sig_fn_node >= 0 && pty_m != aty &&
+                    ((g_n_mod[sig_fn_node] >= 0 && g_n_mod[sig_fn_node] == g_chk_mod_std_ui &&
+                        (pty_m == TY_INT || pty_m == TY_FLOAT) &&
+                        (aty == TY_INT || aty == TY_FLOAT)) ||
+                     (r_tn == SYM_UINODE && msym == SYM_PROP_F64 && i == 1 && pty_m == TY_FLOAT && aty == TY_INT &&
+                        g_n_mod[sig_fn_node] >= 0 && g_mod_key_sym[g_n_mod[sig_fn_node]] == SYM_MOD_STD_WEB))
                 if !allow_num_coerce && !(!p_may_alias && ptk == NK_TY_PATH && pty_m == aty && pty_m != TY_NAMED && (pty_m != TY_INT || chk_ity_from_sym(g_n_sym1[param_ty_node]) == ITY_NONE)) {
                     let saved_osym = c.cur_owner_sym
                     let saved_otn = c.cur_owner_tnode
-                    if chk_fn_node >= 0 && chk_fn_node == impl_fn_node && r_tnode >= 1 {
+                    if sig_fn_node >= 0 && (sig_fn_node == impl_fn_node || sig_fn_node == ui_method) && r_tnode >= 1 {
                         c.cur_owner_sym = g_n_sym0[r_tnode - 1]
                         c.cur_owner_tnode = r_tnode
-                    } else if chk_fn_node >= 0 && chk_fn_node == static_impl_fn {
-                        let osym = g_n_sym1[static_impl_fn]
+                    } else if sig_fn_node >= 0 && (sig_fn_node == static_impl_fn || sig_fn_node == impl_fn_node || sig_fn_node == ui_method) {
+                        let osym = g_n_sym1[sig_fn_node]
                         if osym > 0 {
                             c.cur_owner_sym = osym
-                            var od = c_resolve_local_sym(mut c, g_n_mod[static_impl_fn], osym)
-                            if od >= 0 && (g_n_kind[od] == NK_STRUCT || g_n_kind[od] == NK_ENUM) { c.cur_owner_tnode = od + 1 }
+                            var od = c_resolve_local_sym(mut c, g_n_mod[sig_fn_node], osym)
+                            c.cur_owner_tnode = if od >= 0 && (g_n_kind[od] == NK_STRUCT || g_n_kind[od] == NK_ENUM) { od + 1 } else { TNODE_NONE }
                         }
                     }
                     chk_check_value_lazy(mut c, 
@@ -10144,20 +10388,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if !is_mod_call && msym == SYM_PUSH && amode != PM_TAKE && !into_vec { chk_stored(mut c, aval, aty, atn, atnode, atup) }
             let declared_ety = if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC { chk_elem_ty_node(mut c, if recv_is_path { loc_find_sym(mut c, recv_sym) } else { -1 }, r_fty) } else { -1 }
             chk_check_elem(mut c, declared_ety, aty, atnode, atup, aity, aval, arg, "argument type mismatch for `Vec.push`: ")
-            // StrVec is a builtin runtime handle with str-valued arguments; passing
-            // an integer makes grace_str_dup dereference it as a string pointer.
-            if !is_mod_call && r_tn == SYM_STRVEC && aty != TY_ANY && aty != TY_STR {
-                let sv_m = c_sym_str(c, msym)
-                let sv_needs_str = (str.eq(sv_m, "push") && i == 0) ||
-                    (str.eq(sv_m, "set") && i == 1) ||
-                    (str.eq(sv_m, "join") && i == 0)
-                if sv_needs_str {
-                    c_diag_error(mut c, "type_mismatch",
-                        str.concat("argument type mismatch for `StrVec.",
-                            str.concat(sv_m, str.concat("`: expected `str`, found `",
-                                str.concat(chk_type_label_full(mut c, aty, atnode, atup), "`")))),
-                        g_n_start[aval], g_n_end[aval], "")
-                }
+            if bsig >= 0 {
+                chk_check_builtin_arg(mut c, bsig, i, b_tname, msym, aty, atnode, atup, aval)
             }
             if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC {
                 if recv_is_path {
@@ -10550,6 +10782,17 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         if !is_mod_call && r_tn == SYM_VEC && (msym == SYM_POP || msym == SYM_REMOVE || msym == SYM_SWAP_REMOVE) {
             return chk_taken_elem(mut c, if recv_is_path { loc_find_sym(mut c, recv_sym) } else { -1 }, r_fty)
+        }
+        if !is_mod_call && recv_ty == TY_STR && (msym == SYM_SPLIT || msym == SYM_LINES) {
+            c.last_tn = SYM_STRVEC
+            c.last_tnode = 0 - SYM_STRVEC - 100
+            c.last_tup = 0
+            c.last_ity = 0
+            c.last_prov = 0
+            c.last_arena = 0
+            c.last_is_ref_val = 0
+            c.last_is_mut = 0
+            return TY_NAMED
         }
         let ret_tn = chk_method_ret_tname(mut c, recv, msym, r_tn)
         c.last_tn = ret_tn
