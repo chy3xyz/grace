@@ -1661,6 +1661,14 @@ fn emit_instruction(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid
             emit_arm64_b64_encode_neon(mut a, m, ra, f, iid)
         } else if sub == 21 {
             emit_arm64_b64_decode_neon(mut a, m, ra, f, iid)
+        } else if sub == 22 {
+            // Read AAPCS64 frame pointer (x29); caller frames save fp/lr at [fp].
+            a64_mov(mut a, d, 29)
+            commit_reg(mut a, m, ra, f, dst, d)
+        } else if sub == 23 {
+            // Read current stack pointer (sp) for stack-bounds validation.
+            a64_addr(mut a, d, 31, 0)
+            commit_reg(mut a, m, ra, f, dst, d)
         } else {
             // CPUID is x86-only. Report leaf 0 (no CPUID leaves) on AArch64 so
             // ARCH_X64-guarded software fallbacks stay selected, and clear the

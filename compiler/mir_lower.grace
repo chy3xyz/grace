@@ -19,7 +19,7 @@ use compiler.mir_rpc.{mir_rpc_call, mir_rpc_register}
 use compiler.mono.{mono_plain_name}
 use compiler.native_std.*
 use compiler.relprove.{g_rp_b, RPB_OTHER}
-use compiler.native_target.{NATIVE_WEB}
+use compiler.native_target.{NATIVE_WEB, target_wasm}
 use compiler.parser.{g_link_platform}
 use compiler.view_dsl.*
 use compiler.value_kinds.{
@@ -9063,6 +9063,17 @@ fn ml_emit_cpu_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, call_e: i64) ->
     if str.eq(mth, "rdtsc") {
         let dst = mir_new_vreg(mut m, MT_I64)
         let _ = mir_emit(mut m, ml.cur_bb, MOP_RDTSC, MT_I64, 0, dst, -1, -1, -1, 0)
+        return dst
+    }
+    // Native frame/stack pointer reads for opt-in trap diagnostics. Encoded as
+    // MOP_CPUID sub-kernels 22/23 so no new MIR opcode is needed; wasm has no
+    // frame pointer and lowers both to 0.
+    if (str.eq(mth, "frame_ptr") || str.eq(mth, "stack_ptr")) && nargs == 0 {
+        if target_wasm(g_link_platform) { return ml_const_i64(mut ml, mut m, 0) }
+        let dummy = ml_const_i64(mut ml, mut m, 0)
+        let dst = mir_new_vreg(mut m, MT_I64)
+        let sub = if str.eq(mth, "frame_ptr") { 22 } else { 23 }
+        let _ = mir_emit(mut m, ml.cur_bb, MOP_CPUID, MT_I64, sub, dst, dummy, -1, -1, 0)
         return dst
     }
     if str.eq(mth, "fiber_swap") && nargs >= 2 {
