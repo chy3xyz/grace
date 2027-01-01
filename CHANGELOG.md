@@ -2,6 +2,29 @@
 
 All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURITY.md](SECURITY.md) for supported versions and [RELEASING.md](RELEASING.md) for the local release process.
 
+## [Unreleased]
+
+### Added
+- **Explicit opt-in trap backtrace (`backtrace: .OnTrap` + `GRACE_BACKTRACE=1`):** manifest-level `backtrace: .None` (default, zero backtrace code/strings linked) or `.OnTrap` selects whether traps link the `__cpu.frame_ptr()` / `__cpu.stack_ptr()`-based bounded chain (max 32 frames, unsymbolized hex return addresses) behind runtime activation by `GRACE_BACKTRACE=1` exactly, gated by `env.allow_keys` / `grace_cap_env_check`. Frame pointers are preserved under `backtrace: .OnTrap` and validated for alignment, strict monotonicity, and safe stack-step bounds; truncation is reported, invalid manifest values fail closed with `error[manifest_parse]`, and no symbol names are fabricated. Default trap output, binary size (`< 4096` bytes on the minimal linux-x64 probe), and exit code 101 are unchanged (Zero Silent Cost). Covered by `tests/trap_backtrace_tests.grace`.
+- **Explicit opt-in HTTP server resource limits:** `ServerLimits` (`max_body_bytes`, `max_header_bytes`, `read_timeout_ms`, `max_connections`) and `HttpServer.with_limits(...)` provide fail-closed protection against oversized requests and slow clients (`413` body, `431` headers, total per-request `read_timeout_ms` across HTTP/1.1, TLS, and HTTP/2, `503` on plain HTTP connection cap and immediate close on TLS connection cap via cross-worker atomic reservation). All fields default to `0`, preserving existing behavior; configured limits emit `[HTTP] limit:` diagnostics. Covered by `tests/http_limits_tests.grace`.
+- **API stability & deprecation policy (`CONTRIBUTING.md`, `docs/api-stability.md`):** defines pre-1.0 version commitments, Stable/Experimental/Internal API tiers, the deprecation workflow, breaking-change labels, production pinning (`bootstrap/SHA256SUMS`, `grace.lock`), and what each verification gate checks.
+
+### Fixed
+- **SIMD JSON string scan bounds:** `std.json_pure` `scan_str_raw` / `scan_str_bytes` now clamp `start` and `end` to `[0, len]` before `u8x32` loads, removing an out-of-bounds heap read that made `-O0` and `--release` differ under `grace opt-check` on oversized `end` inputs.
+
+## v0.5.7
+
+### Added
+- **Checker warning for discarded pure values (`unused_value`):** warns when a pure expression's computed result is discarded without use.
+- **Direct static Linux ELF linking for self-contained C archives:** `compiler/elf_linker.grace` and `compiler/arm64_elf.grace` emit static Linux ELF executables without `PT_INTERP` / `libc.so.6` when linked `.o`/`.a` inputs have no unresolved dynamic symbols, eliminating ~2 MB of dynamic linker and glibc RSS overhead.
+- **Hot/cold code & `.rodata` layout (`compiler/x64_isel.grace`, `compiler/mir.grace`, `compiler/mir_opt.grace`):** separates `@cold` functions and cold read-only data from hot startup/runtime paths so CLI programs fault far fewer executable folios.
+- **Deferred SQLite table loading & on-disk B-tree index seeks (`std/sqlite.grace`, `std/rt_sqlite_pager.grace`):** large sparse databases defer loading table B-trees on open and execute primary-key, secondary-index, `ORDER BY ... LIMIT`, and correlated `COUNT` queries directly against on-disk B-tree pages with bounded page eviction. Read-only `BEGIN` transactions pin the OS snapshot lock (`pages_hold`) without eagerly loading tables or large values, while writable transactions load deferred table skeletons atomically under busy-timeout retries.
+- **Low-level read-only file descriptor helpers (`std/fs.grace`):** added `fs.open_readonly`, `fs.fd_size`, and `fs.read_at_into` across Linux, macOS, and Windows (plus `std/rt_web.grace` stubs) for streaming reads into reusable `Bytes` buffers without per-file allocation.
+
+### Fixed
+- **Linux `getdents64` directory listing leak (`std/rt_fs_sys_time.grace`):** `read_dir_entries_fd` now constructs directory entry names directly from the NUL-terminated kernel buffer via `__mem.str_from_ptr` instead of leaking sliced temporary strings.
+- **SQLite `pages_hold` busy-timeout retry & rollback dirty state (`std/sqlite.grace`, `std/rt_sqlite_pager.grace`):** `pages_hold` retries transient `SQLITE_BUSY` lock contention up to `busy_timeout_ms`, and `SqliteStmt.exec()` no longer overwrites `tx_dirty` during transactions.
+
 ## v0.5.6
 
 ### Changed
@@ -67,16 +90,12 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **`Grant.via` lockfile attestation:** `grace audit --strict-prod` now requires each granted path's root dependency to be content-pinned in `grace.lock` with a matching installed digest, and requires git dependencies to pin a 40-character commit SHA (`error[grant_lock_attestation]`); covered by `tests/pkg_grant_lock_tests.grace` in `tools/security_baseline.sh`.
 - **P2 post-v0.5 diagnostics (`Zero Silent Danger`):** `i128`/`u128`/`f16` type annotations (`error[post_v05_scalar_type]`), `const` generic parameters (`error[post_v05_const_generics]`) and trait/impl associated types (`error[post_v05_associated_types]`) now fail closed with actionable migration hints instead of silently degrading to 64-bit or being discarded. Removed the unused dead `type Error` declaration from `std.prelude.Close`; documented per-feature post-v0.5 implementation contracts in `DESIGN.md`.
 - **Windows CI & cross-platform tests:** `.github/workflows/ci.yml` adds `windows-2022` to the verify and target-execution matrices and checks `site/app.grace`; `tools/verify_target_run.sh` skips Linux Docker targets on Windows/non-Linux Docker engines and executes native Windows PE binaries; cross-platform tests use `lldiv`, `sys.temp_dir()`, and OS guards for POSIX-only APIs.
-- **Governance:** added `SECURITY.md`, `CONTRIBUTING.md`, and this changelog (preserving local release packaging per `RELEASING.md`). `CONTRIBUTING.md` and `docs/api-stability.md` now define pre-1.0 version commitments, Stable/Experimental/Internal API tiers, the deprecation workflow, breaking-change labels, production pinning (`bootstrap/SHA256SUMS`, `grace.lock`), and which verification gates actually check what.
+- **Governance:** added `SECURITY.md`, `CONTRIBUTING.md`, and this changelog (preserving local release packaging per `RELEASING.md`).
 
 ### Production guardrails (design-law alignment)
 - **Manifest-level `arith: .Trap`:** `grace run`, `grace build`, `grace test`, and `grace web build` enable checked integer overflow when declared in `package.grace`, without imposing the cost on programs that explicitly opt for `.Wrap` (Zero Silent Cost).
 - **Manifest-level `hash: .Secure`:** the checker rejects unkeyed `std.collections` hash containers (`HashMap`, `HashSet`, `StrMap`, `Dict`, `Map[K, V]`, `Set[T]`, `IndexMap[K, V]`, `IndexSet[T]`)—including aliased, module-qualified, and monomorphized generic constructors—in user modules with `error[insecure_hash_default]`, directing them to `std.collections.SecureMap` (`i64 -> i64`, keyed SipHash-1-3) or `std.collections_ext.BTreeMap`/`BTreeSet`.
 - **`grace audit --strict-prod`:** enforces explicit `caps`, `ffi`, `arith: .Trap`, `hash: .Secure`, and explicit `caps`/`ffi` on every third-party direct dependency (built-in `source: .Std` requires `caps` only); `tools/security_baseline.sh` runs a reproducible TLS/crypto/SQLite/guardrail gate plus seeded `--crypto-audit` differential fuzzing and is wired into `tools/ci_check.sh`. `SECURITY.md` documents the current OCSP/CRL revocation gap and an explicit, cost-honest design path consistent with Grace's design laws.
-
-- **Explicit opt-in trap backtrace (`backtrace: .OnTrap` + `GRACE_BACKTRACE=1`):** manifest-level `backtrace: .None` (default, zero backtrace code/strings linked) or `.OnTrap` selects whether traps link the `__cpu.frame_ptr()` / `__cpu.stack_ptr()`-based bounded chain (max 32 frames, unsymbolized hex return addresses) behind runtime activation by `GRACE_BACKTRACE=1` exactly, gated by `env.allow_keys` / `grace_cap_env_check`. Frame pointers are validated for alignment, strict monotonicity and distance from `sp`; truncation is reported, invalid manifest values fail closed with `error[manifest_parse]`, and no symbol names are fabricated. Default trap output, binary size (2200 bytes on the minimal linux-x64 probe) and exit code 101 are unchanged (Zero Silent Cost). Covered by `tests/trap_backtrace_tests.grace`.
-- **Explicit opt-in HTTP server resource limits:** `ServerLimits` (`max_body_bytes`, `max_header_bytes`, `read_timeout_ms`, `max_connections`) and `HttpServer.with_limits(...)` provide fail-closed protection against oversized requests and slow clients (413 body, 431 headers, read timeout on idle/trickle connections, 503 on connection cap via cross-worker atomic reservation). All fields default to `0`, preserving existing behavior; non-default limits emit `[HTTP] limit:` diagnostics. Covered by `tests/http_limits_tests.grace`.
-- **SIMD JSON string scan bounds:** `std.json_pure` `scan_str_raw` / `scan_str_bytes` now clamp `start` and `end` to `[0, len]` before `u8x32` loads, removing an out-of-bounds heap read that made `-O0` and `--release` differ under `grace opt-check` on oversized `end` inputs.
 
 ### Tests
 - Added `tests/cli_tty_tests.grace`, `tests/pkg_dep_grants_tests.grace`, `tests/pkg_grants_transitive_tests.grace`, `tests/trap_location_tests.grace`, and `tests/prod_guardrails_tests.grace`, and expanded `tools/lsp_smoke.py`.
