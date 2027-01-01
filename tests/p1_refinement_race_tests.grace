@@ -18,6 +18,18 @@ fn check_snippet(dir: str, name: str, source: str) -> i64 with fs.Write {
     sys.exec_capture(argv)
 }
 
+fn run_snippet(dir: str, name: str, source: str) -> i64 with fs.Write {
+    let path = fs.path_join(dir, name + ".grace")
+    assert fs.write_text(path, source)
+    let grace_bin = sys.env("GRACE_TEST_BIN") ?? "./build/grace"
+    var argv = StrVec.new()
+    argv.push(grace_bin)
+    argv.push("run")
+    argv.push("--checked-arith")
+    argv.push(path)
+    sys.exec_capture(argv)
+}
+
 fn test_dir() -> str with fs.Write {
     let base = fs.path_join(sys.temp_dir(), "grace_p1_refine_race_" + str.from_i64(sys.pid()))
     assert fs.mkdir_all(base)
@@ -148,4 +160,34 @@ test "deterministic tasks and Mutex-guarded aliases are exempt" {
         "  println(r)\n" +
         "}\n")
     assert rc2 == 0
+}
+
+test "refined container predicates pass MIR lowering at runtime" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = run_snippet(base, "refine_runtime",
+        "type NonEmpty = { v: Vec[i64] | v.len() > 0 }\n" +
+        "fn take_nonempty(x: NonEmpty) -> i64 { x.len() }\n" +
+        "fn main() {\n" +
+        "  let b: NonEmpty = [1, 2, 3]\n" +
+        "  assert take_nonempty(b) == 3\n" +
+        "  var a = Vec[i64].new()\n" +
+        "  a.push(7)\n" +
+        "  if a.len() > 0 { let c: NonEmpty = a\n assert take_nonempty(c) == 1 }\n" +
+        "  println(\"refine_runtime ok\")\n" +
+        "}\n")
+    assert rc == 0
+    assert sys.last_stdout().contains("refine_runtime ok")
+}
+
+test "named container aliases resolve .len in MIR lowering" {
+    let base = test_dir()
+    defer { let _ = fs.remove_all(base) }
+    let rc = run_snippet(base, "alias_cold",
+        "type Names = Vec[i64]\n" +
+        "@cold\n" +
+        "fn first_len(x: Names) -> i64 { x.len() }\n" +
+        "fn main() { println(first_len([1, 2, 3])) }\n")
+    assert rc == 0
+    assert sys.last_stdout().contains("3")
 }
