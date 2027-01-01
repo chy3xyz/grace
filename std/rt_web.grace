@@ -19,6 +19,7 @@ extern "C" {
 }
 
 pub const OS_PAGE_SIZE: i64 = 65536
+pub const OS_ENV_CASE_INSENSITIVE: i64 = 0
 const WASM_LIMIT: i64 = 4294967296
 
 // Linear memory never shrinks. Keep an address-ordered list of unused

@@ -43,6 +43,16 @@ pub const SCRATCH_XMM0: i64 = XMM14
 pub const SCRATCH_XMM1: i64 = XMM15
 pub const SCRATCH_XMM2: i64 = XMM13
 
+static mut g_x64_preserve_fp: i64 = 0
+
+/// When enabled (e.g. `backtrace: .OnTrap`), every x86-64 function keeps a
+/// standard `RBP` frame (`push rbp; mov rbp, rsp`) and never allocates `RBP`
+/// as a general-purpose register. Default (`0`) preserves frameless leaves and
+/// push/pop frames with zero overhead.
+pub fn x64_set_preserve_fp(on: i64) {
+    g_x64_preserve_fp = on
+}
+
 // Parallel-copy operand location kinds
 pub const PC_GPR:            i64 = 0   // physical GPR (0..15)
 pub const PC_MEM_RBP_GPR:    i64 = 1   // 64-bit mem [rbp + disp]
@@ -198,7 +208,7 @@ fn x64_vsplat_const_shift(m: MirMod, iid: i64) -> bool {
 fn is_x64_call_op(m: MirMod, iid: i64) -> bool {
     let op = m.in_op[iid]
     if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_FIBER_SWAP ||
-       (op == MOP_CPUID && m.in_sub[iid] >= 16)
+       (op == MOP_CPUID && m.in_sub[iid] >= 16 && m.in_sub[iid] < 22)
     {
         return true
     }
@@ -2031,6 +2041,7 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
 
     var needs_frame_scratch = false
     var has_any_call = false
+    var uses_frame_ptr = false
     var has_fma = false
     var has_stack_ymm_call = false
     var has_sha256 = false
@@ -2233,8 +2244,11 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
                 res.rpo_has_div[r] = 1
                 flags = flags | 64
             }
+            if op == MOP_CPUID && m.in_sub[iid] == 22 {
+                uses_frame_ptr = true
+            }
             if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_FIBER_SWAP ||
-               (op == MOP_CPUID && m.in_sub[iid] >= 16) ||
+               (op == MOP_CPUID && m.in_sub[iid] >= 16 && m.in_sub[iid] < 22) ||
                ((op == MOP_TAILCALL || op == MOP_TAILCALL_IND) && x64_tailcall_spills_stack(m, iid))
             {
                 res.rpo_has_call[r] = 1
@@ -2419,7 +2433,7 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
 
                 if !fast_o0 {
                 if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT || op == MOP_SYSCALL ||
-                   (op == MOP_CPUID && m.in_sub[iid] >= 16)
+                   (op == MOP_CPUID && m.in_sub[iid] >= 16 && m.in_sub[iid] < 22)
                 {
                     res.iv_hint[dlv_cur] = if res.lv_is_flt[dlv_cur] != 0 { XMM0 } else { RAX }
                 } else if op == MOP_MULHI_U || op == MOP_SREM || op == MOP_UREM {
@@ -2508,9 +2522,10 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
     let tp_p23 = if prof_en { time.now_ns() } else { 0 }
     if prof_en { res.prof_p1_ns += tp_p23 - tp_p1 }
 
+    let preserve_fp = g_x64_preserve_fp != 0 || uses_frame_ptr
     let n_lv = res.n_lv
     if n_lv == 0 {
-        if res.alloca_iids.len() == 0 && !has_any_call && !needs_frame_scratch {
+        if !preserve_fp && res.alloca_iids.len() == 0 && !has_any_call && !needs_frame_scratch {
             res.omit_fp = true
             res.frame_size = 0
             return
@@ -3242,6 +3257,7 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
 
     let xmm_limit = if needs_xmm2_scratch { SCRATCH_XMM2 } else { SCRATCH_XMM0 }
     let can_try_rbp =
+        !preserve_fp &&
         res.alloca_iids.len() == 0 &&
         !needs_frame_scratch &&
         p_int_idx <= 6 &&
@@ -3346,6 +3362,7 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
 
     // 7. Lay Out 16-Byte-Aligned Stack Frame (Frameless Leaf, Push/Pop Frame, or RBP Frame)
     let omit_fp =
+        !preserve_fp &&
         !has_any_call &&
         used_callee == 0 &&
         num_spills == 0 &&

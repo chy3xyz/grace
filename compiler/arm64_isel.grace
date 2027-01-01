@@ -251,7 +251,7 @@ fn plan_frame(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, darwin: bool, darwin_tls_f
                     have_call = true
                 }
             }
-            if op == MOP_FIBER_SWAP || (op == MOP_CPUID && m.in_sub[iid] >= 16) { have_call = true }
+            if op == MOP_FIBER_SWAP || (op == MOP_CPUID && m.in_sub[iid] >= 16 && m.in_sub[iid] < 22) { have_call = true }
             let idst = m.in_dst[iid]
             if idst >= 0 && fp_reg(m.in_ty[iid]) {
                 let dr = ra.reg[idst]

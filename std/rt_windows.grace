@@ -49,6 +49,7 @@ pub fn win_u32(x: i64) -> i64 { x & 0xFFFFFFFF }
 pub fn win_i32(x: i64) -> i64 { (win_u32(x) ^ 0x80000000) - 0x80000000 }
 
 pub const OS_PAGE_SIZE: i64 = 4096
+pub const OS_ENV_CASE_INSENSITIVE: i64 = 1
 const WIN_MEM_COMMIT: i64 = 0x1000
 const WIN_MEM_RESERVE: i64 = 0x2000
 const WIN_MEM_RELEASE: i64 = 0x8000

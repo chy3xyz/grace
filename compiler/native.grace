@@ -21,6 +21,7 @@ use compiler.mir.*
 use compiler.mir_lower.*
 use compiler.mir_own.*
 use compiler.mir_opt.*
+use compiler.x64_regalloc.{x64_set_preserve_fp}
 use compiler.x64_isel.*
 use compiler.elf_obj.{elf_is_static_path}
 
@@ -286,6 +287,7 @@ fn compile_program(
     }
     let bt_policy = pkg_ast_read_backtrace_policy(pkg_ast)
     ml_set_backtrace_policy(bt_policy)
+    x64_set_preserve_fp(if bt_policy == PKG_BACKTRACE_ON_TRAP { 1 } else { 0 })
     let extra_libs = native_collect_link_libs(path, pkg_ast)
     native_cache_set_link_libs(native_libs_cache_key(path, extra_libs, target, triple))
     let bt_cache_tag = if bt_policy == PKG_BACKTRACE_ON_TRAP { "-bt1" } else { "" }

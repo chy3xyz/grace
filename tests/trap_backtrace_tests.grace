@@ -17,7 +17,9 @@ struct RunRes {
     stderr: str,
 }
 
-fn run_src(gbin: str, dir: str, name: str, code: str, bt: str, manifest: str) -> RunRes with fs.Read + fs.Write {
+fn run_src_mode(
+    gbin: str, dir: str, name: str, code: str, bt: str, manifest: str, release: bool
+) -> RunRes with fs.Read + fs.Write {
     let path = fs.path_join(dir, name)
     let _ = fs.write_text(path, code)
     if str.len(manifest) > 0 {
@@ -25,6 +27,51 @@ fn run_src(gbin: str, dir: str, name: str, code: str, bt: str, manifest: str) ->
     }
     var argv = StrVec.new()
     argv.push(gbin)
+    if release {
+        let bin = fs.path_join(dir, "prog_rel")
+        argv.push("build")
+        argv.push("--release")
+        argv.push("--checked-arith")
+        argv.push(path)
+        argv.push("-o")
+        argv.push(bin)
+        var bcmd = sys.Command.from_argv(argv)
+        bcmd.env_clear()
+        bcmd.env("GRACE_NO_CACHE", "1")
+        bcmd.stdout(sys.STDIO_NULL)
+        bcmd.stderr(sys.STDIO_PIPE)
+        var bchild = bcmd.spawn()
+        assert bchild.is_valid()
+        var bout = Bytes.new()
+        while true {
+            let _ = bchild.poll_stderr(5000)
+            let chunk = bchild.read_stderr(4096)
+            if chunk.len() == 0 { break }
+            bout.push_bytes(chunk)
+        }
+        let brc = bchild.wait()
+        bchild.close_pipes()
+        if brc != 0 { return RunRes { exit_code: brc, stderr: bout.to_str() } }
+        var rargv = StrVec.new()
+        rargv.push(bin)
+        var rcmd = sys.Command.from_argv(rargv)
+        rcmd.env_clear()
+        if str.len(bt) > 0 { rcmd.env("GRACE_BACKTRACE", bt) }
+        rcmd.stdout(sys.STDIO_NULL)
+        rcmd.stderr(sys.STDIO_PIPE)
+        var rchild = rcmd.spawn()
+        assert rchild.is_valid()
+        var rout = Bytes.new()
+        while true {
+            let _ = rchild.poll_stderr(5000)
+            let chunk = rchild.read_stderr(4096)
+            if chunk.len() == 0 { break }
+            rout.push_bytes(chunk)
+        }
+        let rrc = rchild.wait()
+        rchild.close_pipes()
+        return RunRes { exit_code: rrc, stderr: rout.to_str() }
+    }
     argv.push("run")
     argv.push("--checked-arith")
     argv.push(path)
@@ -46,6 +93,10 @@ fn run_src(gbin: str, dir: str, name: str, code: str, bt: str, manifest: str) ->
     let rc = child.wait()
     child.close_pipes()
     RunRes { exit_code: rc, stderr: out.to_str() }
+}
+
+fn run_src(gbin: str, dir: str, name: str, code: str, bt: str, manifest: str) -> RunRes with fs.Read + fs.Write {
+    run_src_mode(gbin, dir, name, code, bt, manifest, false)
 }
 
 fn frame_lines(err: str) -> i64 {
@@ -131,6 +182,13 @@ test "backtrace: .OnTrap with GRACE_BACKTRACE=1 prints validated return-address 
     let off0 = run_src(gbin, dir, "div.grace", trap_src(), "0", manifest)
     assert off0.exit_code == 101, off0.stderr
     assert str.eq(off0.stderr, off.stderr), off0.stderr
+    // Exact "1" only: prefixes like "10" or "1foo" must fail closed.
+    let off10 = run_src(gbin, dir, "div.grace", trap_src(), "10", manifest)
+    assert off10.exit_code == 101, off10.stderr
+    assert str.eq(off10.stderr, off.stderr), off10.stderr
+    let off1foo = run_src(gbin, dir, "div.grace", trap_src(), "1foo", manifest)
+    assert off1foo.exit_code == 101, off1foo.stderr
+    assert str.eq(off1foo.stderr, off.stderr), off1foo.stderr
 
     let on = run_src(gbin, dir, "div.grace", trap_src(), "1", manifest)
     assert on.exit_code == 101, on.stderr
@@ -209,4 +267,61 @@ test "invalid backtrace manifest policy fails closed" {
     let bad = run_src(gbin, dir, "div.grace", trap_src(), "1", manifest)
     assert bad.exit_code != 101, bad.stderr
     assert str.contains(bad.stderr, "manifest_parse"), bad.stderr
+}
+
+test "release 6-arg GPR-pressure caller with backtrace: .OnTrap never SIGSEGVs" {
+    let dir = fresh_dir("gpr6")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_gpr6\"\n    backtrace: .OnTrap\n}\n"
+
+    // 6 live integer values across a call under --release would allocate RBP as
+    // a 6th callee-saved GPR unless frame pointers are preserved for .OnTrap.
+    let code = "use __cpu\n" +
+        "fn sink(x: i64) -> i64 {\n" +
+        "    if x == 0 { return 10 / x }\n" +
+        "    x + 1\n" +
+        "}\n" +
+        "fn six_live(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {\n" +
+        "    let r = sink(a - a)\n" +
+        "    a + b + c + d + e + f + r\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let sp = __cpu.stack_ptr()\n" +
+        "    let bad_fp = sp + 16384\n" +
+        "    println(six_live(bad_fp, bad_fp + 8, bad_fp + 16, bad_fp + 24, bad_fp + 32, bad_fp + 40))\n" +
+        "    0\n" +
+        "}\n"
+    let res = run_src_mode(gbin, dir, "gpr6.grace", code, "1", manifest, true)
+    assert res.exit_code == 101, res.stderr
+    assert str.contains(res.stderr, "grace trap [div_by_zero]"), res.stderr
+    assert str.contains(res.stderr, "grace backtrace (GRACE_BACKTRACE=1"), res.stderr
+    assert frame_lines(res.stderr) >= 2, res.stderr
+}
+
+test "trap inside 64 KiB fiber stack unwinds safely without faulting" {
+    let dir = fresh_dir("fiber")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_fiber\"\n    backtrace: .OnTrap\n}\n"
+
+    let code = "use std.task\n" +
+        "fn boom(x: i64) -> i64 {\n" +
+        "    10 / x\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let v = with task.deterministic(1) {\n" +
+        "        task.scope[i64](|mut s| {\n" +
+        "            let t = s.spawn[i64](move || boom(0))\n" +
+        "            t.join()\n" +
+        "        })\n" +
+        "    }\n" +
+        "    println(v)\n" +
+        "    0\n" +
+        "}\n"
+    let res = run_src_mode(gbin, dir, "fiber.grace", code, "1", manifest, true)
+    assert res.exit_code == 101, res.stderr
+    assert str.contains(res.stderr, "grace trap [div_by_zero]"), res.stderr
+    assert str.contains(res.stderr, "grace backtrace (GRACE_BACKTRACE=1"), res.stderr
+    assert frame_lines(res.stderr) >= 2, res.stderr
 }
