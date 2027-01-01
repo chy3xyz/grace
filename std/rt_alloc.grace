@@ -5,6 +5,7 @@
 
 use std.rt_common.*
 use std.simd.{u8x32}
+use std.rt_arch.{ARCH_X64}
 use std.rt_core.{grace_cap_env_check}
 use std.rt_os.{OS_PAGE_SIZE, os_init_args, os_set_thread_ptr, os_write_all, os_exit,
     os_map, os_discard, os_unmap, os_remap, os_futex_wait, os_futex_wake}
@@ -95,11 +96,15 @@ pub fn grace_trap_at(kind_ptr: i64, msg_ptr: i64, loc_ptr: i64) {
 // default builds (`.None`) link zero backtrace code or string data. At runtime,
 // the chain is emitted only when `GRACE_BACKTRACE=1` and allowed by
 // `env.allow_keys` / `grace_cap_env_check`.
-// Best-effort frame-pointer chain: AAPCS64 keeps x29/lr on every framed call;
-// x64 regalloc may omit RBP in push/pop frames, so chains there can stop early.
+// Best-effort unwind: AAPCS64 keeps x29/lr on every framed call, so the frame-
+// pointer chain is exact there. x64 regalloc may omit/push-pop RBP, so when the
+// RBP chain is short we fall back to a bounded scan of the live stack for
+// verified x86-64 `call` return addresses inside the executable image.
 // wasm32 has no frame pointer and prints no frames.
 const BT_MAX_FRAMES: i64 = 32
 const BT_MAX_STACK_BYTES: i64 = 262144
+const BT_SCAN_STACK_BYTES: i64 = 65536
+const BT_ELF_BASE: i64 = 0x400000
 
 fn rt_write_cstr(s: i64) {
     let n = rt_cstr_len(s)
@@ -155,10 +160,129 @@ fn rt_backtrace_enabled() -> bool {
     false
 }
 
-/// Best-effort frame-pointer chain unwind. Frames are return addresses read at
-/// `[fp + 8]`; caller fp is `[fp]`. Every pointer is checked for alignment,
-/// strict monotonicity and a bounded distance above the current sp before any
-/// load, so a corrupt chain terminates cleanly instead of faulting the trap.
+fn rt_write_bt_frame(n: i64, ret: i64) {
+    rt_write_cstr(__mem.ptr_of("  #"))
+    rt_write_small_dec(n)
+    rt_write_cstr(__mem.ptr_of(" 0x"))
+    rt_write_hex_i64(ret)
+    rt_write_cstr(__mem.ptr_of("\n"))
+}
+
+/// Counts frames reachable through the frame-pointer chain without printing.
+/// Frames are return addresses at `[fp + 8]`; caller fp is `[fp]`. Every
+/// pointer is checked for alignment, strict monotonicity and a bounded
+/// distance above `sp` before any load, so a corrupt chain terminates cleanly.
+fn rt_bt_fp_depth(sp: i64, fp0: i64) -> i64 {
+    var fp = fp0
+    var prev: i64 = 0
+    var n: i64 = 0
+    while n < BT_MAX_FRAMES {
+        if fp <= sp || fp - sp > BT_MAX_STACK_BYTES || (fp & 7) != 0 || fp <= prev { break }
+        let ret = __mem.load_i64(fp, 8)
+        let next = __mem.load_i64(fp, 0)
+        if ret == 0 { break }
+        n += 1
+        if next <= fp || (next & 7) != 0 || next - sp > BT_MAX_STACK_BYTES { break }
+        prev = fp
+        fp = next
+    }
+    n
+}
+
+/// Prints the frame-pointer chain; returns frame count, or `-count` if the
+/// chain was truncated at `BT_MAX_FRAMES`.
+fn rt_write_fp_frames(sp: i64, fp0: i64) -> i64 {
+    var fp = fp0
+    var prev: i64 = 0
+    var n: i64 = 0
+    while n < BT_MAX_FRAMES {
+        if fp <= sp || fp - sp > BT_MAX_STACK_BYTES || (fp & 7) != 0 || fp <= prev { break }
+        let ret = __mem.load_i64(fp, 8)
+        let next = __mem.load_i64(fp, 0)
+        if ret == 0 { break }
+        rt_write_bt_frame(n, ret)
+        n += 1
+        if next <= fp || (next & 7) != 0 || next - sp > BT_MAX_STACK_BYTES { break }
+        prev = fp
+        fp = next
+        if n == BT_MAX_FRAMES { return -n }
+    }
+    n
+}
+
+/// Returns true when `p` points just after an x86-64 `call` (`E8 rel32` or
+/// `FF /2`) whose target lies in the executable image `[lo, hi)`.
+fn rt_bt_x64_is_call_site(p: i64, lo: i64, hi: i64) -> bool {
+    if p <= lo + 8 || p >= hi { return false }
+    if __mem.load_u8(p, -5) == 0xE8 {
+        let rel = __mem.load_u32(p, -4)
+        let target = if rel >= 2147483648 { p - (4294967296 - rel) } else { p + rel }
+        return target >= lo && target < hi
+    }
+    if __mem.load_u8(p, -2) == 0xFF && ((__mem.load_u8(p, -1) & 56) == 16) {
+        return true
+    }
+    false
+}
+
+/// Computes the executable image range `[lo, hi)` into `out` (16 bytes).
+/// Linux x64 Grace executables are non-PIE ELF images at 0x400000: read the
+/// PF_X PT_LOAD program header. On other x64 hosts, use a bounded window
+/// around a known read-only address in the same image.
+fn rt_bt_x64_text_range(anchor: i64, out: i64) {
+    // Only probe 0x400000 when the anchor itself lives in the non-PIE ELF
+    // window; shared/ASLR images on other x64 hosts use the window fallback.
+    let hdr = BT_ELF_BASE
+    if anchor >= hdr && anchor < hdr + 268435456 &&
+       __mem.load_u8(hdr, 0) == 127 && __mem.load_u8(hdr, 1) == 69 &&
+       __mem.load_u8(hdr, 2) == 76 && __mem.load_u8(hdr, 3) == 70 {
+        let phoff = __mem.load_i64(hdr, 32)
+        let phentsize = __mem.load_u16(hdr, 54)
+        let phnum = __mem.load_u16(hdr, 56)
+        if phentsize >= 56 {
+            var i: i64 = 0
+            while i < phnum {
+                let ph = hdr + phoff + i * phentsize
+                if __mem.load_u32(ph, 0) == 1 && (__mem.load_u32(ph, 4) & 1) != 0 {
+                    let lo = __mem.load_i64(ph, 16)
+                    let sz = __mem.load_i64(ph, 40)
+                    if lo > 0 && sz > 0 && sz < 268435456 {
+                        __mem.store_i64(out, 0, lo)
+                        __mem.store_i64(out, 8, lo + sz)
+                        return
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    let lo = (anchor & -4096) - 16777216
+    __mem.store_i64(out, 0, lo)
+    __mem.store_i64(out, 8, lo + 33554432)
+}
+
+/// Scans the live stack upwards (innermost to outermost) for return addresses
+/// left by `call` instructions. Returns frame count, or `-count` if truncated.
+fn rt_write_x64_scan_frames(sp: i64, lo: i64, hi: i64) -> i64 {
+    var limit = sp + BT_SCAN_STACK_BYTES
+    let envp = g_rt_envp
+    if envp > sp && envp < limit { limit = envp }
+    var p = (sp + 7) & -8
+    var n: i64 = 0
+    while p <= limit - 8 {
+        let ret = __mem.load_i64(p, 0)
+        if ret > lo + 8 && ret < hi && rt_bt_x64_is_call_site(ret, lo, hi) {
+            if n == BT_MAX_FRAMES { return -n }
+            rt_write_bt_frame(n, ret)
+            n += 1
+        }
+        p += 8
+    }
+    n
+}
+
+/// Best-effort unwind activated only under `backtrace: .OnTrap` +
+/// `GRACE_BACKTRACE=1`. Prints unsymbolized return addresses only.
 fn rt_write_backtrace() {
     // An explicit stack slot keeps an RBP frame on x64 (where regalloc would
     // otherwise allow a frameless push/pop frame and clobber RBP), so the
@@ -169,25 +293,16 @@ fn rt_write_backtrace() {
     var fp = __cpu.frame_ptr()
     if fp == 0 || sp == 0 { return }
     rt_write_cstr(__mem.ptr_of("grace backtrace (GRACE_BACKTRACE=1, unsymbolized return addresses):\n"))
-    var prev: i64 = 0
-    var n: i64 = 0
-    var truncated = false
-    while n < BT_MAX_FRAMES {
-        if fp <= sp || fp - sp > BT_MAX_STACK_BYTES || (fp & 7) != 0 || fp <= prev { break }
-        let ret = __mem.load_i64(fp + 8)
-        let next = __mem.load_i64(fp)
-        if ret == 0 { break }
-        rt_write_cstr(__mem.ptr_of("  #"))
-        rt_write_small_dec(n)
-        rt_write_cstr(__mem.ptr_of(" 0x"))
-        rt_write_hex_i64(ret)
-        rt_write_cstr(__mem.ptr_of("\n"))
-        n += 1
-        if next <= fp || (next & 7) != 0 || next - sp > BT_MAX_STACK_BYTES { break }
-        prev = fp
-        fp = next
-        if n == BT_MAX_FRAMES { truncated = true }
+    var res: i64 = 0
+    if ARCH_X64 != 0 && rt_bt_fp_depth(sp, fp) < 3 {
+        let range = __mem.stack_alloc(16)
+        rt_bt_x64_text_range(__mem.ptr_of("grace backtrace (GRACE_BACKTRACE=1"), range)
+        res = rt_write_x64_scan_frames(sp, __mem.load_i64(range, 0), __mem.load_i64(range, 8))
+    } else {
+        res = rt_write_fp_frames(sp, fp)
     }
+    let truncated = res < 0
+    let n = if truncated { -res } else { res }
     if truncated {
         rt_write_cstr(__mem.ptr_of("  ... (truncated at 32 frames)\n"))
     } else if n == 0 {
