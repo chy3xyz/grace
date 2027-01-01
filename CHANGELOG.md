@@ -2,6 +2,15 @@
 
 All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURITY.md](SECURITY.md) for supported versions and [RELEASING.md](RELEASING.md) for the local release process.
 
+## Unreleased
+
+### Security
+- **Explicit zero-default-cost TLS revocation (`RevocationPolicy`):** `std.tls.TlsConfig.revocation` defaults to `.None` (no extra work or network I/O); `config.with_revocation(RevocationPolicy.OCSPStapling)` sends TLS 1.3 `status_request` (RFC 6066 §8 / RFC 8446 §4.4.2.1), accepts only a server-stapled RFC 6960 OCSP response in the leaf CertificateEntry (`TlsServerConfig.with_ocsp_staple`), and verifies responseStatus, responseType, CertID, responder signature/delegation, critical extensions, freshness (strict, no clock-skew tolerance) and certStatus using pure-Grace DER/crypto primitives. Missing, stale, untrusted, malformed or non-`good` responses fail closed (`ocsp_no_response`, `ocsp_cert_revoked`, `ocsp_bad_signature`, `ocsp_expired`, `ocsp_responder_untrusted`, `ocsp_unsupported_critical_ext`, ...) with no implicit live lookup or silent downgrade. Scope is leaf-only; active `.OCSP`/`.CRL` fetches and CRL parsing remain unimplemented per `SECURITY.md`. Covered by `tests/tls_revocation_tests.grace` in `tools/security_baseline.sh`.
+- **Per-hop `Grant.via` lock attestation & root-locked transitive resolution:** `compiler/pkg.grace` and `compiler/parser.grace` now attest every hop of a granted transitive path in `grace.lock` under slash-chain aliases (e.g. `foreign/trans/leaf`), checking parent manifest declaration, empty segments, kind/spec/git rev, 40-character git SHA pinning, sha256 digest and installed content, while resolving transitive git imports exclusively against the root `grace.lock` (ignoring any intermediate `<dep>/grace.lock`). `grace pkg lock` handles shared-prefix/diamond grants and manifest rev bumps, `grace pkg verify` rejects duplicate rows and missing digests, `grace pkg install` prunes orphaned `/` rows when a root dep is removed, and `grace audit --strict-prod` fails closed with `error[grant_lock_attestation]` plus `hint[grant_lock_attestation]`. Covered by `tests/pkg_grant_perhop_tests.grace` in `tools/security_baseline.sh`.
+
+### Tooling & CI
+- **Hardened release signing & attestation (`tools/release_attest.py`, `RELEASING.md`):** signing templates support single-pass `{file}` / `{sig}` / `{digest}` expansion (rejecting unknown placeholders), `--sign-targets all` signs every artifact into `signatures/` (cleaning leftover/partial `.sig` files on entry and failure), `generate --verify-cmd` immediately verifies signatures, and `verify` enforces canonical signature paths, top-level `signed_file`/`signed_sha256` binding, full artifact coverage, and rejects legacy downgrade and stray root or nested `.sig` files on both signed and unsigned releases. `RELEASING.md` documents explicit opt-in platform code signing/notarization (macOS `codesign`/`notarytool`, Windows `signtool`, GPG/Sigstore) and GitHub Releases flat-asset signature restoration.
+
 ## v0.5.7
 
 ### Added

@@ -277,6 +277,9 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
                 io.eprintln(str.concat("error[grant_lock_attestation]: ", lgaps.get(lgi)))
                 lgi += 1
             }
+            if lgaps.len() > 0 {
+                io.eprintln("hint[grant_lock_attestation]: run `grace pkg lock` to content-pin every Grant.via hop (sha256 digest + 40-character git SHA) in grace.lock, then re-run `grace audit --strict-prod`")
+            }
             if gaps.len() > 0 || lgaps.len() > 0 { return 1 }
         }
     } else if strict_prod {

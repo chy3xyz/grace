@@ -4658,9 +4658,10 @@ fn fast_std_hash64_sym(canon_sym: i64, src: str) -> str {
     sb.finish()
 }
 
-fn resolve_local_module_ex(use_path: str, entry_dir: str) -> PkgModRes with fs.Read {
+fn resolve_local_module_ex(use_path: str, entry_dir: str, parent_mid: i64) -> PkgModRes with fs.Read {
+    let p_chain = if parent_mid >= 0 && parent_mid < g_mod_dep_chain.len() { g_mod_dep_chain.get(parent_mid) } else { "" }
     // 1. Check `package.grace` dependencies (`use dep` / `use dep.submod`) and project `src/`
-    let pkg_res = pkg_resolve_module_ex(use_path, entry_dir)
+    let pkg_res = pkg_resolve_module_with_context(use_path, entry_dir, g_link_root_pkg, p_chain)
     if str.len(pkg_res.err) > 0 { return pkg_res }
     if str.len(pkg_res.path) > 0 { return pkg_res }
 
@@ -4836,7 +4837,7 @@ fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i
         fpath = str.concat("std/", str.concat(rest, ".grace"))
         src = embedded_std_source(rest)
     } else {
-        let lres = resolve_local_module_ex(mod_path, entry_dir)
+        let lres = resolve_local_module_ex(mod_path, entry_dir, parent_mid)
         if str.len(lres.err) > 0 {
             parser_emit_manifest_err_once(lres.err)
             return -1
@@ -5277,7 +5278,7 @@ fn discover_module_dfs_from(request: str, entry_dir: str, parent_mid: i64, mut d
         fpath = str.concat("std/", str.concat(rest, ".grace"))
         src = embedded_std_source(rest)
     } else {
-        let lres = resolve_local_module_ex(mod_path, entry_dir)
+        let lres = resolve_local_module_ex(mod_path, entry_dir, parent_mid)
         if str.len(lres.err) > 0 {
             parser_emit_manifest_err_once(lres.err)
             return -1
