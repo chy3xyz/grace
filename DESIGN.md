@@ -542,7 +542,7 @@ Grace keeps Blood's definition-level query engine (`Stage<R>` + cryptographic BL
 | **Linear resource obligations** | No (only affine `Drop`) | Yes (`linear`, but duplicates container APIs) | **Yes (`must` + conditional-`Drop` generics, zero dup)** |
 | **Static contract & bounds verification** | Runtime panics | Runtime `requires`/`ensures` + unsigned intervals | **Static Relational DBM Verifier** (on traits/effects too!) |
 | **Guaranteed tail calls** | No | No | **Yes (`become`)** |
-| **Default map HashDoS safety** | Yes (SipHash) | **No** (unseeded default) | **Yes** (keyed hash; deterministic under simulation) |
+| **Default map HashDoS safety** | Yes (SipHash) | **No** (unseeded default) | **Opt-in** (`SecureMap`, keyed SipHash-1-3; default `HashMap` uses unkeyed WyHash for speed — v0.5.3 intentional divergence) |
 | **Third-party C FFI sandboxing** | No (unsafe native) | No (`allow_ffi` = full process memory) | **Yes (`ffi(sandbox: wasm)` default + `trusted: native`)** |
 | **Incremental compilation speed** | Slow (crate-level) | **Sub-second** (def-level `Stage<R>`) | **Sub-second + stronger cache firewall** (modular sigs) |
 | **Metaprogramming** | Token proc-macros (slow, opaque) | `@derive` + `quote` only | **`@derive` + pure `comptime` reflection + typed literals** |

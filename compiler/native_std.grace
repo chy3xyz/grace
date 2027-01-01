@@ -74,10 +74,8 @@ pub fn native_std_symbol(name: str) -> str {
         if str.eq(method, "prompt") || str.eq(method, "confirm") { return native_member("std.cli_pure", method) }
         return native_method("std.cli_pure", "PureCli", method)
     }
-    if str.eq(name, "grace_term_is_tty") { return native_member("std.cli_pure", "is_tty") }
     if str.eq(name, "grace_term_width") { return native_member("std.cli_pure", "term_width") }
-    if str.eq(name, "grace_term_color_enabled") { return native_member("std.cli_pure", "color_enabled") }
-    if str.eq(name, "grace_ansi_wrap") { return native_member("std.cli_pure", "style") }
+    if str.eq(name, "grace_ansi_wrap") { return native_member("std.cli_pure", "style_with") }
     if str.eq(name, "grace_ansi_strip") { return native_member("std.cli_pure", "strip_ansi") }
     ""
 }

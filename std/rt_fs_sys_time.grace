@@ -3818,6 +3818,16 @@ pub fn grace_term_is_tty(fd: i64) -> i64 {
     if __sys.call3(SYS_IOCTL, fd, TCGETS_IOCTL, bytes_data(buf)) == 0 { 1 } else { 0 }
 }
 
+pub fn grace_term_color_enabled(fd: i64) -> i64 {
+    if str.len(grace_sys_env("NO_COLOR")) > 0 { return 0 }
+    let fc = grace_sys_env("FORCE_COLOR")
+    if str.len(fc) > 0 && !str.eq(fc, "0") { return 1 }
+    let cf = grace_sys_env("CLICOLOR_FORCE")
+    if str.len(cf) > 0 && !str.eq(cf, "0") { return 1 }
+    if str.eq(grace_sys_env("CLICOLOR"), "0") { return 0 }
+    grace_term_is_tty(fd)
+}
+
 pub fn grace_term_size(fd: i64) -> i64 {
     let target = if fd >= 0 { fd } else { 2 }
     var ws = Bytes.zeroed(16)

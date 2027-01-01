@@ -104,4 +104,4 @@ The entire [Grace Standard Library API Reference](../std/index.html) (26 modules
 | `grace audit [--strict-ffi] file.grace` | Inventories every `effect`, capability-requiring function, and `extern` FFI block (`--strict-ffi` rejects unannotated `extern` blocks) |
 | `grace check file.grace` | Fast parse + type/borrow/effect/DBM verification with exact source spans |
 | `grace repl` | Interactive native-compiled Grace REPL |
-| `grace lsp` | JSON-RPC 2.0 Language Server for editor diagnostics & navigation |
+| `grace lsp` | JSON-RPC 2.0 Language Server: diagnostics, full-document formatting, document symbols, go-to-definition and hover (searches the open document and package `.grace` files) |

@@ -54,6 +54,11 @@ pub fn grace_rt_init(argc: i64, argv: i64, envp: i64, tls: i64) {
 /// Prints `"grace trap [kind]: msg\n"` to stderr (fd 2) via os_write_all
 /// and terminates the process group with exit code 101. Never allocates memory.
 pub fn grace_trap(kind_ptr: i64, msg_ptr: i64) {
+    grace_trap_at(kind_ptr, msg_ptr, 0)
+}
+
+/// Trap with an optional `file:line` source location emitted by the compiler.
+pub fn grace_trap_at(kind_ptr: i64, msg_ptr: i64, loc_ptr: i64) {
     let pfx = __mem.ptr_of("grace trap [")
     let _ = os_write_all(2, pfx, 12)
     var kp: i64 = kind_ptr
@@ -68,6 +73,14 @@ pub fn grace_trap(kind_ptr: i64, msg_ptr: i64) {
         let mlen = rt_cstr_len(msg_ptr)
         if mlen > 0 {
             let _ = os_write_all(2, msg_ptr, mlen)
+        }
+    }
+    if loc_ptr != 0 {
+        let llen = rt_cstr_len(loc_ptr)
+        if llen > 0 {
+            let _ = os_write_all(2, __mem.ptr_of(" (at "), 5)
+            let _ = os_write_all(2, loc_ptr, llen)
+            let _ = os_write_all(2, __mem.ptr_of(")"), 1)
         }
     }
     let nl = __mem.ptr_of("\n")

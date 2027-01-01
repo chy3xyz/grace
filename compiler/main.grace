@@ -98,6 +98,26 @@ fn format_ms_tenths(ns: i64) -> str {
     sb.finish()
 }
 
+fn chk_apply_pkg_policy(pkg_root: str) with fs.Read {
+    var caps = StrVec.new()
+    var tcaps = StrVec.new()
+    chk_set_pkg_caps(pkg_read_caps(pkg_root, mut caps, mut tcaps), caps, tcaps)
+    var flibs = StrVec.new()
+    chk_set_pkg_ffi_policy(pkg_read_ffi_policy(pkg_root, mut flibs), flibs)
+    var dal = StrVec.new()
+    var dcaps = StrVec.new()
+    var dffis = StrVec.new()
+    var dflibs = StrVec.new()
+    pkg_read_dep_grants(pkg_root, mut dal, mut dcaps, mut dffis, mut dflibs)
+    chk_set_pkg_dep_grants(dal, dcaps, dffis, dflibs)
+    var gvias = StrVec.new()
+    var gcaps = StrVec.new()
+    var gffis = StrVec.new()
+    var gflibs = StrVec.new()
+    pkg_read_grants(pkg_root, mut gvias, mut gcaps, mut gffis, mut gflibs)
+    chk_set_pkg_grants(gvias, gcaps, gffis, gflibs)
+}
+
 fn cmd_check(path: str, target: i64) -> i64 with fs.Read + fs.Write {
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
@@ -117,14 +137,7 @@ fn cmd_check(path: str, target: i64) -> i64 with fs.Read + fs.Write {
             let mono_errs = mono_module(mod_node)
             expand_comptime_for_post_mono(mod_node)
             effects_lower_module(mod_node)
-            let pkg_root_c = pkg_find_root(path)
-            var pkg_caps = StrVec.new()
-            var pkg_tcaps = StrVec.new()
-            let pkg_enforced = pkg_read_caps(pkg_root_c, mut pkg_caps, mut pkg_tcaps)
-            chk_set_pkg_caps(pkg_enforced, pkg_caps, pkg_tcaps)
-            var pkg_ffi_libs_c = StrVec.new()
-            let pkg_ffi_pol_c = pkg_read_ffi_policy(pkg_root_c, mut pkg_ffi_libs_c)
-            chk_set_pkg_ffi_policy(pkg_ffi_pol_c, pkg_ffi_libs_c)
+            chk_apply_pkg_policy(pkg_find_root(path))
             let errs = if mono_errs > 0 { diag_error_count() } else { check_module(mod_node) }
             let rendered = diag_render_all(src, path)
             if str.len(rendered) > 0 { io.eprint(rendered) }
@@ -926,11 +939,7 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
         let mono_errs = mono_module(mod_node)
         expand_comptime_for_post_mono(mod_node)
         effects_lower_module(mod_node)
-        let pkg_root_w = pkg_find_root(path)
-        var pkg_caps_w = StrVec.new()
-        var pkg_tcaps_w = StrVec.new()
-        let pkg_enforced_w = pkg_read_caps(pkg_root_w, mut pkg_caps_w, mut pkg_tcaps_w)
-        chk_set_pkg_caps(pkg_enforced_w, pkg_caps_w, pkg_tcaps_w)
+        chk_apply_pkg_policy(pkg_find_root(path))
         let errs = if mono_errs > 0 { diag_error_count() } else { check_module(mod_node) }
         let rendered = diag_render_all(src, path)
         if str.len(rendered) > 0 { io.eprint(rendered) }
@@ -1155,11 +1164,7 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
                 let imono_errs = mono_module(imod)
                 expand_comptime_for_post_mono(imod)
                 effects_lower_module(imod)
-                let pkg_root_i = pkg_find_root(ipath)
-                var pkg_caps_i = StrVec.new()
-                var pkg_tcaps_i = StrVec.new()
-                let pkg_enforced_i = pkg_read_caps(pkg_root_i, mut pkg_caps_i, mut pkg_tcaps_i)
-                chk_set_pkg_caps(pkg_enforced_i, pkg_caps_i, pkg_tcaps_i)
+                chk_apply_pkg_policy(pkg_find_root(ipath))
                 let ierrs = if imono_errs > 0 { diag_error_count() } else { check_module(imod) }
                 if ierrs > 0 {
                     io.eprint(diag_render_all(isrc, ipath))

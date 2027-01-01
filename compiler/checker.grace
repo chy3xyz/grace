@@ -4,7 +4,7 @@
 
 use std.str
 use std.bits
-use std.collections.{HashMap, HashSet, StrMap}
+use std.collections.{HashMap, HashSet, StrMap, Dict}
 use std.sync.AtomicI64
 use std.time
 use std.io
@@ -115,6 +115,18 @@ static mut g_chk_pkg_caps: StrMap = 0
 static mut g_chk_pkg_test_caps: StrMap = 0
 static mut g_chk_pkg_ffi_pol: i64 = 0
 static mut g_chk_pkg_ffi_libs: StrMap = 0
+static mut g_chk_dep_ffi_init: i64 = 0
+static mut g_chk_dep_ffi: Dict = 0       // dep alias -> "Deny" | "SandboxWasm" | "TrustedNative"
+static mut g_chk_dep_ffi_libs: Dict = 0  // dep alias -> comma-separated TrustedNative libraries
+static mut g_chk_dep_caps: Dict = 0      // dep alias -> "*" (unconstrained) or comma-separated caps
+static mut g_chk_direct_deps: StrMap = 0 // direct dependency aliases from root package.grace
+static mut g_chk_grant_vias: StrVec = 0
+static mut g_chk_grant_caps: StrVec = 0
+static mut g_chk_grant_ffi: StrVec = 0
+static mut g_chk_grant_ffi_libs: StrVec = 0
+static mut g_chk_cur_grant_ffi: str = ""
+static mut g_chk_cur_grant_libs: str = ""
+static mut g_chk_cur_grant_constrained: i64 = 0
 
 pub fn chk_set_pkg_ffi_policy(policy: i64, trusted_libs: StrVec) {
     if g_chk_pkg_caps_init == 0 {
@@ -158,11 +170,174 @@ pub fn chk_set_pkg_caps(enforced: bool, caps: StrVec, test_caps: StrVec) {
     }
 }
 
+pub fn chk_set_pkg_dep_grants(
+    aliases: StrVec, caps_csv: StrVec, ffi_tiers: StrVec, ffi_libs_csv: StrVec,
+) {
+    if g_chk_dep_ffi_init == 0 {
+        g_chk_dep_ffi = Dict.with_capacity(8)
+        g_chk_dep_ffi_libs = Dict.with_capacity(8)
+        g_chk_dep_caps = Dict.with_capacity(8)
+        g_chk_direct_deps = StrMap.with_capacity(8)
+        g_chk_grant_vias = StrVec.with_capacity(8)
+        g_chk_grant_caps = StrVec.with_capacity(8)
+        g_chk_grant_ffi = StrVec.with_capacity(8)
+        g_chk_grant_ffi_libs = StrVec.with_capacity(8)
+        g_chk_dep_ffi_init = 1
+    } else {
+        g_chk_dep_ffi.clear()
+        g_chk_dep_ffi_libs.clear()
+        g_chk_dep_caps.clear()
+        g_chk_direct_deps.clear()
+        g_chk_grant_vias.clear()
+        g_chk_grant_caps.clear()
+        g_chk_grant_ffi.clear()
+        g_chk_grant_ffi_libs.clear()
+    }
+    var i: i64 = 0
+    while i < aliases.len() {
+        let al = aliases.get(i)
+        g_chk_direct_deps.insert(al, 1)
+        g_chk_dep_ffi.set(al, ffi_tiers.get(i))
+        g_chk_dep_ffi_libs.set(al, ffi_libs_csv.get(i))
+        g_chk_dep_caps.set(al, caps_csv.get(i))
+        i += 1
+    }
+}
+
+pub fn chk_set_pkg_grants(vias: StrVec, caps_csv: StrVec, ffi_tiers: StrVec, ffi_libs_csv: StrVec) {
+    if g_chk_dep_ffi_init == 0 {
+        g_chk_dep_ffi = Dict.with_capacity(8)
+        g_chk_dep_ffi_libs = Dict.with_capacity(8)
+        g_chk_dep_caps = Dict.with_capacity(8)
+        g_chk_direct_deps = StrMap.with_capacity(8)
+        g_chk_grant_vias = StrVec.with_capacity(8)
+        g_chk_grant_caps = StrVec.with_capacity(8)
+        g_chk_grant_ffi = StrVec.with_capacity(8)
+        g_chk_grant_ffi_libs = StrVec.with_capacity(8)
+        g_chk_dep_ffi_init = 1
+    } else {
+        g_chk_grant_vias.clear()
+        g_chk_grant_caps.clear()
+        g_chk_grant_ffi.clear()
+        g_chk_grant_ffi_libs.clear()
+    }
+    var i: i64 = 0
+    while i < vias.len() {
+        g_chk_grant_vias.push(vias.get(i))
+        g_chk_grant_caps.push(caps_csv.get(i))
+        g_chk_grant_ffi.push(ffi_tiers.get(i))
+        g_chk_grant_ffi_libs.push(ffi_libs_csv.get(i))
+        i += 1
+    }
+}
+
+fn chk_dep_alias_for_module(mid: i64) -> str {
+    if g_chk_dep_ffi_init == 0 || mid < 0 || mid >= g_mod_key.len() { return "" }
+    let mk = g_mod_key.get(mid)
+    let dot = str.find(mk, ".")
+    let prefix = if dot > 0 { str.slice(mk, 0, dot) } else { mk }
+    if str.len(prefix) > 0 && (g_chk_dep_ffi.contains(prefix) || g_chk_direct_deps.contains(prefix)) {
+        return prefix
+    }
+    ""
+}
+
+/// Resolves the effective capability allowlist for a module's dependency alias.
+/// Sets `g_chk_cur_grant_*` for FFI enforcement; returns `"*"` when unconstrained.
+fn chk_resolve_grant_for_module(mid: i64) -> str {
+    g_chk_cur_grant_ffi = ""
+    g_chk_cur_grant_libs = ""
+    g_chk_cur_grant_constrained = 0
+    if mid < 0 || mid >= g_mod_key.len() { return "*" }
+    if g_mod_is_std[mid] != 0 { return "*" }
+    let mk = g_mod_key.get(mid)
+    let dot = str.find(mk, ".")
+    let al = if dot > 0 { str.slice(mk, 0, dot) } else { mk }
+    if str.len(al) == 0 || str.eq(al, "main") { return "*" }
+    if g_chk_direct_deps.contains(al) {
+        let dc = g_chk_dep_caps.get_or(al, "*")
+        g_chk_cur_grant_ffi = g_chk_dep_ffi.get_or(al, "")
+        g_chk_cur_grant_libs = g_chk_dep_ffi_libs.get_or(al, "")
+        g_chk_cur_grant_constrained = if str.eq(dc, "*") && str.len(g_chk_cur_grant_ffi) == 0 { 0 } else { 1 }
+        return dc
+    }
+    // Only aliases mentioned in a root `Grant.via` can refer to a transitive
+    // dependency; the root package's own `compiler.*` / `app.*` modules are
+    // otherwise unconstrained by dep grants.
+    var has_via_alias: i64 = 0
+    var vi: i64 = 0
+    while vi < g_chk_grant_vias.len() {
+        let v = g_chk_grant_vias.get(vi)
+        var ld: i64 = -1
+        var q2: i64 = str.len(v)
+        while q2 > 0 {
+            q2 -= 1
+            if str.byte_at(v, q2) == 46 { ld = q2; break }
+        }
+        if str.eq(if ld >= 0 { str.slice(v, ld + 1, str.len(v)) } else { v }, al) {
+            has_via_alias = 1
+            break
+        }
+        vi += 1
+    }
+    if has_via_alias == 0 { return "*" }
+    // Transitive dependency: match the longest explicit `Grant.via` whose
+    // final segment is this alias (or whose full path suffixes the module key).
+    var best: i64 = -1
+    var best_len: i64 = -1
+    var i: i64 = 0
+    while i < g_chk_grant_vias.len() {
+        let v = g_chk_grant_vias.get(i)
+        var last_dot: i64 = -1
+        var q: i64 = str.len(v)
+        while q > 0 {
+            q -= 1
+            if str.byte_at(v, q) == 46 { last_dot = q; break }
+        }
+        let last = if last_dot >= 0 { str.slice(v, last_dot + 1, str.len(v)) } else { v }
+        if str.eq(last, al) || str.ends_with(mk, str.concat(".", v)) {
+            if str.len(v) > best_len { best_len = str.len(v); best = i }
+        }
+        i += 1
+    }
+    if best < 0 {
+        // Fail closed: a transitive dependency without a root `Grant` gets no
+        // ambient capabilities and no FFI.
+        g_chk_cur_grant_ffi = "Deny"
+        g_chk_cur_grant_libs = ""
+        g_chk_cur_grant_constrained = 1
+        return ""
+    }
+    g_chk_cur_grant_ffi = g_chk_grant_ffi.get(best)
+    g_chk_cur_grant_libs = g_chk_grant_ffi_libs.get(best)
+    g_chk_cur_grant_constrained = 1
+    g_chk_grant_caps.get(best)
+}
+
+fn chk_csv_has(csv: str, needle: str) -> bool {
+    if str.len(csv) == 0 { return false }
+    if str.eq(str.trim(csv), needle) { return true }
+    let parts = str.split(csv, ",")
+    var i: i64 = 0
+    while i < parts.len() {
+        if str.eq(str.trim(parts.get(i)), needle) { return true }
+        i += 1
+    }
+    false
+}
+
 fn chk_is_builtin_host_cap(eff: str) -> bool {
     str.eq(eff, "fs.Read") || str.eq(eff, "fs.Write") ||
     str.eq(eff, "net.Listen") || str.eq(eff, "net.Http") || str.eq(eff, "net.Tcp") ||
     str.eq(eff, "Clock") || str.eq(eff, "Env") || str.eq(eff, "Process") ||
     str.eq(eff, "Db") || str.eq(eff, "IO")
+}
+
+fn chk_cap_in_csv(csv: str, eff: str) -> bool {
+    if str.eq(csv, "*") { return true }
+    if !chk_is_builtin_host_cap(eff) { return true }
+    if chk_csv_has(csv, "All") || chk_csv_has(csv, "IO") { return true }
+    chk_csv_has(csv, eff)
 }
 
 fn chk_pkg_allows_cap(eff: str, is_test: bool) -> bool {
@@ -1388,7 +1563,7 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
                 let st: i64 = g_n_start[ty]
                 let en: i64 = g_n_end[ty]
                 if tmod < 0 {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "undefined_type",
                         str.concat("unknown module `", str.concat(alias, str.concat("` in type `", str.concat(full, "`")))),
                         st, en,
@@ -1397,13 +1572,13 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
                 } else {
                     let sym = c_resolve_member_sym(mut c, tmod, last_sym)
                     if sym < 0 {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "unknown_module_item",
                             str.concat("module `", str.concat(g_mod_key.get(tmod), str.concat("` has no type `", str.concat(c_sym_str(c, last_sym), "`")))),
                             st, en, ""
                         )
                     } else if tmod != c.cur_mod && c.res_pub == 0 {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "private_item",
                             str.concat("type `", str.concat(c_sym_str(c, last_sym), str.concat("` in module `", str.concat(g_mod_key.get(tmod), "` is private")))),
                             st, en, "mark it `pub` to access from another module"
@@ -1416,7 +1591,7 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
             if c_resolve_local_sym(mut c, c.cur_mod, last_sym) < 0 &&
                 !(tmod_ty >= 0 && tmod_ty != c.cur_mod && c_resolve_local_sym(mut c, tmod_ty, last_sym) >= 0)
             {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "undefined_type",
                     str.concat("type `", str.concat(c_sym_str(c, last_sym), "` is not in scope")),
                     g_n_start[ty], g_n_end[ty],
@@ -1436,7 +1611,7 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
             let mark = c.loc_flags.len()
             let saved_tail = c.checking_tail
             c.checking_tail = 0
-            loc_push_full(mut c, 
+            loc_push_full(mut c,
                 bsym, 0, 0, 0, 0, 0,
                 chk_ty_from_type_node(mut c, base_ty),
                 chk_tname_from_type_node(mut c, base_ty),
@@ -1449,7 +1624,7 @@ fn check_type_node(mut c: ChkCtx, ty: i64) {
             c.checking_tail = saved_tail
             loc_truncate(mut c, mark)
             if pty != TY_ANY && pty != TY_BOOL {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "type_mismatch",
                     str.concat("refinement predicate must be `bool`, found `", str.concat(chk_ty_label(pty), "`")),
                     g_n_start[pred], g_n_end[pred], ""
@@ -2232,7 +2407,7 @@ fn check_active_borrows_proj(mut c: ChkCtx, proj: str, rroot_sym: i64, only_mut_
                 if !only_mut_refs || (fl & LF_MUT) != 0 {
                     let bproj = chk_pool_str(mut c, c.loc_borrow[i])
                     if borrow_list_overlaps(bproj, proj) && ref_is_live_at(mut c, i, st) {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "borrow_conflict",
                             str.concat("cannot mutate or re-borrow `", str.concat(proj, str.concat("` while reference `", str.concat(c_sym_str(c, rsym), "` is still live")))),
                             st, en,
@@ -2575,14 +2750,14 @@ fn chk_setup_cur_fn_ret_prov(mut c: ChkCtx, f: i64) {
                     }
                     let idx = loc_find_sym(mut c, tsym)
                     if idx < 0 || (c.loc_flags[idx] & LF_PARAM) == 0 {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "invalid_provenance",
                             str.concat("provenance `of(", str.concat(raw, ")` does not match any parameter of this function")),
                             g_n_start[rty], g_n_end[rty],
                             "list borrowing parameter names (e.g. `of(self)` or `of(a, b)`) or `of(static)`"
                         )
                     } else if (c.loc_flags[idx] & LF_TAKE_PARAM) != 0 {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "invalid_provenance",
                             str.concat("cannot return borrow `of(", str.concat(raw, ")` from consuming `take` parameter")),
                             g_n_start[rty], g_n_end[rty],
@@ -2774,21 +2949,21 @@ fn check_take_source(mut c: ChkCtx, aval: i64, st: i64, en: i64) {
             let fl: i64 = c.loc_flags[idx]
             let is_nc = chk_is_noncopy_type(c.loc_ty[idx], c.loc_tname[idx], c.loc_tnode[idx], c.loc_tup[idx])
             if (fl & LF_REF) != 0 {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "cannot_move_borrowed",
                     str.concat("cannot move out of borrowed reference `", str.concat(c_sym_str(c, nsym), "`")),
                     st, en,
                     "pass an owned value or clone explicitly"
                 )
             } else if is_nc && (fl & LF_PARAM) != 0 && (fl & LF_TAKE_PARAM) == 0 {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "cannot_move_borrowed",
                     str.concat("cannot move out of borrowed parameter `", str.concat(c_sym_str(c, nsym), "`")),
                     st, en,
                     "declare the parameter with `take` to transfer ownership"
                 )
             } else if is_nc && (fl & LF_BORROWED) != 0 {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "cannot_move_borrowed",
                     str.concat("cannot move out of borrowed alias `", str.concat(c_sym_str(c, nsym), "`")),
                     st, en,
@@ -2805,7 +2980,7 @@ fn check_take_source(mut c: ChkCtx, aval: i64, st: i64, en: i64) {
             if idx >= 0 {
                 let fl: i64 = c.loc_flags[idx]
                 if ((fl & LF_PARAM) != 0 && (fl & LF_TAKE_PARAM) == 0) || (fl & LF_REF) != 0 || (fl & LF_BORROWED) != 0 {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "cannot_move_borrowed",
                         str.concat("cannot move field out of borrowed value `", str.concat(c_sym_str(c, rsym), "`")),
                         st, en,
@@ -2843,7 +3018,7 @@ fn chk_check_single_ret_origin(mut c: ChkCtx, orig: i64, rv: i64, st: i64, en: i
     }
     if orig == PROV_STATIC_OWN {
         if c.cur_fn_ret_is_ref != 0 || c.cur_fn_ret_allows_static != 0 { return true }
-        c_diag_error(mut c, 
+        c_diag_error(mut c,
             "borrowed_value_escape",
             "cannot return `static` owned value by value",
             st, en,
@@ -2853,7 +3028,7 @@ fn chk_check_single_ret_origin(mut c: ChkCtx, orig: i64, rv: i64, st: i64, en: i
     }
     if orig == PROV_TEMP {
         if c.cur_fn_ret_is_ref != 0 || c.cur_fn_ret_has_prov != 0 {
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "dangling_ref_escape",
                 "cannot return reference borrowing a temporary value",
                 st, en,
@@ -2864,7 +3039,7 @@ fn chk_check_single_ret_origin(mut c: ChkCtx, orig: i64, rv: i64, st: i64, en: i
         return true
     }
     if orig == PROV_ESCAPED_LOC {
-        c_diag_error(mut c, 
+        c_diag_error(mut c,
             "dangling_ref_escape",
             str.concat("cannot return value borrowing local `", str.concat(chk_origin_label(mut c, orig), "`")),
             st, en,
@@ -2882,7 +3057,7 @@ fn chk_check_single_ret_origin(mut c: ChkCtx, orig: i64, rv: i64, st: i64, en: i
         let nm = c_sym_str(c, c.loc_sym[slot])
         let is_borrow_param = (fl & LF_PARAM) != 0 && (fl & LF_TAKE_PARAM) == 0
         if !is_borrow_param {
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "dangling_ref_escape",
                 str.concat("cannot return reference or borrowed value pointing to local `", str.concat(nm, "`")),
                 st, en,
@@ -2893,7 +3068,7 @@ fn chk_check_single_ret_origin(mut c: ChkCtx, orig: i64, rv: i64, st: i64, en: i
         // Origin is a borrowing parameter (`PM_READ` / `PM_MUT` / `ref`)
         if prov_has(mut c, c.cur_fn_ret_prov, orig) { return true }
         if c.cur_fn_ret_is_ref != 0 || c.cur_fn_ret_has_prov != 0 {
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "provenance_mismatch",
                 str.concat("cannot return borrow of parameter `", str.concat(nm, "` not listed in return provenance `of(...)`")),
                 st, en,
@@ -2901,7 +3076,7 @@ fn chk_check_single_ret_origin(mut c: ChkCtx, orig: i64, rv: i64, st: i64, en: i
             )
             return false
         }
-        c_diag_error(mut c, 
+        c_diag_error(mut c,
             "borrowed_value_escape",
             str.concat("cannot return borrowed parameter `", str.concat(nm, "` as an owned value")),
             st, en,
@@ -2919,7 +3094,7 @@ fn check_return_ownership_and_escape(mut c: ChkCtx, rv: i64, rty: i64, rtn: i64,
     if c.cur_arena_depth > 0 {
         if rarena > 0 || chk_is_arena_alloc_type(rty, rtn, rtnode, rtup) || chk_is_arena_alloc_type(c.cur_fn_ret_ty, 0, c.cur_fn_ret_tnode, c.cur_fn_ret_tup) {
             if !chk_is_droppable_type(rty, rtn, rtnode) && !chk_is_droppable_type(c.cur_fn_ret_ty, 0, c.cur_fn_ret_tnode) {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "arena_escape",
                     "cannot return arena-allocated value out of `with Arena.new()` scope",
                     st, en,
@@ -2938,7 +3113,7 @@ fn check_return_ownership_and_escape(mut c: ChkCtx, rv: i64, rty: i64, rtn: i64,
             let rs = root_place_sym(rv)
             let ridx = if rs > 0 { loc_find_sym(mut c, rs) } else { -1 }
             if ridx >= 0 && (c.loc_flags[ridx] & LF_MUT) == 0 {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "cannot_mutate_ref",
                     str.concat("cannot return immutable binding `", str.concat(c_sym_str(c, rs), "` as `ref mut`")),
                     st, en,
@@ -3957,14 +4132,14 @@ fn check_place_mutable(mut c: ChkCtx, e: i64, st: i64, en: i64) {
         if (fl & LF_MUT) == 0 {
             let rname = c_sym_str(c, rsym)
             if (fl & LF_REF) != 0 {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "cannot_mutate_ref",
                     str.concat("cannot mutate through immutable reference `", str.concat(rname, "`")),
                     st, en,
                     "bind a mutable reference (`var &r = mut place`) or clone explicitly"
                 )
             } else {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "cannot_mutate_immutable",
                     str.concat("cannot mutate immutable binding `", str.concat(rname, "` (declared with `let` or read-borrow parameter)")),
                     st, en,
@@ -3978,7 +4153,7 @@ fn check_place_mutable(mut c: ChkCtx, e: i64, st: i64, en: i64) {
     if gsym >= 0 {
         let gm = g_global_mut.get_or((c.res_mod << 32) | (c.res_sym & 0xFFFFFFFF), 0)
         if gm == 1 {
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "cannot_mutate_immutable",
                 str.concat("cannot mutate immutable global `", str.concat(c_sym_str(c, rsym), "`")),
                 st, en,
@@ -5442,7 +5617,7 @@ fn check_call_preconds(mut c: ChkCtx, fn_node: i64, call_e: i64, recv: i64, call
                 c.out_proved_preconds += 1
             } else if res == REQ_VIOLATED {
                 c.out_req_unproved.push(fn_node)
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "precondition_violated",
                     str.concat("call to `", str.concat(callee_label, "` violates `requires` precondition")),
                     g_n_start[call_e], g_n_end[call_e],
@@ -5491,7 +5666,7 @@ fn chk_check_int_lit_range_ity(mut c: ChkCtx, ity: i64, val_e: i64, err_st: i64,
             let vlbl = if raw >= 0 { str.from_i64(raw) } else { "integer" }
             let st: i64 = if g_n_start[val_e] > 0 || g_n_end[val_e] > 0 { g_n_start[val_e] } else { err_st }
             let en: i64 = if g_n_start[val_e] > 0 || g_n_end[val_e] > 0 { g_n_end[val_e] } else { err_en }
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "int_literal_overflow",
                 str.concat("integer literal `", str.concat(vlbl, str.concat("` is out of range for `", str.concat(chk_ity_label(ity), "`")))),
                 st, en,
@@ -5515,7 +5690,7 @@ fn chk_check_int_lit_range_ity(mut c: ChkCtx, ity: i64, val_e: i64, err_st: i64,
                 let vlbl = if mag > 0 { str.concat("-", str.from_i64(mag)) } else { "negative integer" }
                 let st: i64 = if g_n_start[val_e] > 0 || g_n_end[val_e] > 0 { g_n_start[val_e] } else { err_st }
                 let en: i64 = if g_n_start[val_e] > 0 || g_n_end[val_e] > 0 { g_n_end[val_e] } else { err_en }
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "int_literal_overflow",
                     str.concat("integer literal `", str.concat(vlbl, str.concat("` is out of range for `", str.concat(chk_ity_label(ity), "`")))),
                     st, en,
@@ -5581,7 +5756,7 @@ fn chk_check_refinement(mut c: ChkCtx, rty: i64, val_e: i64, site_node: i64, ctx
     } else if res == REQ_VIOLATED {
         c.out_refine_unproved.push(rty)
         if site_node >= 0 { c.out_refine_unproved.push(site_node) }
-        c_diag_error(mut c, 
+        c_diag_error(mut c,
             "refinement_violated",
             str.concat(ctx_prefix, "value violates refinement type predicate"),
             g_n_start[val_e], g_n_end[val_e],
@@ -5637,7 +5812,7 @@ fn chk_fmt_ctx(kind: i64, s0: i64, s1: i64) -> str {
     "type mismatch: "
 }
 
-fn chk_check_value_lazy(mut c: ChkCtx, 
+fn chk_check_value_lazy(mut c: ChkCtx,
     exp_ty: i64, exp_tnode: i64, exp_tup: i64, exp_ity: i64, exp_ty_node: i64,
     act_ty: i64, act_tnode: i64, act_tup: i64, act_ity: i64, val_e: i64,
     site_node: i64, ctx_kind: i64, ctx_s0: i64, ctx_s1: i64, err_st: i64, err_en: i64
@@ -5665,7 +5840,7 @@ fn chk_check_value_lazy(mut c: ChkCtx,
     if exp_ty != TY_ANY && act_ty != TY_ANY {
         if exp_ty != act_ty {
             let pfx = chk_fmt_ctx(ctx_kind, ctx_s0, ctx_s1)
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "type_mismatch",
                 str.concat(pfx, str.concat("expected `", str.concat(chk_type_label_full(mut c, exp_ty, exp_tnode, exp_tup), str.concat("`, found `", str.concat(chk_type_label_full(mut c, act_ty, act_tnode, act_tup), "`"))))),
                 err_st, err_en, ""
@@ -5674,7 +5849,7 @@ fn chk_check_value_lazy(mut c: ChkCtx,
         }
         if exp_ty == TY_INT && exp_ity != ITY_NONE && act_ity != ITY_NONE && exp_ity != act_ity {
             let pfx = chk_fmt_ctx(ctx_kind, ctx_s0, ctx_s1)
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "type_mismatch",
                 str.concat(pfx, str.concat("expected `", str.concat(chk_ity_label(exp_ity), str.concat("`, found `", str.concat(chk_ity_label(act_ity), "`"))))),
                 err_st, err_en,
@@ -5685,7 +5860,7 @@ fn chk_check_value_lazy(mut c: ChkCtx,
         if exp_ty == TY_NAMED {
             if exp_tnode != TNODE_NONE && act_tnode != TNODE_NONE && !chk_tnodes_same(exp_tnode, act_tnode) {
                 let pfx = chk_fmt_ctx(ctx_kind, ctx_s0, ctx_s1)
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "type_mismatch",
                     str.concat(pfx, str.concat("expected `", str.concat(chk_type_label_full(mut c, exp_ty, exp_tnode, exp_tup), str.concat("`, found `", str.concat(chk_type_label_full(mut c, act_ty, act_tnode, act_tup), "`"))))),
                     err_st, err_en, ""
@@ -5694,7 +5869,7 @@ fn chk_check_value_lazy(mut c: ChkCtx,
             }
             if exp_tup > 0 && act_tup > 0 && !chk_tup_compat(mut c, exp_tup, act_tup) {
                 let pfx = chk_fmt_ctx(ctx_kind, ctx_s0, ctx_s1)
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "type_mismatch",
                     str.concat(pfx, str.concat("expected `", str.concat(chk_tup_label(mut c, exp_tup), str.concat("`, found `", str.concat(chk_tup_label(mut c, act_tup), "`"))))),
                     err_st, err_en, ""
@@ -5716,7 +5891,7 @@ fn chk_check_value_lazy(mut c: ChkCtx,
     }
 }
 
-fn chk_check_value_against_type(mut c: ChkCtx, 
+fn chk_check_value_against_type(mut c: ChkCtx,
     exp_ty: i64, exp_tnode: i64, exp_tup: i64, exp_ity: i64, exp_ty_node: i64,
     act_ty: i64, act_tnode: i64, act_tup: i64, act_ity: i64, val_e: i64,
     site_node: i64, msg_prefix: str, err_st: i64, err_en: i64
@@ -5728,7 +5903,7 @@ fn chk_check_value_against_type(mut c: ChkCtx,
     }
     if exp_ty != TY_ANY && act_ty != TY_ANY {
         if exp_ty != act_ty {
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "type_mismatch",
                 str.concat(msg_prefix, str.concat("expected `", str.concat(chk_type_label_full(mut c, exp_ty, exp_tnode, exp_tup), str.concat("`, found `", str.concat(chk_type_label_full(mut c, act_ty, act_tnode, act_tup), "`"))))),
                 err_st, err_en, ""
@@ -5736,7 +5911,7 @@ fn chk_check_value_against_type(mut c: ChkCtx,
             return
         }
         if exp_ty == TY_INT && exp_ity != ITY_NONE && act_ity != ITY_NONE && exp_ity != act_ity {
-            c_diag_error(mut c, 
+            c_diag_error(mut c,
                 "type_mismatch",
                 str.concat(msg_prefix, str.concat("expected `", str.concat(chk_ity_label(exp_ity), str.concat("`, found `", str.concat(chk_ity_label(act_ity), "`"))))),
                 err_st, err_en,
@@ -5746,7 +5921,7 @@ fn chk_check_value_against_type(mut c: ChkCtx,
         }
         if exp_ty == TY_NAMED {
             if exp_tnode != TNODE_NONE && act_tnode != TNODE_NONE && !chk_tnodes_same(exp_tnode, act_tnode) {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "type_mismatch",
                     str.concat(msg_prefix, str.concat("expected `", str.concat(chk_type_label_full(mut c, exp_ty, exp_tnode, exp_tup), str.concat("`, found `", str.concat(chk_type_label_full(mut c, act_ty, act_tnode, act_tup), "`"))))),
                     err_st, err_en, ""
@@ -5754,7 +5929,7 @@ fn chk_check_value_against_type(mut c: ChkCtx,
                 return
             }
             if exp_tup > 0 && act_tup > 0 && !chk_tup_compat(mut c, exp_tup, act_tup) {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "type_mismatch",
                     str.concat(msg_prefix, str.concat("expected `", str.concat(chk_tup_label(mut c, exp_tup), str.concat("`, found `", str.concat(chk_tup_label(mut c, act_tup), "`"))))),
                     err_st, err_en, ""
@@ -5780,7 +5955,7 @@ fn chk_check_variant_call(mut c: ChkCtx, en_node: i64, vnode: i64, call_e: i64, 
     let expected: i64 = g_n_i0[vnode]
     let nargs = ast_clen(call_e)
     if nargs != expected {
-        c_diag_error(mut c, 
+        c_diag_error(mut c,
             "arity_mismatch",
             str.concat("enum variant `", str.concat(label, str.concat("` expects ", str.concat(str.from_i64(expected), str.concat(" argument(s), got ", str.from_i64(nargs)))))),
             g_n_start[call_e], g_n_end[call_e], ""
@@ -5804,7 +5979,7 @@ fn chk_check_variant_call(mut c: ChkCtx, en_node: i64, vnode: i64, call_e: i64, 
         if i < nf {
             let fnode = ast_child(vnode, i)
             let fty: i64 = g_n_i0[fnode]
-            chk_check_value_against_type(mut c, 
+            chk_check_value_against_type(mut c,
                 chk_ty_from_type_node(mut c, fty), chk_tnode_from_type_node(mut c, fty),
                 chk_tup_from_type_node(mut c, fty), chk_ity_from_type_node(mut c, fty), fty,
                 aty, atnode, atup, aity, aval, arg,
@@ -5953,7 +6128,7 @@ fn chk_check_enum_exhaustiveness(mut c: ChkCtx, match_e: i64, en_node: i64) {
         vi += 1
     }
     if missing > 0 {
-        c_diag_error(mut c, 
+        c_diag_error(mut c,
             "non_exhaustive_match",
             str.concat("non-exhaustive `match` on enum `", str.concat(ename, str.concat("`: missing variant(s) ", sb.finish()))),
             g_n_start[match_e], g_n_end[match_e],
@@ -5976,7 +6151,7 @@ fn chk_check_fn_ensures(mut c: ChkCtx, rv: i64, st: i64, en: i64) {
             let res = chk_eval_pred_with_bind(mut c, g_n_i0[ch], CS_RESULT, c.cur_fn_ret_ity, rv)
             if res == REQ_VIOLATED {
                 c.out_ens_unproved.push(c.cur_fn_node)
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "postcondition_violated",
                     str.concat("return value in `", str.concat(c_sym_str(c, g_n_sym0[c.cur_fn_node]), "` violates `ensures` postcondition")),
                     st, en,
@@ -6197,7 +6372,7 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
         let decl_ity = chk_ity_from_type_node(mut c, ty_node)
         let decl_refine = chk_refine_from_type_node(mut c, ty_node)
         if ty_node >= 0 {
-            chk_check_value_against_type(mut c, 
+            chk_check_value_against_type(mut c,
                 decl_ty, decl_tnode, decl_tup, decl_ity, ty_node,
                 init_ty, init_tnode, init_tup, init_ity, init_e, st_id,
                 "type mismatch: ", g_n_start[st_id], g_n_end[st_id]
@@ -6474,7 +6649,7 @@ fn check_view_node(mut c: ChkCtx, vn: i64, is_html: bool) {
         if is_html && total > nattr {
             let tag = ast_str0(vn)
             if is_void_html_tag(tag) {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "void_html_children",
                     str.concat("HTML void element `<", str.concat(tag, ">` cannot have child nodes")),
                     g_n_start[vn], g_n_end[vn],
@@ -6531,11 +6706,17 @@ fn check_view_node(mut c: ChkCtx, vn: i64, is_html: bool) {
 fn check_effect_requirement(mut c: ChkCtx, eff_sym: i64, who: str, st: i64, en: i64) {
     if has_with_effect(c, eff_sym) { return }
     if c.cur_fn_is_main_or_test != 0 {
-        if g_chk_pkg_caps_enforced != 0 && c.cur_mod == 0 {
+        if c.cur_mod >= 0 && (c.cur_mod == 0 || g_mod_is_std[c.cur_mod] == 0) {
             let eff = c_sym_str(c, eff_sym)
             let is_test = c.cur_fn_is_main_or_test == 2
-            if !chk_pkg_allows_cap(eff, is_test) {
-                let sec = if is_test { "`caps` or `test_caps`" } else { "`caps`" }
+            let root_ok = if g_chk_pkg_caps_enforced != 0 { chk_pkg_allows_cap(eff, is_test) } else { true }
+            let dep_csv = chk_resolve_grant_for_module(c.cur_mod)
+            let dep_ok = chk_cap_in_csv(dep_csv, eff)
+            if !root_ok || (g_chk_cur_grant_constrained != 0 && !dep_ok) {
+                let is_dep = c.cur_mod != 0
+                let sec = if is_dep {
+                    "`Dep.caps` / `Grant { via: [...] }`"
+                } else if is_test { "`caps` or `test_caps`" } else { "`caps`" }
                 c_diag_error(mut c,
                     "undeclared_capability",
                     str.concat("package.grace does not grant capability `", str.concat(eff, str.concat("` required by `", str.concat(who, "`")))),
@@ -6548,7 +6729,7 @@ fn check_effect_requirement(mut c: ChkCtx, eff_sym: i64, who: str, st: i64, en: 
     }
     if !has_effect_in_scope(mut c, eff_sym) {
         let eff = c_sym_str(c, eff_sym)
-        c_diag_error(mut c, 
+        c_diag_error(mut c,
             "unhandled_effect",
             str.concat("calling `", str.concat(who, str.concat("` requires effect `", str.concat(eff, "`, which is not in scope")))),
             st, en,
@@ -6589,7 +6770,7 @@ fn check_expr(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let rs = root_place_sym(e)
                 let ridx = if rs > 0 { loc_find_sym(mut c, rs) } else { -1 }
                 if ridx >= 0 && (c.loc_flags[ridx] & LF_MUT) == 0 {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "cannot_mutate_ref",
                         str.concat("cannot return immutable binding `", str.concat(c_sym_str(c, rs), "` as `ref mut`")),
                         g_n_start[e], g_n_end[e],
@@ -6732,7 +6913,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         if (nfl & SYMF_MOD_OWNED_RT) != 0 {
             hint = "import it from its `std.*` module with `use`"
         }
-        c_diag_error(mut c, 
+        c_diag_error(mut c,
             "undefined_name",
             str.concat("undefined identifier `", str.concat(c_sym_str(c, nsym), "`")),
             g_n_start[e], g_n_end[e],
@@ -7075,7 +7256,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             let is_drop_val = chk_is_droppable_type(vt, vtn, vtnode) ||
                                 (bad_o <= PROV_SLOT_MAX && chk_is_droppable_type(c.loc_ty[bad_o - 1], c.loc_tname[bad_o - 1], c.loc_tnode[bad_o - 1]))
                             if is_local_o || (target >= 0 && g_n_kind[target] == NK_PATH) || is_drop_val || vt != TY_STR {
-                                c_diag_error(mut c, 
+                                c_diag_error(mut c,
                                     "borrowed_value_escape",
                                     str.concat("cannot store borrowed value `", str.concat(chk_origin_label(mut c, bad_o), str.concat("` into `mut` parameter `", str.concat(c_sym_str(c, trs), "`")))),
                                     g_n_start[e], g_n_end[e],
@@ -7086,7 +7267,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     } else if val_is_nc && val >= 0 && g_n_kind[val] == NK_PATH {
                         let vidx = loc_find_sym(mut c, g_n_sym0[val])
                         if vidx >= 0 && (c.loc_flags[vidx] & LF_OWNED_VAL) != 0 && chk_is_droppable_type(c.loc_ty[vidx], c.loc_tname[vidx], c.loc_tnode[vidx]) {
-                            c_diag_error(mut c, 
+                            c_diag_error(mut c,
                                 "borrowed_value_escape",
                                 str.concat("cannot store local owned value `", str.concat(c_sym_str(c, g_n_sym0[val]), str.concat("` into `mut` parameter `", str.concat(c_sym_str(c, trs), "` without `take`")))),
                                 g_n_start[e], g_n_end[e],
@@ -7098,7 +7279,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     // Assigning into a local `var`: check inner-block borrow escape & propagate provenance!
                     let bad_inner = chk_prov_has_local_at_or_above(mut c, vprov, c.loc_blk_depth[tidx] + 1)
                     if bad_inner > 0 {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "dangling_ref_escape",
                             str.concat("cannot store value borrowing inner local `", str.concat(chk_origin_label(mut c, bad_inner), str.concat("` into outer variable `", str.concat(c_sym_str(c, trs), "`")))),
                             g_n_start[e], g_n_end[e],
@@ -7156,7 +7337,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             )
                         }
                     }
-                    chk_check_value_lazy(mut c, 
+                    chk_check_value_lazy(mut c,
                         tt, c.loc_tnode[idx], c.loc_tup[idx], c.loc_ity[idx], tref,
                         vt, vtnode, vtup, vity, val, e,
                         CHK_CTX_ASSIGN, vsym, 0,
@@ -7221,7 +7402,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     } else if aop == AOP_ASSIGN {
                         let is_zero_handle = gty == TY_NAMED && g_n_kind[val] == NK_LIT_INT && g_n_i0[val] == 0
                         if !is_zero_handle {
-                            chk_check_value_lazy(mut c, 
+                            chk_check_value_lazy(mut c,
                                 gty, g_global_tnode.get_or(gk, 0), g_global_tup.get_or(gk, 0),
                                 g_global_ity.get_or(gk, 0), g_n_i0[gsym],
                                 vt, vtnode, vtup, vity, val, e,
@@ -7256,7 +7437,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c_diag_error(mut c, "type_mismatch", "string addition requires two string operands", g_n_start[e], g_n_end[e], "")
             }
             if target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS && aop == AOP_ASSIGN {
-                chk_check_value_lazy(mut c, 
+                chk_check_value_lazy(mut c,
                     tt, ttnode, ttup, tity, tfty,
                     vt, vtnode, vtup, vity, val, e,
                     CHK_CTX_FIELD_ASSIGN, g_n_sym0[target], 0,
@@ -7327,7 +7508,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         "define a `ctl fn` operation in an `effect` and handle it with `handle { ... } with Eff { ctl fn op(...) { ... resume(val) } }`"
                     )
                 } else {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "undefined_function",
                         str.concat("undefined function `", str.concat(c_sym_str(c, csym), "`")),
                         g_n_start[e], g_n_end[e],
@@ -7362,7 +7543,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let is_var = (g_n_i0[fn_node] & FN_VARIADIC) != 0
             if (is_var && nargs < expected_params) || (!is_var && nargs != expected_params) {
                 let quant = if is_var { "at least " } else { "" }
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "arity_mismatch",
                     str.concat("function `", str.concat(c_sym_str(c, csym), str.concat("` expects ", str.concat(quant, str.concat(str.from_i64(expected_params), str.concat(" argument(s), got ", str.from_i64(nargs))))))),
                     g_n_start[e], g_n_end[e], ""
@@ -7449,7 +7630,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let pty_c = chk_ty_from_type_node(mut c, param_ty_node)
                 let p_may_alias = g_chk_has_alias != 0 && ptk == NK_TY_PATH && (sym_flags(g_n_sym1[param_ty_node]) & SYMF_PRIM_ANY) == 0
                 if !(!p_may_alias && ptk == NK_TY_PATH && pty_c == aty && pty_c != TY_NAMED && (pty_c != TY_INT || chk_ity_from_sym(g_n_sym1[param_ty_node]) == ITY_NONE)) {
-                    chk_check_value_lazy(mut c, 
+                    chk_check_value_lazy(mut c,
                         pty_c,
                         chk_tnode_from_type_node(mut c, param_ty_node),
                         chk_tup_from_type_node(mut c, param_ty_node),
@@ -7473,7 +7654,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     while j < mlen {
                         let prev_psym = c.call_mproj_stk[j]
                         if prev_psym == psym || places_overlap(c_sym_str(c, prev_psym), proj) {
-                            c_diag_error(mut c, 
+                            c_diag_error(mut c,
                                 "conflicting_mut_borrow",
                                 str.concat("cannot mutably borrow `", str.concat(proj, "` more than once at a time")),
                                 g_n_start[aval], g_n_end[aval],
@@ -7509,7 +7690,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 )
             }
             if discarded && (fflags & FN_MUST) != 0 {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "unused_must",
                     str.concat("unused `must` return value from `", str.concat(c_sym_str(c, csym), "`")),
                     g_n_start[e], g_n_end[e],
@@ -7597,7 +7778,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if sfn >= 0 {
                 let sname = c_sym_str(c, g_n_sym0[sfn])
                 if (g_n_i0[sfn] & FN_SERVER) == 0 {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "not_server_fn",
                         str.concat("function `", str.concat(sname, "` is not a `@server` function and cannot be called via `.rpc(...)`")),
                         g_n_start[e], g_n_end[e],
@@ -7614,7 +7795,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let ret_ty = chk_ty_from_type_node(mut c, g_n_i1[sfn])
                 let allow_no_cb = msym == SYM_RPC && g_n_i1[sfn] < 0
                 if nargs != expected_params + 1 && !(allow_no_cb && nargs == expected_params) {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "arity_mismatch",
                         str.concat("RPC call `", str.concat(sname, str.concat(".", str.concat(c_sym_str(c, msym), str.concat("` expects ", str.concat(str.from_i64(expected_params), str.concat(" argument(s) plus a callback closure, got ", str.from_i64(nargs)))))))),
                         g_n_start[e], g_n_end[e], ""
@@ -7638,7 +7819,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         }
                         let aty = check_expr(mut c, aval, false)
                         if pty != TY_ANY && aty != TY_ANY && pty != aty {
-                            c_diag_error(mut c, 
+                            c_diag_error(mut c,
                                 "type_mismatch",
                                 str.concat("RPC argument type mismatch for `", str.concat(sname, str.concat("`: expected `", str.concat(chk_ty_label(pty), str.concat("`, found `", str.concat(chk_ty_label(aty), "`")))))),
                                 g_n_start[aval], g_n_end[aval], ""
@@ -7742,7 +7923,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     return TY_NAMED
                 }
                 if chk_impl_method_by_tnode(en + 1, msym) < 0 {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "unknown_variant",
                         str.concat("enum `", str.concat(c_sym_str(c, recv_sym), str.concat("` has no variant `", str.concat(c_sym_str(c, msym), "`")))),
                         g_n_start[e], g_n_end[e], ""
@@ -7771,7 +7952,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             return TY_NAMED
                         }
                         if chk_impl_method_by_tnode(mem + 1, msym) < 0 {
-                            c_diag_error(mut c, 
+                            c_diag_error(mut c,
                                 "unknown_variant",
                                 str.concat("enum `", str.concat(c_sym_str(c, g_n_sym0[mem]), str.concat("` has no variant `", str.concat(c_sym_str(c, msym), "`")))),
                                 g_n_start[e], g_n_end[e], ""
@@ -7796,13 +7977,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 is_mod_call = true
                 let sym = c_resolve_member_sym(mut c, tmod, msym)
                 if sym < 0 {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "unknown_module_item",
                         str.concat("module `", str.concat(g_mod_key.get(tmod), str.concat("` has no item `", str.concat(c_sym_str(c, msym), "`")))),
                         g_n_start[e], g_n_end[e], ""
                     )
                 } else if tmod != c.cur_mod && c.res_pub == 0 {
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "private_item",
                         str.concat("item `", str.concat(c_sym_str(c, msym), str.concat("` in module `", str.concat(g_mod_key.get(tmod), "` is private")))),
                         g_n_start[e], g_n_end[e], "mark it `pub` to access from another module"
@@ -7930,7 +8111,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             ((mfl & SYMF_MUTATING_MTH) != 0 || is_user_mut_self)
         {
             if r_is_ref != 0 && r_is_mut == 0 {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "cannot_mutate_ref",
                     str.concat("cannot call mutating method `", str.concat(c_sym_str(c, msym), "` on immutable reference")),
                     g_n_start[recv], g_n_end[recv],
@@ -7990,7 +8171,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if (is_var && nargs < expected_params) || (!is_var && nargs != expected_params) {
                 let lbl = if recv_is_path { str.concat(c_sym_str(c, recv_sym), str.concat(".", c_sym_str(c, msym))) } else { c_sym_str(c, msym) }
                 let quant = if is_var { "at least " } else { "" }
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "arity_mismatch",
                     str.concat("function `", str.concat(lbl, str.concat("` expects ", str.concat(quant, str.concat(str.from_i64(expected_params), str.concat(" argument(s), got ", str.from_i64(nargs))))))),
                     g_n_start[e], g_n_end[e], ""
@@ -8110,7 +8291,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             if od >= 0 && (g_n_kind[od] == NK_STRUCT || g_n_kind[od] == NK_ENUM) { c.cur_owner_tnode = od + 1 }
                         }
                     }
-                    chk_check_value_lazy(mut c, 
+                    chk_check_value_lazy(mut c,
                         pty_m,
                         chk_tnode_from_type_node(mut c, param_ty_node),
                         chk_tup_from_type_node(mut c, param_ty_node),
@@ -8185,7 +8366,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             } else {
                                 let bad_inner = chk_prov_has_local_at_or_above(mut c, aorig, c.loc_blk_depth[rli] + 1)
                                 if bad_inner > 0 {
-                                    c_diag_error(mut c, 
+                                    c_diag_error(mut c,
                                         "dangling_ref_escape",
                                         str.concat("cannot push value borrowing inner local `", str.concat(chk_origin_label(mut c, bad_inner), "` into outer `Vec`")),
                                         g_n_start[aval], g_n_end[aval],
@@ -8552,13 +8733,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if tmod >= 0 {
                     let sym = c_resolve_member_sym(mut c, tmod, fsym)
                     if sym < 0 {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "unknown_module_item",
                             str.concat("module `", str.concat(g_mod_key.get(tmod), str.concat("` has no item `", str.concat(c_sym_str(c, fsym), "`")))),
                             g_n_start[e], g_n_end[e], ""
                         )
                     } else if tmod != c.cur_mod && c.res_pub == 0 {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "private_item",
                             str.concat("item `", str.concat(c_sym_str(c, fsym), str.concat("` in module `", str.concat(g_mod_key.get(tmod), "` is private")))),
                             g_n_start[e], g_n_end[e], "mark it `pub` to access from another module"
@@ -8591,7 +8772,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     let vnode = chk_find_enum_variant(en, fsym)
                     if vnode >= 0 {
                         if g_n_i0[vnode] > 0 {
-                            c_diag_error(mut c, 
+                            c_diag_error(mut c,
                                 "arity_mismatch",
                                 str.concat("enum variant `", str.concat(c_sym_str(c, bsym), str.concat(".", str.concat(c_sym_str(c, fsym), str.concat("` expects ", str.concat(str.from_i64(g_n_i0[vnode]), " argument(s), got 0")))))),
                                 g_n_start[e], g_n_end[e], ""
@@ -8603,7 +8784,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         c.last_ity = 0
                         return TY_NAMED
                     }
-                    c_diag_error(mut c, 
+                    c_diag_error(mut c,
                         "unknown_variant",
                         str.concat("enum `", str.concat(c_sym_str(c, bsym), str.concat("` has no variant `", str.concat(c_sym_str(c, fsym), "`")))),
                         g_n_start[e], g_n_end[e], ""
@@ -8626,7 +8807,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         let vnode = chk_find_enum_variant(en, fsym)
                         if vnode >= 0 {
                             if g_n_i0[vnode] > 0 {
-                                c_diag_error(mut c, 
+                                c_diag_error(mut c,
                                     "arity_mismatch",
                                     str.concat("enum variant `", str.concat(c_sym_str(c, g_n_sym0[en]), str.concat(".", str.concat(c_sym_str(c, fsym), str.concat("` expects ", str.concat(str.from_i64(g_n_i0[vnode]), " argument(s), got 0")))))),
                                     g_n_start[e], g_n_end[e], ""
@@ -9005,7 +9186,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             return else_ty
         }
         if !discarded && else_e >= 0 && !then_exits && !else_exits {
-            chk_check_value_against_type(mut c, 
+            chk_check_value_against_type(mut c,
                 then_ty, then_tnode, then_tup, then_ity, -1,
                 else_ty, else_tnode, else_tup, else_ity, -1,
                 e, "`if`/`else` branch type mismatch: ", g_n_start[else_e], g_n_end[else_e]
@@ -9040,7 +9221,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let ris_mut = c.last_is_mut
             check_return_ownership_and_escape(mut c, rv, rty, rtn, rtnode, rtup, rprov, rarena, ris_mut, g_n_start[e], g_n_end[e])
             let pass_ty_node: i64 = if c.cur_fn_ret_refine >= 0 { -1 } else { c.cur_fn_ret_ty_node }
-            chk_check_value_against_type(mut c, 
+            chk_check_value_against_type(mut c,
                 c.cur_fn_ret_ty, c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, pass_ty_node,
                 rty, rtnode, rtup, rity, rv, e,
                 "return type mismatch: ", g_n_start[e], g_n_end[e]
@@ -9371,7 +9552,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     if mism {
                         res_mixed = true
                         if !discarded {
-                            chk_check_value_against_type(mut c, 
+                            chk_check_value_against_type(mut c,
                                 res_ty, res_tnode, res_tup, ITY_NONE, -1,
                                 aty, atnode, atup, ITY_NONE, -1,
                                 arm, "`match` arm type mismatch: ", g_n_start[abody], g_n_end[abody]
@@ -9499,7 +9680,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         si += 1
                     }
                     if dup {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "duplicate_field",
                             str.concat("duplicate field `", str.concat(c_sym_str(c, fsym), str.concat("` in struct literal `", str.concat(c_sym_str(c, ssym), "`")))),
                             g_n_start[ch], g_n_end[ch], ""
@@ -9509,7 +9690,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     }
                     let fnode = chk_find_struct_field(snode, fsym)
                     if fnode < 0 {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "unknown_field",
                             str.concat("struct `", str.concat(c_sym_str(c, ssym), str.concat("` has no field `", str.concat(c_sym_str(c, fsym), "`")))),
                             g_n_start[ch], g_n_end[ch], ""
@@ -9524,7 +9705,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             )
                         }
                         let fty_node: i64 = g_n_i0[fnode]
-                        chk_check_value_lazy(mut c, 
+                        chk_check_value_lazy(mut c,
                             chk_ty_from_type_node(mut c, fty_node),
                             chk_tnode_from_type_node(mut c, fty_node),
                             chk_tup_from_type_node(mut c, fty_node),
@@ -9555,7 +9736,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         si += 1
                     }
                     if !found {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "missing_field",
                             str.concat("missing field `", str.concat(c_sym_str(c, req), str.concat("` in initializer of struct `", str.concat(c_sym_str(c, ssym), "`")))),
                             g_n_start[e], g_n_end[e], ""
@@ -10072,7 +10253,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if !discarded && wblk >= 0 && g_n_i0[wblk] >= 0 && !expr_always_exits(wblk) {
                 if warena >= this_depth || chk_is_arena_alloc_type(wty, wtn, wtnode, wtup) {
                     if !chk_is_droppable_type(wty, wtn, wtnode) {
-                        c_diag_error(mut c, 
+                        c_diag_error(mut c,
                             "arena_escape",
                             "cannot return arena-allocated value from `with Arena.new()` block",
                             g_n_start[e], g_n_end[e],
@@ -10166,7 +10347,7 @@ fn bind_tuple_pat_locals(mut c: ChkCtx, pat: i64, tup_sig: i64, force_mut: bool)
         if tup_sig > 0 {
             let ar = chk_tup_arity(ts)
             if ar > 0 && ar != n {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "type_mismatch",
                     str.concat("tuple pattern arity mismatch: expected ", str.concat(str.from_i64(ar), str.concat(" element(s), found ", str.from_i64(n)))),
                     g_n_start[pat], g_n_end[pat], ""
@@ -10183,7 +10364,7 @@ fn bind_tuple_pat_locals(mut c: ChkCtx, pat: i64, tup_sig: i64, force_mut: bool)
                     let nsym: i64 = g_n_sym0[sub]
                     if nsym != SYM_UNDERSCORE && nsym > 0 {
                         let fl = if force_mut || g_n_i0[sub] != 0 { LF_MUT } else { 0 }
-                        loc_push_full(mut c, 
+                        loc_push_full(mut c,
                             nsym, fl, 0, 0, 0, 0,
                             chk_tup_elem_ty(tok), chk_tup_elem_tname(tok),
                             chk_tup_elem_tnode(tok), chk_tup_elem_tup(mut c, tok),
@@ -10239,7 +10420,7 @@ fn bind_match_pat_locals(mut c: ChkCtx, pat: i64, scrut_en: i64, scrut_tup: i64)
                     let nsym: i64 = g_n_sym0[sub]
                     if nsym != SYM_UNDERSCORE && nsym > 0 {
                         let fl = if g_n_i0[sub] != 0 { LF_MUT } else { 0 }
-                        loc_push_full(mut c, 
+                        loc_push_full(mut c,
                             nsym, fl, 0, 0, 0, 0,
                             chk_ty_from_type_node(mut c, fty), chk_tname_from_type_node(mut c, fty),
                             chk_tnode_from_type_node(mut c, fty), chk_tup_from_type_node(mut c, fty),
@@ -10424,12 +10605,26 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
         let ch = ast_child(f, i)
         let ck: i64 = g_n_kind[ch]
         if ck == NK_CLAUSE_EFF {
-            c.cur_fn_effs.push(g_n_sym0[ch])
+            let eff_sym = g_n_sym0[ch]
+            let eff = c_sym_str(c, eff_sym)
+            if c.cur_mod > 0 && g_mod_is_std[c.cur_mod] == 0 && chk_is_builtin_host_cap(eff) {
+                let dep_csv = chk_resolve_grant_for_module(c.cur_mod)
+                let root_ok = if g_chk_pkg_caps_enforced != 0 { chk_pkg_allows_cap(eff, false) } else { true }
+                if !root_ok || (g_chk_cur_grant_constrained != 0 && !chk_cap_in_csv(dep_csv, eff)) {
+                    let dmsg = str.concat("package.grace does not grant capability `", str.concat(eff, str.concat("` to dependency module `", str.concat(g_mod_key.get(c.cur_mod), "`"))))
+                    c_diag_error(mut c,
+                        "undeclared_capability",
+                        dmsg,
+                        g_n_start[ch], g_n_end[ch],
+                        "grant it via `Dep.caps` or a root `Grant { via: [...], caps: [...] }` in package.grace, or handle it in a `with ... { ... }` block")
+                }
+            }
+            c.cur_fn_effs.push(eff_sym)
         } else if ck == NK_CLAUSE_REQ {
             let req_e: i64 = g_n_i0[ch]
             let rty = check_expr(mut c, req_e, false)
             if rty != TY_ANY && rty != TY_BOOL {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "type_mismatch",
                     str.concat("`requires` condition must be `bool`, found `", str.concat(chk_ty_label(rty), "`")),
                     g_n_start[req_e], g_n_end[req_e], ""
@@ -10439,7 +10634,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
         } else if ck == NK_CLAUSE_ENS {
             let ens_e: i64 = g_n_i0[ch]
             let emark = c.loc_flags.len()
-            loc_push_full(mut c, 
+            loc_push_full(mut c,
                 CS_RESULT, 0, 0, 0, 0, 0,
                 c.cur_fn_ret_ty, chk_tname_from_type_node(mut c, ret_ty),
                 c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, c.cur_fn_ret_refine
@@ -10447,7 +10642,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
             let ety = check_expr(mut c, ens_e, false)
             loc_truncate(mut c, emark)
             if ety != TY_ANY && ety != TY_BOOL {
-                c_diag_error(mut c, 
+                c_diag_error(mut c,
                     "type_mismatch",
                     str.concat("`ensures` condition must be `bool`, found `", str.concat(chk_ty_label(ety), "`")),
                     g_n_start[ens_e], g_n_end[ens_e], ""
@@ -10475,7 +10670,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
             check_return_ownership_and_escape(mut c, body, bt, btn, btnode, btup, bprov, barena, bmut, g_n_start[body], g_n_end[body])
         }
         let pass_ty_node: i64 = if c.cur_fn_ret_refine >= 0 { -1 } else { ret_ty }
-        chk_check_value_against_type(mut c, 
+        chk_check_value_against_type(mut c,
             c.cur_fn_ret_ty, c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, pass_ty_node,
             bt, btnode, btup, bity, body, f,
             "return type mismatch: ", g_n_start[body], g_n_end[body]
@@ -10502,7 +10697,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
                 check_return_ownership_and_escape(mut c, tail, tt, ttn, ttnode, ttup, tprov, tarena, tmut, g_n_start[tail], g_n_end[tail])
             }
             let pass_ty_node: i64 = if c.cur_fn_ret_refine >= 0 { -1 } else { ret_ty }
-            chk_check_value_against_type(mut c, 
+            chk_check_value_against_type(mut c,
                 c.cur_fn_ret_ty, c.cur_fn_ret_tnode, c.cur_fn_ret_tup, c.cur_fn_ret_ity, pass_ty_node,
                 tt, ttnode, ttup, tity, tail, f,
                 "return type mismatch: ", g_n_start[tail], g_n_end[tail]
@@ -10717,18 +10912,25 @@ pub fn check_module(mod_node: i64) -> i64 {
         let it = ast_child(mod_node, i)
         let k: i64 = g_n_kind[it]
         if k == NK_TYPE_ALIAS { g_chk_has_alias = 1 }
-        else if k == NK_EXTERN && g_chk_pkg_ffi_pol != FFI_POL_UNSPECIFIED && g_mod_is_std[g_n_mod[it]] == 0 {
+        else if k == NK_EXTERN && g_mod_is_std[g_n_mod[it]] == 0 {
             let tier: i64 = g_n_i0[it]
             let lib_sym: i64 = g_n_sym1[it]
             let lib_name = if lib_sym > 0 { sym_str(lib_sym) } else { "" }
-            if g_chk_pkg_ffi_pol == FFI_POL_DENY {
+            let dep_al = chk_dep_alias_for_module(g_n_mod[it])
+            let _dep_caps = chk_resolve_grant_for_module(g_n_mod[it])
+            let dep_tier = g_chk_cur_grant_ffi
+            // Root policy and per-dep grants intersect: a dependency can only
+            // restrict FFI further, never escalate beyond the root manifest.
+            let eff_deny = g_chk_pkg_ffi_pol == FFI_POL_DENY || str.eq(dep_tier, "Deny")
+            let eff_sandbox = g_chk_pkg_ffi_pol == FFI_POL_SANDBOX_WASM || str.eq(dep_tier, "SandboxWasm")
+            if eff_deny {
                 diag_error(
                     "ffi_policy_denied",
                     "package.grace sets `ffi: .Deny`, forbidding all `extern` FFI declarations",
                     g_n_start[it], g_n_end[it],
                     "set `ffi: .SandboxWasm` for sandboxed Wasm FFI or `ffi: .TrustedNative([...])` for native FFI"
                 )
-            } else if g_chk_pkg_ffi_pol == FFI_POL_SANDBOX_WASM && tier != EXTERN_TIER_SANDBOX_WASM {
+            } else if eff_sandbox && tier != EXTERN_TIER_SANDBOX_WASM {
                 diag_error(
                     "ffi_policy_denied",
                     "package.grace restricts FFI to `FfiGrant.SandboxWasm`, but this `extern` block is not `extern (sandbox: wasm)`",
@@ -10756,6 +10958,17 @@ pub fn check_module(mod_node: i64) -> i64 {
                     }
                     if nl < 0 { break }
                     lcur = nl + 1
+                }
+            } else if str.eq(dep_tier, "TrustedNative") && tier != EXTERN_TIER_SANDBOX_WASM &&
+                      str.len(lib_name) > 0 {
+                let dep_libs = g_chk_cur_grant_libs
+                if str.len(dep_libs) > 0 && !chk_csv_has(dep_libs, lib_name) {
+                    diag_error(
+                        "ffi_policy_denied",
+                        str.concat("native FFI library `", str.concat(lib_name, str.concat("` is not granted to dependency `", str.concat(dep_al, "`")))),
+                        g_n_start[it], g_n_end[it],
+                        str.concat("add `\"", str.concat(lib_name, "\"` to the dependency's `ffi: .TrustedNative([...])` grant"))
+                    )
                 }
             }
         }

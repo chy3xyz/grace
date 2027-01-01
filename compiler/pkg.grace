@@ -126,7 +126,11 @@ pub fn pkg_read_ffi_policy(pkg_root: str, mut trusted_libs: StrVec) -> i64 with 
 }
 
 /// Reads per-dependency capability & FFI grants (`Dep { ..., caps: [...], ffi: ... }`).
-pub fn pkg_read_dep_grants(pkg_root: str, mut aliases: StrVec, mut caps_csv: StrVec, mut ffi_tiers: StrVec) with fs.Read {
+/// `ffi_libs_csv` holds comma-separated library names for `.TrustedNative([...])` grants.
+pub fn pkg_read_dep_grants(
+    pkg_root: str, mut aliases: StrVec, mut caps_csv: StrVec,
+    mut ffi_tiers: StrVec, mut ffi_libs_csv: StrVec,
+) with fs.Read {
     if str.len(pkg_root) == 0 { return }
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return }
@@ -147,24 +151,202 @@ pub fn pkg_read_dep_grants(pkg_root: str, mut aliases: StrVec, mut caps_csv: Str
         let bp = str.find_from(tr, "{", q2)
         if bp < 0 { continue }
         let body = str.slice(tr, bp, str.len(tr))
-        var cstr = ""
+        // `*` means `Dep.caps` was not declared (backward compatible: no
+        // dep-specific capability restriction); any explicit `caps: [...]`
+        // (including `[]`) produces a comma list enforced by the checker.
+        var cstr = "*"
         let cp = str.find(body, "caps:")
         if cp >= 0 {
+            cstr = ""
             let lb = str.find_from(body, "[", cp)
             let rb = if lb >= 0 { str.find_from(body, "]", lb) } else { -1 }
-            if lb >= 0 && rb > lb { cstr = str.trim(str.slice(body, lb + 1, rb)) }
+            if lb >= 0 && rb > lb {
+                let parts = str.split(str.slice(body, lb + 1, rb), ",")
+                var k: i64 = 0
+                while k < parts.len() {
+                    let tok = pkg_normalize_cap(parts.get(k))
+                    if str.len(tok) > 0 {
+                        if str.len(cstr) > 0 { cstr = str.concat(cstr, ",") }
+                        cstr = str.concat(cstr, tok)
+                    }
+                    k += 1
+                }
+            }
         }
         var fstr = "Deny"
+        var flibs = ""
         let fp = str.find(body, "ffi:")
         if fp >= 0 {
             let rest = str.slice(body, fp + 4, str.len(body))
-            if str.contains(rest, "TrustedNative") { fstr = "TrustedNative" }
+            if str.contains(rest, "TrustedNative") {
+                fstr = "TrustedNative"
+                let lb = str.find(rest, "[")
+                let rb = str.find(rest, "]")
+                if lb >= 0 && rb > lb {
+                    let chunk = str.slice(rest, lb + 1, rb)
+                    var pos: i64 = 0
+                    while pos < str.len(chunk) {
+                        let q1 = str.find_from(chunk, "\"", pos)
+                        if q1 < 0 { break }
+                        let q2 = str.find_from(chunk, "\"", q1 + 1)
+                        if q2 < 0 { break }
+                        let lb_nm = str.trim(str.slice(chunk, q1 + 1, q2))
+                        if str.len(lb_nm) > 0 {
+                            if str.len(flibs) > 0 { flibs = str.concat(flibs, ",") }
+                            flibs = str.concat(flibs, lb_nm)
+                        }
+                        pos = q2 + 1
+                    }
+                }
+            }
             else if str.contains(rest, "SandboxWasm") { fstr = "SandboxWasm" }
             else if str.contains(rest, "Deny") { fstr = "Deny" }
         }
         aliases.push(al)
         caps_csv.push(cstr)
         ffi_tiers.push(fstr)
+        ffi_libs_csv.push(flibs)
+    }
+}
+
+/// Reads structured top-level `grants: [Grant { via: ["a", "b"], caps: [...], ffi: ... }]`.
+/// `via_csv` holds dot-joined dependency paths, `caps_csv` normalized comma-separated
+/// capabilities, `ffi_tiers` the grant tier, and `ffi_libs_csv` TrustedNative libraries.
+pub fn pkg_read_grants(
+    pkg_root: str, mut via_csv: StrVec, mut caps_csv: StrVec,
+    mut ffi_tiers: StrVec, mut ffi_libs_csv: StrVec,
+) with fs.Read {
+    if str.len(pkg_root) == 0 { return }
+    let mpath = fs.path_join(pkg_root, "package.grace")
+    if !fs.is_file(mpath) { return }
+    let text = fs.read_text(mpath)
+    let n = str.len(text)
+    var gpos = str.find(text, "grants:")
+    if gpos < 0 { return }
+    // Ensure we matched a top-level `grants:` line, not a comment.
+    var ls: i64 = -1
+    var q: i64 = gpos
+    while q > 0 {
+        q -= 1
+        if str.byte_at(text, q) == 10 { ls = q; break }
+    }
+    let line_start = if ls >= 0 { ls + 1 } else { 0 }
+    if str.starts_with(str.trim(str.slice(text, line_start, gpos)), "//") { return }
+    let lb = str.find_from(text, "[", gpos)
+    if lb < 0 { return }
+    // Find the `]` that closes `grants: [`, skipping nested `[...]` in Grant fields.
+    var bdepth: i64 = 1
+    var gend: i64 = n
+    var k: i64 = lb + 1
+    while k < n {
+        let bc = str.byte_at(text, k)
+        if bc == 91 { bdepth += 1 }
+        else if bc == 93 {
+            bdepth -= 1
+            if bdepth == 0 { gend = k; break }
+        }
+        k += 1
+    }
+    var i = lb + 1
+    while i < gend {
+        let gp = str.find_from(text, "Grant", i)
+        if gp < 0 || gp >= gend { break }
+        let obl = str.find_from(text, "{", gp)
+        if obl < 0 || obl > gend { i = gend + 1; continue }
+        var depth: i64 = 0
+        var j: i64 = obl
+        var cbr: i64 = -1
+        while j < gend {
+            let ch = str.byte_at(text, j)
+            if ch == 123 { depth += 1 }
+            else if ch == 125 {
+                depth -= 1
+                if depth == 0 { cbr = j; break }
+            }
+            j += 1
+        }
+        if cbr < 0 { i = gend + 1; continue }
+        let body = str.slice(text, obl + 1, cbr)
+
+        var via = ""
+        let vp = str.find(body, "via:")
+        if vp >= 0 {
+            let vlb = str.find_from(body, "[", vp)
+            let vrb = if vlb >= 0 { str.find_from(body, "]", vlb) } else { -1 }
+            if vlb >= 0 && vrb > vlb {
+                let vc = str.slice(body, vlb + 1, vrb)
+                var q: i64 = 0
+                while q < str.len(vc) {
+                    let q1 = str.find_from(vc, "\"", q)
+                    if q1 < 0 { break }
+                    let q2 = str.find_from(vc, "\"", q1 + 1)
+                    if q2 < 0 { break }
+                    let seg = str.trim(str.slice(vc, q1 + 1, q2))
+                    if str.len(seg) > 0 {
+                        if str.len(via) > 0 { via = str.concat(via, ".") }
+                        via = str.concat(via, seg)
+                    }
+                    q = q2 + 1
+                }
+            }
+        }
+
+        var cstr = ""
+        let cp = str.find(body, "caps:")
+        if cp >= 0 {
+            let clb = str.find_from(body, "[", cp)
+            let crb = if clb >= 0 { str.find_from(body, "]", clb) } else { -1 }
+            if clb >= 0 && crb > clb {
+                let parts = str.split(str.slice(body, clb + 1, crb), ",")
+                var k: i64 = 0
+                while k < parts.len() {
+                    let tok = pkg_normalize_cap(parts.get(k))
+                    if str.len(tok) > 0 {
+                        if str.len(cstr) > 0 { cstr = str.concat(cstr, ",") }
+                        cstr = str.concat(cstr, tok)
+                    }
+                    k += 1
+                }
+            }
+        }
+
+        var fstr = "Deny"
+        var flibs = ""
+        let fp = str.find(body, "ffi:")
+        if fp >= 0 {
+            let rest = str.slice(body, fp + 4, str.len(body))
+            if str.contains(rest, "TrustedNative") {
+                fstr = "TrustedNative"
+                let flb = str.find(rest, "[")
+                let frb = str.find(rest, "]")
+                if flb >= 0 && frb > flb {
+                    let fchunk = str.slice(rest, flb + 1, frb)
+                    var pos: i64 = 0
+                    while pos < str.len(fchunk) {
+                        let q1 = str.find_from(fchunk, "\"", pos)
+                        if q1 < 0 { break }
+                        let q2 = str.find_from(fchunk, "\"", q1 + 1)
+                        if q2 < 0 { break }
+                        let lb_nm = str.trim(str.slice(fchunk, q1 + 1, q2))
+                        if str.len(lb_nm) > 0 {
+                            if str.len(flibs) > 0 { flibs = str.concat(flibs, ",") }
+                            flibs = str.concat(flibs, lb_nm)
+                        }
+                        pos = q2 + 1
+                    }
+                }
+            }
+            else if str.contains(rest, "SandboxWasm") { fstr = "SandboxWasm" }
+            else if str.contains(rest, "Deny") { fstr = "Deny" }
+        }
+
+        if str.len(via) > 0 {
+            via_csv.push(via)
+            caps_csv.push(cstr)
+            ffi_tiers.push(fstr)
+            ffi_libs_csv.push(flibs)
+        }
+        i = cbr + 1
     }
 }
 
@@ -381,7 +563,24 @@ pub fn pkg_read_deps(
 ) with fs.Read {
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return }
-    let lines = fs.read_text(mpath).lines()
+    // Normalize a single-line `deps: { "a": Dep { ... } }` into multi-line
+    // form so the same line scanner handles both compact and expanded manifests.
+    var norm = StringBuilder.with_capacity(512)
+    for ln0 in fs.read_text(mpath).lines() {
+        let tr0 = ln0.trim()
+        let ob = str.find(tr0, "{")
+        if str.starts_with(tr0, "deps:") && ob >= 0 && str.ends_with(tr0, "}") {
+            norm.push_str(str.slice(tr0, 0, ob + 1))
+            norm.push_byte(10)
+            norm.push_str(str.trim(str.slice(tr0, ob + 1, str.len(tr0) - 1)))
+            norm.push_byte(10)
+            norm.push_str("}")
+        } else {
+            norm.push_str(ln0)
+        }
+        norm.push_byte(10)
+    }
+    let lines = norm.finish().lines()
     var in_deps = false
     for ln in lines {
         let tr = ln.trim()
@@ -1161,7 +1360,8 @@ pub fn cmd_pkg_why(dep_alias: str) -> i64 with fs.Read {
     var al = StrVec.new()
     var caps = StrVec.new()
     var ffis = StrVec.new()
-    pkg_read_dep_grants(pkg_root, mut al, mut caps, mut ffis)
+    var flibs = StrVec.new()
+    pkg_read_dep_grants(pkg_root, mut al, mut caps, mut ffis, mut flibs)
     var i: i64 = 0
     while i < al.len() {
         if str.eq(al.get(i), dep_alias) {

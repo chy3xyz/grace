@@ -937,7 +937,7 @@ Grace avoids untyped token-stream proc-macros (slow, opaque, cache-hostile) whil
 
 > **v0.5.5 Status (Modules, Visibility, Packages & FFI):**
 > - **Modules & visibility (intentional v0.5.5 model):** Each `.grace` file is its own module (`foo/bar.grace` or `foo/bar/mod.grace`), top-level items default to **file-private** (`pub` exports across modules), wildcard imports (`use mod.*`) are supported, and **struct field visibility (`pub`, `pub(read)`, private) is statically enforced** across modules (`error[private_field]`). Folder-as-module and package-private defaults remain post-v0.5.
-> - **Packages, workspaces & attenuated capabilities:** `workspace.grace` (`grace new --workspace`), `package.grace` (`path`/`github`/`git` deps, BLAKE3 `grace.lock` via `grace pkg lock|update|why`, `libs: [...]`, `ffi:` policy, per-dep grants, and enforced `caps`/`test_caps` -> `error[undeclared_capability]`), plus **non-escalatable attenuated runtime handlers** (`with fs.scoped_dir(root, read_only)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])`, `with net.allow_hosts([...])`, trapping `capability_denied` with intersection semantics across nested frames) and `std.memfs.MemFs`.
+> - **Packages, workspaces & attenuated capabilities:** `workspace.grace` (`grace new --workspace`), `package.grace` (`path`/`github`/`git` deps, BLAKE3 `grace.lock` via `grace pkg lock|update|why`, `libs: [...]`, root `ffi:` policy, enforced `caps`/`test_caps` -> `error[undeclared_capability]`), **per-dep `Dep.ffi` grants** (`.Deny` / `.SandboxWasm` / `.TrustedNative([...])` enforced against `extern` declarations in that dependency's modules and intersected with the root `ffi:` policy -> `error[ffi_policy_denied]`), **per-dep `Dep.caps` restriction** of a dependency's own ambient effects, **structured top-level `grants: [Grant { via: [...], caps: [...], ffi: ... }]`** for transitive dependencies (both enforced against `NK_CLAUSE_EFF` / ambient `main`/`test` effects and intersected with the root `caps`/`ffi` policy, with transitive dependencies failing closed when no matching `Grant` declares their alias), plus **non-escalatable attenuated runtime handlers** (`with fs.scoped_dir(root, read_only)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])`, `with net.allow_hosts([...])`, trapping `capability_denied` with intersection semantics across nested frames) and `std.memfs.MemFs`. Transitive aliases must be declared in a root `Grant.via` to be identified by the current module-key scheme; full manifest AST parsing and `Grant.via` path attestation against `grace.lock` remain post-v0.5.
 > - **Two-tier FFI & Safe ABI:** `extern (sandbox: wasm)` + pure-Grace bounds-checked **`std.wasm_sandbox.WasmSandbox`** SFI runtime, `extern (trusted: native)` and `extern "C"` direct C ABI (`extern struct`, `@packed`, 1..16-byte integer C structs passed and returned by value across `extern "C" { fn ... }`, defined `extern "C" fn ... { ... }`, and indirect `extern "C" fn(...)` callbacks on SysV AMD64, AAPCS64, and Win64 x64, varargs, `@link` / `-l` with `{target}` substitution and direct static `.o`/`.obj`/`.a`/`.lib` linking across ELF x64/ARM64, Mach-O ARM64/x64, and Windows PE x64/ARM64), enforced against `package.grace` `ffi: .Deny | .SandboxWasm | .TrustedNative([...])` (`error[ffi_policy_denied]`), audited by `grace audit`, and paired with **`std.ffi`** (`NonNullPtr[T]`, `NonNullMut[T]`, `CStr`, linear `must PinnedBuf`).
 
 ---
@@ -951,10 +951,10 @@ Grace avoids untyped token-stream proc-macros (slow, opaque, cache-hostile) whil
    - `v.pop()` / `m.remove(k)` -> `Option[T]`.
    - `v.iter()` / `m.iter()` -> lazy zero-alloc `Iter[ref T]` with `.filter`, `.map`, `.enumerate`, `.zip`, `.fold`, `.collect`.
    - Deep duplication occurs **only** via explicit `.clone()` / `.cloned()` / `.to_owned()`.
-2. **HashDoS-Safe by Default:** `Map[K, V]` and `Set[T]` use fast keyed hashing seeded from `Random` (automatically deterministic under `task.deterministic(seed)` and `comptime`).
+2. **HashDoS Safety (v0.5.3: opt-in):** `SecureMap` uses keyed SipHash-1-3 seeded from `Random` (automatically deterministic under `task.deterministic(seed)` and `comptime`); the default `HashMap` / `Map[K, V]` / `Set[T]` use fast unkeyed hashing for trusted data. **Network-facing code with attacker-controlled keys must use `SecureMap`** (see §12 v0.5.3 Status note).
 3. **Numerics & Conversions:**
    - Pointer-sized `usize` / `isize` for lengths, indices, and spans.
-   - Checked `+`, `-`, `*`, `/`, `%`, unary `-`, and shifts by default; verifier elides provably safe checks. Explicit `.wrapping_*`, `.saturating_*`, `.checked_*`, and scoped `@overflow(wrap)` blocks.
+   - Bounds and division-by-zero are always checked (unless DBM-proved); signed integer overflow traps are **opt-in in v0.5.3** via `--checked-arith` or `@overflow(trap)`, and the verifier elides provably safe checks. Explicit `.wrapping_*`, `.saturating_*`, `.checked_*`, and scoped `@overflow(wrap)` blocks are available. **Production builds handling untrusted numeric input should pass `--checked-arith`** (see §12 v0.5.3 Status note).
    - Honest conversions: lossless `u64.from(x)`, fallible `u8.try_from(x)`, explicit lossy `x.truncate[u8]()`, `x.saturate[i32]()`, `x.bitcast[u32]()`.
    - Full `std.ops` operator traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Bit*`, `Index`, `Eq`, `Ord`, `Hash`).
 4. **Guaranteed Tail Calls (`become`):** Explicit tail calls in MIR for interpreters, state machines, and recursive pipelines.
@@ -1016,6 +1016,8 @@ grace audit [--strict-ffi] <FILE>
 grace repl
 grace lsp
 ```
+
+Runtime traps (`grace_trap_at`, emitted for assertions, bounds/index checks, preconditions, `@budget` and let-else fallthrough) include the source `file:line` in their stderr diagnostic. `grace lsp` (v0.2.0) provides full-text diagnostics, `textDocument/formatting`, `documentSymbol`, `definition` and `hover`; incremental sync, completion, rename and cross-package stdlib navigation remain post-v0.5. DWARF debug info, stack unwinding, sanitizers (ASan/UBSan/TSan) and code coverage remain post-v0.5 tooling work.
 
 ---
 

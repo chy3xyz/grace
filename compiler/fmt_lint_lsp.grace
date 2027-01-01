@@ -183,7 +183,8 @@ pub fn cmd_audit(path: str, strict_ffi: bool) -> i64 with fs.Read {
         var dal = StrVec.new()
         var dcaps = StrVec.new()
         var dffis = StrVec.new()
-        pkg_read_dep_grants(pkg_root, mut dal, mut dcaps, mut dffis)
+        var dflibs = StrVec.new()
+        pkg_read_dep_grants(pkg_root, mut dal, mut dcaps, mut dffis, mut dflibs)
         var di: i64 = 0
         while di < dal.len() {
             println(str.concat("  [DEP] ", str.concat(dal.get(di), str.concat(" caps=[", str.concat(dcaps.get(di), str.concat("] ffi=", dffis.get(di)))))))
@@ -331,6 +332,256 @@ fn lsp_json_escape(s: str) -> str {
     sb.finish()
 }
 
+static mut g_lsp_uri: str = ""
+static mut g_lsp_text: str = ""
+
+fn lsp_uri_to_path(uri: str) -> str {
+    if str.starts_with(uri, "file://") {
+        var p = str.slice(uri, 7, str.len(uri))
+        if str.starts_with(p, "/") && str.len(p) >= 3 && str.byte_at(p, 2) == 58 {
+            p = str.slice(p, 1, str.len(p)) // file:///C:/...
+        }
+        return str.concat(p, "")
+    }
+    str.concat(uri, "")
+}
+
+fn lsp_path_to_uri(path: str) -> str {
+    if str.starts_with(path, "file://") { return str.concat(path, "") }
+    if str.starts_with(path, "/") { return str.concat("file://", path) }
+    str.concat("file:///", path)
+}
+
+fn lsp_is_ident_char(c: i64) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn lsp_line_bounds(src: str, line_no: i64) -> (i64, i64) {
+    var line: i64 = 0
+    var ls: i64 = 0
+    var i: i64 = 0
+    let n = str.len(src)
+    while i <= n {
+        if i == n || str.byte_at(src, i) == 10 {
+            if line == line_no { return (ls, i) }
+            line += 1
+            ls = i + 1
+        }
+        i += 1
+    }
+    (-1, -1)
+}
+
+fn lsp_word_at(src: str, line_no: i64, col: i64) -> str {
+    let b = lsp_line_bounds(src, line_no)
+    if b.0 < 0 { return "" }
+    let ls = b.0
+    let le = b.1
+    var p = ls + col
+    if p < ls { p = ls }
+    if p > le { p = le }
+    var st = p
+    var en = p
+    while st > ls && lsp_is_ident_char(str.byte_at(src, st - 1)) { st -= 1 }
+    while en < le && lsp_is_ident_char(str.byte_at(src, en)) { en += 1 }
+    if en <= st { return "" }
+    str.slice(src, st, en)
+}
+
+/// Strips leading visibility/extern modifiers and returns the declaration keyword.
+fn lsp_decl_kw(raw_line: str) -> str {
+    var s = str.trim(raw_line)
+    if str.starts_with(s, "//") { return "" }
+    var changed = true
+    while changed {
+        changed = false
+        if str.starts_with(s, "pub ") { s = str.trim(str.slice(s, 4, str.len(s))); changed = true }
+        else if str.starts_with(s, "pub(") {
+            let cp = str.find(s, ")")
+            if cp > 0 { s = str.trim(str.slice(s, cp + 1, str.len(s))); changed = true }
+        } else if str.starts_with(s, "extern ") {
+            let ob = str.find(s, "{")
+            if ob > 0 { s = str.trim(str.slice(s, ob + 1, str.len(s))); changed = true }
+        }
+    }
+    let kws = ["fn ", "struct ", "enum ", "trait ", "const ", "static ", "impl "]
+    var i: i64 = 0
+    while i < kws.len() {
+        if str.starts_with(s, kws.get(i)) { return str.trim(kws.get(i)) }
+        i += 1
+    }
+    ""
+}
+
+fn lsp_sym_kind(kw: str) -> i64 {
+    if str.eq(kw, "fn") { return 12 }
+    if str.eq(kw, "struct") { return 23 }
+    if str.eq(kw, "enum") { return 10 }
+    if str.eq(kw, "trait") { return 11 }
+    if str.eq(kw, "impl") { return 5 }
+    21
+}
+
+fn lsp_ident_after(raw_line: str, kw: str) -> str {
+    let s = str.trim(raw_line)
+    let pos = str.find(s, kw)
+    if pos < 0 { return "" }
+    var p = pos + str.len(kw)
+    while p < str.len(s) && (s.byte_at(p) == 32 || s.byte_at(p) == 9) { p += 1 }
+    var en = p
+    while en < str.len(s) && lsp_is_ident_char(s.byte_at(en)) { en += 1 }
+    str.slice(s, p, en)
+}
+
+struct LspHit {
+    uri: str,
+    line: i64,
+    col: i64,
+    text: str,
+}
+
+fn lsp_find_decl_in(src: str, uri: str, name: str) -> LspHit {
+    var hit = LspHit { uri: "", line: -1, col: 0, text: "" }
+    var line: i64 = 0
+    for ln in src.lines() {
+        let kw = lsp_decl_kw(ln)
+        if str.len(kw) > 0 && str.eq(lsp_ident_after(ln, kw), name) {
+            let tr = str.trim(ln)
+            let rel = str.find(tr, name)
+            hit = LspHit { uri: str.concat(uri, ""), line: line, col: if rel >= 0 { rel } else { 0 }, text: tr }
+            return hit
+        }
+        line += 1
+    }
+    hit
+}
+
+fn lsp_find_decl(uri: str, src: str, name: str) -> LspHit with fs.Read {
+    let local = lsp_find_decl_in(src, uri, name)
+    if local.line >= 0 { return local }
+    let root = pkg_find_root(lsp_uri_to_path(uri))
+    if str.len(root) == 0 { return local }
+    var files = fs.walk_dir(root)
+    var i: i64 = 0
+    let max_files = if files.len() < 400 { files.len() } else { 400 }
+    while i < max_files {
+        let f = files.get(i)
+        if str.ends_with(f, ".grace") && !str.eq(lsp_uri_to_path(uri), f) {
+            let text = fs.read_text(f)
+            let hit = lsp_find_decl_in(text, lsp_path_to_uri(f), name)
+            if hit.line >= 0 { return hit }
+        }
+        i += 1
+    }
+    local
+}
+
+fn lsp_document_symbols(id: i64, uri: str, src: str) {
+    var sb = StringBuilder.with_capacity(512)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":[")
+    var line: i64 = 0
+    var count: i64 = 0
+    for ln in src.lines() {
+        let kw = lsp_decl_kw(ln)
+        if str.len(kw) > 0 {
+            let name = lsp_ident_after(ln, kw)
+            if str.len(name) > 0 {
+                if count > 0 { sb.push_byte(44) }
+                let endc = str.len(ln)
+                sb.push_str("{\"name\":\"")
+                sb.push_str(lsp_json_escape(name))
+                sb.push_str("\",\"kind\":")
+                sb.push_i64(lsp_sym_kind(kw))
+                sb.push_str(",\"range\":{\"start\":{\"line\":")
+                sb.push_i64(line)
+                sb.push_str(",\"character\":0},\"end\":{\"line\":")
+                sb.push_i64(line)
+                sb.push_str(",\"character\":")
+                sb.push_i64(endc)
+                sb.push_str("}},\"selectionRange\":{\"start\":{\"line\":")
+                sb.push_i64(line)
+                sb.push_str(",\"character\":0},\"end\":{\"line\":")
+                sb.push_i64(line)
+                sb.push_str(",\"character\":")
+                sb.push_i64(endc)
+                sb.push_str("}}}")
+                count += 1
+            }
+        }
+        line += 1
+    }
+    sb.push_str("]}")
+    lsp_send(sb.finish())
+}
+
+fn lsp_formatting(id: i64, uri: str) with fs.Read {
+    let path = lsp_uri_to_path(uri)
+    var result = "null"
+    if fs.is_file(path) {
+        let src = fs.read_text(path)
+        let formatted = format_grace_source(src)
+        let lines = formatted.lines()
+        let last_line = if lines.len() > 0 { lines.len() - 1 } else { 0 }
+        let last_ch = if lines.len() > 0 { str.len(lines.get(last_line)) } else { 0 }
+        var sb = StringBuilder.with_capacity(str.len(formatted) + 128)
+        sb.push_str("[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":")
+        sb.push_i64(last_line)
+        sb.push_str(",\"character\":")
+        sb.push_i64(last_ch)
+        sb.push_str("}},\"newText\":\"")
+        sb.push_str(lsp_json_escape(formatted))
+        sb.push_str("\"}]")
+        result = sb.finish()
+    }
+    var resp = StringBuilder.with_capacity(str.len(result) + 48)
+    resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    resp.push_i64(id)
+    resp.push_str(",\"result\":")
+    resp.push_str(result)
+    resp.push_str("}")
+    lsp_send(resp.finish())
+}
+
+fn lsp_symbol_result(method: str, id: i64, uri: str, src: str, line: i64, col: i64) with fs.Read {
+    let word = lsp_word_at(src, line, col)
+    if str.len(word) == 0 {
+        var null_resp = StringBuilder.with_capacity(64)
+        null_resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        null_resp.push_i64(id)
+        null_resp.push_str(",\"result\":null")
+        lsp_send(null_resp.finish())
+        return
+    }
+    let hit = lsp_find_decl(uri, src, word)
+    var resp = StringBuilder.with_capacity(256)
+    resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    resp.push_i64(id)
+    resp.push_str(",\"result\":")
+    if hit.line < 0 {
+        resp.push_str("null")
+    } else if str.eq(method, "textDocument/definition") {
+        resp.push_str("{\"uri\":\"")
+        resp.push_str(lsp_json_escape(hit.uri))
+        resp.push_str("\",\"range\":{\"start\":{\"line\":")
+        resp.push_i64(hit.line)
+        resp.push_str(",\"character\":")
+        resp.push_i64(hit.col)
+        resp.push_str("},\"end\":{\"line\":")
+        resp.push_i64(hit.line)
+        resp.push_str(",\"character\":")
+        resp.push_i64(hit.col + str.len(word))
+        resp.push_str("}}}")
+    } else {
+        resp.push_str("{\"contents\":{\"kind\":\"plaintext\",\"value\":\"")
+        resp.push_str(lsp_json_escape(hit.text))
+        resp.push_str("\"}}")
+    }
+    resp.push_str("}")
+    lsp_send(resp.finish())
+}
+
 fn lsp_publish_diags(uri: str, src: str) with fs.Read {
     let m = parse_program(uri, src)
     expand_derives_and_comptime(m)
@@ -401,7 +652,7 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             var resp = StringBuilder.with_capacity(256)
             resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             resp.push_i64(id)
-            resp.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"grace-lsp\",\"version\":\"0.1.0\"}}}")
+            resp.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"grace-lsp\",\"version\":\"0.2.0\"}}}")
             lsp_send(resp.finish())
         } else if str.eq(method, "shutdown") {
             let id = doc.get_i64("id")
@@ -431,9 +682,23 @@ pub fn cmd_lsp() -> i64 with fs.Read {
                     }
                     let raw_src = str.slice(body, t_st, t_en)
                     let unesc = str.replace_all(str.replace_all(raw_src, "\\n", "\n"), "\\\"", "\"")
+                    g_lsp_uri = uri
+                    g_lsp_text = unesc
                     lsp_publish_diags(uri, unesc)
                 }
             }
+        } else if str.eq(method, "textDocument/documentSymbol") {
+            lsp_document_symbols(doc.get_i64("id"), doc.get_path("params.textDocument.uri"), g_lsp_text)
+        } else if str.eq(method, "textDocument/formatting") {
+            lsp_formatting(doc.get_i64("id"), doc.get_path("params.textDocument.uri"))
+        } else if str.eq(method, "textDocument/definition") || str.eq(method, "textDocument/hover") {
+            let uri = doc.get_path("params.textDocument.uri")
+            let src = if str.len(g_lsp_uri) > 0 && str.eq(uri, g_lsp_uri) { g_lsp_text }
+                      else if fs.is_file(lsp_uri_to_path(uri)) { fs.read_text(lsp_uri_to_path(uri)) }
+                      else { g_lsp_text }
+            lsp_symbol_result(method, doc.get_i64("id"), uri, src,
+                doc.get_path_i64("params.position.line"),
+                doc.get_path_i64("params.position.character"))
         }
     }
     0

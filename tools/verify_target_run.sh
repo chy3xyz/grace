@@ -7,8 +7,9 @@
 #   - linux-x64 / linux-arm64 : Docker with --platform (static ELF, alpine base)
 #   - android-arm64: Docker --platform linux/arm64 (static PIE ELF)
 #   - ios-sim      : xcrun simctl spawn on a booted iOS Simulator (macOS only)
+#   - windows-x64 / windows-arm64 : native PE execution on a Windows host
 # Missing runtimes are reported as `skipped` rather than failing the script.
-# Windows and physical iOS arm64 still require dedicated CI runners.
+# Physical iOS arm64 still requires a dedicated device runner.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -51,6 +52,7 @@ check_exit() {
 build_target() {
     target="$1"
     out="$OUT/probe-$target"
+    case "$target" in windows-*) out="$out.exe" ;; esac
     "$GRACE" build "$SRC" --target "$target" -o "$out" >/dev/null
     printf '%s' "$out"
 }
@@ -99,4 +101,19 @@ else
     echo "skipped: ios-sim (requires macOS + Xcode simctl)"
 fi
 
-echo "==> All available target-side executions passed (windows/ios-arm64 not covered)"
+case "$host_os" in
+    MINGW*|MSYS*|CYGWIN*)
+        if [ "$host_arch" = x86_64 ] || [ "$host_arch" = amd64 ]; then
+            bin="$(build_target windows-x64)"
+            check_exit "windows-x64 (native)" "$bin"
+        else
+            bin="$(build_target windows-arm64)"
+            check_exit "windows-arm64 (native)" "$bin"
+        fi
+        ;;
+    *)
+        echo "skipped: windows-x64 / windows-arm64 (requires Windows host)"
+        ;;
+esac
+
+echo "==> All available target-side executions passed (physical ios-arm64 not covered)"

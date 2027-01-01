@@ -60,6 +60,9 @@ for f in compiler/*.grace std/*.grace; do
     fi
 done
 
+echo "==> lsp_smoke"
+python3 "$ROOT/tools/lsp_smoke.py"
+
 echo "==> diff_fuzz (--count $FUZZ_COUNT)"
 python3 "$ROOT/tools/diff_fuzz.py" --grace "$GRACE" --count "$FUZZ_COUNT" --seed 42 --jobs 4
 echo "==> All quality checks passed"

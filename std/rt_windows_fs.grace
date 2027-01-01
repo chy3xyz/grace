@@ -1914,6 +1914,16 @@ pub fn grace_term_is_tty(fd: i64) -> i64 {
     if win_u32(GetConsoleMode(h, __mem.addr_of(mode))) != 0 { 1 } else { 0 }
 }
 
+pub fn grace_term_color_enabled(fd: i64) -> i64 {
+    if str.len(grace_sys_env("NO_COLOR")) > 0 { return 0 }
+    let fc = grace_sys_env("FORCE_COLOR")
+    if str.len(fc) > 0 && !str.eq(fc, "0") { return 1 }
+    let cf = grace_sys_env("CLICOLOR_FORCE")
+    if str.len(cf) > 0 && !str.eq(cf, "0") { return 1 }
+    if str.eq(grace_sys_env("CLICOLOR"), "0") { return 0 }
+    grace_term_is_tty(fd)
+}
+
 pub fn grace_term_size(fd: i64) -> i64 {
     let h = win_term_handle(if fd >= 0 { fd } else { 2 })
     if h != 0 && h != -1 {
@@ -1932,7 +1942,6 @@ pub fn grace_term_size(fd: i64) -> i64 {
     }
     (80 << 32) | 24
 }
-
 pub fn grace_term_open_tty() -> i64 { -1 }
 pub fn grace_term_enter_raw(fd: i64, mut saved: Bytes) -> i64 { let _ = fd; saved.clear(); 0 }
 pub fn grace_term_restore(fd: i64, saved: Bytes) -> i64 { let _ = fd; let _ = saved; 0 }

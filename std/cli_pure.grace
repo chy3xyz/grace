@@ -606,8 +606,8 @@ fn clamp_u8(v: i64) -> i64 {
 }
 
 /// Wraps `s` in ANSI SGR escape `code` when terminal color is enabled.
-pub fn style(code: str, s: str) -> str {
-    if str.len(code) == 0 || !color_enabled() {
+pub fn style_with(code: str, s: str, enabled: bool) -> str {
+    if str.len(code) == 0 || !enabled {
         return str.concat(s, "")
     }
     var sb = StringBuilder.with_capacity(str.len(s) + str.len(code) + 12)
@@ -619,6 +619,10 @@ pub fn style(code: str, s: str) -> str {
     sb.push_byte(27) // ESC
     sb.push_str("[0m")
     sb.finish()
+}
+
+pub fn style(code: str, s: str) -> str {
+    style_with(code, s, color_enabled())
 }
 
 /// Formats `s` in bold when terminal color is enabled.

@@ -24,6 +24,7 @@ jobs:
           - ubuntu-24.04
           - ubuntu-24.04-arm
           - macos-15
+          - windows-2022
     steps:
       - uses: actions/checkout@v4
       - name: Bootstrap and verify (includes SHA-256 seed check)
@@ -41,6 +42,8 @@ jobs:
         run: sh tools/ci_check.sh
         env:
           FUZZ_COUNT: "200"
+      - name: Verify embedded specification docs
+        run: ./build/grace check site/app.grace
 
   target-runtime:
     name: Target Execution (${{ matrix.os }})
@@ -48,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-2022]
     steps:
       - uses: actions/checkout@v4
       - name: Set up QEMU for cross-architecture Docker execution
@@ -59,4 +62,5 @@ jobs:
       - name: Bootstrap compiler
         run: sh bootstrap/build.sh
       - name: Execute cross-target binaries
+        shell: bash
         run: sh tools/verify_target_run.sh

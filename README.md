@@ -84,7 +84,7 @@ Use `grace test` on the host. For a cross-build, run the generated test executab
 | Compile-time checks | [Constants and embedded files](docs/comptime.md), [contracts and static verification](docs/verification.md) |
 | Data and tools | [Standard library](STDLIB.md), [data formats](docs/guide-data.md), [databases](docs/guide-databases.md), [CLI tools](docs/guide-cli.md) |
 | Applications | [HTTP](docs/guide-http.md), [HTML and browser UI](docs/guide-web-ui.md), [desktop UI](docs/guide-native-ui.md) |
-| Development | [Testing and API docs](docs/guide-testing.md), [builds, cache and cross-compilation](docs/guide-build.md), [grammar](GRACE.md) |
+| Development | [Testing and API docs](docs/guide-testing.md), [builds, cache and cross-compilation](docs/guide-build.md), [grammar](GRACE.md), [contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md), [security policy](SECURITY.md) |
 
 ## Compiler architecture
 

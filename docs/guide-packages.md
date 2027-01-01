@@ -47,8 +47,34 @@ Package {
 | `test_caps` | Additional host capabilities granted only inside `test "..." { ... }` blocks |
 | `libs` | Optional list of native system libraries to link (e.g., `["m"]`) |
 | `deps` | Map of local import alias (`"slug"`) to `Dep { ... }` source specification |
+| `ffi` | Root FFI policy: `.Deny`, `.SandboxWasm`, or `.TrustedNative(["lib"])` |
+| `grants` | Transitive dependency grants: `Grant { via: ["a", "b"], caps: [...], ffi: ... }` |
 
 > When `caps` is present, ambient host calls outside a `with` handler must be granted by `caps` (or `test_caps` in tests). Pure local handlers like `with MemFs.new()` and `with task.deterministic(seed)` still pass under `caps: []`, while `with fs.scoped_dir(root, read_only)` requires the caller's existing `fs.Read` (or `fs.Read + fs.Write`) capability so it can only attenuate, never escalate.
+
+### Least-privilege dependency grants (v0.5.3)
+
+A dependency can only restrict, never escalate, the root manifest's permissions:
+
+```grace
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    entry: "src/main.grace"
+    caps: [.FsRead, .FsWrite]
+    ffi: .SandboxWasm
+    deps: {
+        "mathkit": Dep { path: "../mathkit", caps: [.FsRead], ffi: .Deny }
+    }
+    grants: [
+        Grant { via: ["mathkit", "codec"], caps: [.FsRead], ffi: .SandboxWasm }
+    ]
+}
+```
+
+- `Dep.caps` restricts ambient host effects declared by that dependency's modules (`error[undeclared_capability]`). Omitting `caps` leaves the dependency unconstrained by a dep-specific list; `caps: []` forbids all ambient effects.
+- `Dep.ffi` restricts `extern` declarations in that dependency to `.Deny`, `.SandboxWasm`, or specific `.TrustedNative(["lib"])` libraries (`error[ffi_policy_denied]`), intersected with the root `ffi:` policy.
+- `Grant.via` grants capabilities and FFI to transitive dependencies. Module aliases of transitive dependencies must appear in a root `Grant.via`; otherwise they fail closed with no ambient capabilities and `ffi: .Deny`.
 
 > Local aliases prevent global name collisions: if two dependencies share a repo name, give each its own alias in `deps` (or pass `--as <alias>` to `grace add`).
 

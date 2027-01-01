@@ -2528,6 +2528,17 @@ fn index_lines_range(buf: Bytes, off: i64, len: i64, mut offsets: Vec) {
     offsets.push(len + 1)
 }
 
+/// Builds line indexes for all registered sources up front, so read-only
+/// location queries (`ast_format_loc_ro`) are safe and fast from parallel
+/// MIR lowering workers without mutating shared globals.
+pub fn ast_prepare_line_indexes() {
+    var si: i64 = 0
+    while si < g_src_path.len() {
+        ensure_line_index(si)
+        si += 1
+    }
+}
+
 fn ensure_line_index(si: i64) {
     if g_src_line_base[si] >= 0 { return }
     let base = g_line_offsets.len()

@@ -66,14 +66,17 @@ def main():
     caps = init.get("result", {}).get("capabilities", {})
     assert caps.get("textDocumentSync") == 1, f"unexpected capabilities: {caps}"
     assert caps.get("documentFormattingProvider") is True, f"unexpected capabilities: {caps}"
+    for key in ("documentSymbolProvider", "definitionProvider", "hoverProvider"):
+        assert caps.get(key) is True, f"unexpected capabilities: {caps}"
     print("ok: initialize advertised capabilities")
 
     clean_uri = "file:///tmp/grace_lsp_clean.grace"
+    clean_src = "fn helper(x: i64) -> i64 {\n    x + 1\n}\n\nfn main() {\n    println(helper(41))\n}\n"
     send({
         "jsonrpc": "2.0",
         "method": "textDocument/didOpen",
         "params": {"textDocument": {"uri": clean_uri, "languageId": "grace", "version": 1,
-                                    "text": "fn main() {\n    println(\"ok\")\n}\n"}},
+                                    "text": clean_src}},
     })
     for msg in messages:
         if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == clean_uri:
@@ -82,6 +85,34 @@ def main():
     else:
         raise RuntimeError("no diagnostics published for clean source")
     print("ok: clean source published 0 diagnostics")
+
+    doc_syms = {
+        "jsonrpc": "2.0", "id": 3, "method": "textDocument/documentSymbol",
+        "params": {"textDocument": {"uri": clean_uri}},
+    }
+    send(doc_syms)
+    syms = next_response(3).get("result", [])
+    assert [s["name"] for s in syms] == ["helper", "main"], f"unexpected symbols: {syms}"
+    print("ok: documentSymbol listed top-level declarations")
+
+    def_pos = {"line": 5, "character": 14}
+    send({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
+          "params": {"textDocument": {"uri": clean_uri}, "position": def_pos}})
+    defn = next_response(4).get("result")
+    assert defn and defn["range"]["start"]["line"] == 0, f"unexpected definition: {defn}"
+    send({"jsonrpc": "2.0", "id": 5, "method": "textDocument/hover",
+          "params": {"textDocument": {"uri": clean_uri}, "position": def_pos}})
+    hover = next_response(5).get("result", {})
+    assert "fn helper" in hover.get("contents", {}).get("value", ""), f"unexpected hover: {hover}"
+    print("ok: definition and hover resolved symbol")
+
+    real_file = ROOT / "examples" / "cli_grep_tool.grace"
+    real_uri = real_file.as_uri()
+    send({"jsonrpc": "2.0", "id": 6, "method": "textDocument/formatting",
+          "params": {"textDocument": {"uri": real_uri}, "options": {"tabSize": 4, "insertSpaces": True}}})
+    edits = next_response(6).get("result")
+    assert edits and len(edits) == 1 and len(edits[0]["newText"]) > 0, f"unexpected formatting: {edits}"
+    print("ok: documentFormatting returned full-document edit")
 
     bad_uri = "file:///tmp/grace_lsp_bad.grace"
     send({

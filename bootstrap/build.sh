@@ -113,7 +113,7 @@ echo "==> Verifying HTTP, TLS, tasks, CLI, SIMD and inference"
 for f in examples/deterministic_sim.grace examples/tailcall_vm.grace examples/simd_toml_parser.grace examples/local_ai_engine.grace; do
     "$stage2" run "$f" >/dev/null
 done
-printf "alpha\ngrace-fast\nbeta\n" | "$stage2" run examples/cli_grep_tool.grace -- -n "grace-[a-z]+" | grep -q "2:grace-fast"
+printf "alpha\ngrace-fast\nbeta\n" | NO_COLOR=1 "$stage2" run examples/cli_grep_tool.grace -- -n "grace-[a-z]+" | grep -q "2:grace-fast"
 
 echo "==> Checking examples and standard library modules"
 for f in examples/*.grace std/*.grace; do

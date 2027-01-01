@@ -31,7 +31,7 @@ use compiler.pe_linker.*
 use compiler.arm64_pe.*
 use compiler.mir_wasm.*
 use compiler.native_cache.*
-use compiler.pkg.{pkg_find_root, pkg_read_libs, pkg_read_caps, pkg_read_ffi_policy}
+use compiler.pkg.{pkg_find_root, pkg_read_libs, pkg_read_caps, pkg_read_ffi_policy, pkg_read_dep_grants, pkg_read_grants}
 
 static mut g_native_link_libs: StrVec = 0
 static mut g_native_link_libs_init: i64 = 0
@@ -276,6 +276,18 @@ pub fn native_compile_ex(
     var pkg_ffi_libs = StrVec.new()
     let pkg_ffi_pol = pkg_read_ffi_policy(pkg_root_c, mut pkg_ffi_libs)
     chk_set_pkg_ffi_policy(pkg_ffi_pol, pkg_ffi_libs)
+    var dep_aliases = StrVec.new()
+    var dep_caps = StrVec.new()
+    var dep_ffis = StrVec.new()
+    var dep_ffi_libs = StrVec.new()
+    pkg_read_dep_grants(pkg_root_c, mut dep_aliases, mut dep_caps, mut dep_ffis, mut dep_ffi_libs)
+    chk_set_pkg_dep_grants(dep_aliases, dep_caps, dep_ffis, dep_ffi_libs)
+    var grant_vias = StrVec.new()
+    var grant_caps = StrVec.new()
+    var grant_ffis = StrVec.new()
+    var grant_ffi_libs = StrVec.new()
+    pkg_read_grants(pkg_root_c, mut grant_vias, mut grant_caps, mut grant_ffis, mut grant_ffi_libs)
+    chk_set_pkg_grants(grant_vias, grant_caps, grant_ffis, grant_ffi_libs)
     let errs = if mono_errs > 0 { diag_error_count() } else { check_module(root) }
     let t_chk1 = if prof { time.now_ns() } else { 0 }
     let rendered = diag_render_all(src, path)

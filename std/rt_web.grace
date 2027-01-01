@@ -296,6 +296,14 @@ pub fn grace_sys_fd_poll_read(fd: i64, timeout_ms: i64) -> i64 { let _ = fd; let
 pub fn grace_sys_fd_close(fd: i64) { let _ = fd }
 pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 { let _ = pid; let _ = nohang; -1 }
 pub fn grace_term_is_tty(fd: i64) -> i64 { let _ = fd; 0 }
+pub fn grace_term_color_enabled(fd: i64) -> i64 {
+    let fc = grace_sys_env("FORCE_COLOR")
+    if str.len(fc) > 0 && !str.eq(fc, "0") { return 1 }
+    let cf = grace_sys_env("CLICOLOR_FORCE")
+    if str.len(cf) > 0 && !str.eq(cf, "0") { return 1 }
+    if str.len(grace_sys_env("NO_COLOR")) > 0 { return 0 }
+    0
+}
 pub fn grace_term_size(fd: i64) -> i64 { let _ = fd; (80 << 32) | 24 }
 pub fn grace_term_open_tty() -> i64 { -1 }
 pub fn grace_term_enter_raw(fd: i64, mut saved: Bytes) -> i64 { let _ = fd; saved.clear(); 0 }

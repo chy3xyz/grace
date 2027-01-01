@@ -98,6 +98,7 @@ static mut ML_RT_HTTP_RESP_FREE: i64 = 0
 static mut ML_RT_HTTP_CRESP_FREE: i64 = 0
 static mut ML_RT_EVLOOP_FREE: i64 = 0
 static mut ML_RT_TRAP: i64 = 0
+static mut ML_RT_TRAP_AT: i64 = 0
 static mut ML_RT_ALLOC_STRUCT_SLOW: i64 = 0
 static mut ML_RT_ALLOC: i64 = 0
 static mut ML_RT_ARENA_PUSH: i64 = 0
@@ -428,6 +429,7 @@ fn ml_init_syms() {
     ML_RT_HTTP_CRESP_FREE = sym_intern_str("grace_http_cresp_free")
     ML_RT_EVLOOP_FREE = sym_intern_str("grace_evloop_free")
     ML_RT_TRAP = sym_intern_str("grace_trap")
+    ML_RT_TRAP_AT = sym_intern_str("grace_trap_at")
     ML_RT_ALLOC_STRUCT_SLOW = sym_intern_str("grace_alloc_struct_slow")
     ML_RT_ALLOC = sym_intern_str("grace_alloc")
     ML_RT_ARENA_PUSH = sym_intern_str("grace_arena_push")
@@ -2342,49 +2344,81 @@ fn ml_emit_br_icmp(mut ml: MlCtx, mut m: MirMod, cc: i64, lhs: i64, rhs: i64, tr
     ml.terminated = 1
 }
 
-fn ml_emit_trap_ro(mut ml: MlCtx, mut m: MirMod, kro: i64, mro: i64) {
-    if ml.terminated != 0 { return }
-    let kv = ml_emit_const_str_ro(mut ml, mut m, kro)
-    let mv = ml_emit_const_str_ro(mut ml, mut m, mro)
-    let _ = ml_emit_rt_call2(mut ml, mut m, ML_RT_TRAP, MT_VOID, kv, mv)
+fn ml_emit_trap_call(mut ml: MlCtx, mut m: MirMod, kv: i64, mv: i64, node: i64) {
+    var lv: i64 = -1
+    if node >= 0 {
+        let loc = ast_format_loc_ro(g_n_start[node])
+        if str.len(loc) > 0 { lv = mir_intern_str(mut m, loc) }
+    }
+    if lv >= 0 {
+        let loc_v = ml_emit_const_str_ro(mut ml, mut m, lv)
+        let _ = ml_emit_rt_call3(mut ml, mut m, ML_RT_TRAP_AT, MT_VOID, kv, mv, loc_v)
+    } else {
+        let _ = ml_emit_rt_call2(mut ml, mut m, ML_RT_TRAP, MT_VOID, kv, mv)
+    }
     let _ = mir_emit(mut m, ml.cur_bb, MOP_UNREACHABLE, MT_VOID, 0, -1, -1, -1, -1, 0)
     ml.terminated = 1
 }
 
-fn ml_emit_trap_oob(mut ml: MlCtx, mut m: MirMod) {
+fn ml_emit_trap_ro_at(mut ml: MlCtx, mut m: MirMod, kro: i64, mro: i64, node: i64) {
+    if ml.terminated != 0 { return }
+    let kv = ml_emit_const_str_ro(mut ml, mut m, kro)
+    let mv = ml_emit_const_str_ro(mut ml, mut m, mro)
+    ml_emit_trap_call(mut ml, mut m, kv, mv, node)
+}
+
+fn ml_emit_trap_ro(mut ml: MlCtx, mut m: MirMod, kro: i64, mro: i64) {
+    ml_emit_trap_ro_at(mut ml, mut m, kro, mro, -1)
+}
+
+fn ml_emit_trap_oob_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
     if ml.ro_oob_k < 0 {
         ml.ro_oob_k = mir_intern_str(mut m, "index_oob")
         ml.ro_oob_m = mir_intern_str(mut m, "index out of bounds")
     }
-    ml_emit_trap_ro(mut ml, mut m, ml.ro_oob_k, ml.ro_oob_m)
+    ml_emit_trap_ro_at(mut ml, mut m, ml.ro_oob_k, ml.ro_oob_m, node)
 }
 
-fn ml_emit_trap_ovf(mut ml: MlCtx, mut m: MirMod) {
+fn ml_emit_trap_oob(mut ml: MlCtx, mut m: MirMod) {
+    ml_emit_trap_oob_at(mut ml, mut m, -1)
+}
+
+fn ml_emit_trap_ovf_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
     if ml.ro_ovf_k < 0 {
         ml.ro_ovf_k = mir_intern_str(mut m, "overflow")
         ml.ro_ovf_m = mir_intern_str(mut m, "integer overflow")
     }
-    ml_emit_trap_ro(mut ml, mut m, ml.ro_ovf_k, ml.ro_ovf_m)
+    ml_emit_trap_ro_at(mut ml, mut m, ml.ro_ovf_k, ml.ro_ovf_m, node)
 }
 
-fn ml_emit_trap_div0(mut ml: MlCtx, mut m: MirMod) {
+fn ml_emit_trap_ovf(mut ml: MlCtx, mut m: MirMod) {
+    ml_emit_trap_ovf_at(mut ml, mut m, -1)
+}
+
+fn ml_emit_trap_div0_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
     if ml.ro_div_k < 0 {
         ml.ro_div_k = mir_intern_str(mut m, "div_by_zero")
         ml.ro_div_m = mir_intern_str(mut m, "division by zero")
     }
-    ml_emit_trap_ro(mut ml, mut m, ml.ro_div_k, ml.ro_div_m)
+    ml_emit_trap_ro_at(mut ml, mut m, ml.ro_div_k, ml.ro_div_m, node)
 }
 
-fn ml_emit_trap(mut ml: MlCtx, mut m: MirMod, kind: str, msg: str) {
+fn ml_emit_trap_div0(mut ml: MlCtx, mut m: MirMod) {
+    ml_emit_trap_div0_at(mut ml, mut m, -1)
+}
+
+fn ml_emit_trap_at(mut ml: MlCtx, mut m: MirMod, kind: str, msg: str, node: i64) {
     if ml.terminated != 0 { return }
     let kv = ml_const_str(mut ml, mut m, kind)
     let mv = ml_const_str(mut ml, mut m, msg)
-    let _ = ml_emit_rt_call2(mut ml, mut m, ML_RT_TRAP, MT_VOID, kv, mv)
-    let _ = mir_emit(mut m, ml.cur_bb, MOP_UNREACHABLE, MT_VOID, 0, -1, -1, -1, -1, 0)
-    ml.terminated = 1
+    ml_emit_trap_call(mut ml, mut m, kv, mv, node)
+}
+
+fn ml_emit_trap(mut ml: MlCtx, mut m: MirMod, kind: str, msg: str) {
+    ml_emit_trap_at(mut ml, mut m, kind, msg, -1)
 }
 
 // std.rt_alloc installs one block of state per Linux thread. Keep these
@@ -7872,6 +7906,31 @@ fn ml_emit_rt_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, av: Vec[i64]) ->
         return ml_const_i64(mut ml, mut m, 0)
     }
 
+    // `__rt.cli_term_is_tty()` probes stdin (fd 0) and
+    // `__rt.cli_term_color_enabled()` probes stdout (fd 1) with the platform's
+    // real isatty equivalent. `TERM` alone must never make piped input/output
+    // look interactive (see bootstrap/build.sh CLI smoke test).
+    if str.eq(mth, "cli_term_is_tty") || str.eq(mth, "cli_term_color_enabled") {
+        let tty_rty = ml_lk_to_mty(rt_return_kind(mth))
+        let tty_fd = if str.eq(mth, "cli_term_is_tty") { 0 } else { 1 }
+        let tty_sym = if str.eq(mth, "cli_term_is_tty") { "grace_term_is_tty" } else { "grace_term_color_enabled" }
+        ml.tmp_args.clear()
+        ml.tmp_args.push(ml_const_i64(mut ml, mut m, tty_fd))
+        return ml_emit_rt_call(mut ml, mut m, tty_sym, tty_rty, ml.tmp_args)
+    }
+    if str.eq(mth, "cli_ansi_wrap") && av.len() >= 2 {
+        ml.tmp_args.clear()
+        ml.tmp_args.push(ml_const_i64(mut ml, mut m, 1))
+        let enabled = ml_emit_rt_call(
+            mut ml, mut m, "grace_term_color_enabled", ml_lk_to_mty(LK_BOOL), ml.tmp_args,
+        )
+        ml.tmp_args.clear()
+        ml.tmp_args.push(av[0])
+        ml.tmp_args.push(av[1])
+        ml.tmp_args.push(enabled)
+        return ml_emit_rt_call(mut ml, mut m, "grace_ansi_wrap", ml_lk_to_mty(LK_STR), ml.tmp_args)
+    }
+
     // General `__rt.<name>(...)` -> resolves to `grace_<name>` in MirMod (or ext sym)!
     let rtk = rt_return_kind(mth)
     let rty = ml_lk_to_mty(rtk)
@@ -7883,7 +7942,6 @@ fn ml_emit_rt_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, av: Vec[i64]) ->
     else if str.eq(mth, "net_unix_connect") { sym = "grace_net_unix_connect_raw" }
     else if str.eq(mth, "net_tcp_listen") { sym = "grace_net_tcp_listen_raw" }
     else if str.eq(mth, "net_tcp_accept") { sym = "grace_net_tcp_accept_raw" }
-    else if str.eq(mth, "cli_term_is_tty") { sym = "grace_term_is_tty" }
     else if str.eq(mth, "cli_term_width") { sym = "grace_term_width" }
     else if str.eq(mth, "cli_term_color_enabled") { sym = "grace_term_color_enabled" }
     else if str.eq(mth, "cli_ansi_wrap") { sym = "grace_ansi_wrap" }
@@ -8336,7 +8394,7 @@ fn ml_emit_index_addr(mut ml: MlCtx, mut m: MirMod, id: i64, base: i64, index: i
         let oob_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, lv, ok_bb, oob_bb)
         ml_switch_bb(mut ml, oob_bb)
-        ml_emit_trap_oob(mut ml, mut m)
+        ml_emit_trap_oob_at(mut ml, mut m, id)
         ml_switch_bb(mut ml, ok_bb)
     }
 
@@ -8364,7 +8422,7 @@ fn ml_emit_flat_vec_elem_ptr(mut ml: MlCtx, mut m: MirMod, id: i64, base: i64, i
         let oob_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, lv, ok_bb, oob_bb)
         ml_switch_bb(mut ml, oob_bb)
-        ml_emit_trap_oob(mut ml, mut m)
+        ml_emit_trap_oob_at(mut ml, mut m, id)
         ml_switch_bb(mut ml, ok_bb)
     }
 
@@ -10211,7 +10269,7 @@ fn ml_emit_inline_arr_elem_ptr(mut ml: MlCtx, mut m: MirMod, e: i64, base_e: i64
         let oob_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, ml_const_i64(mut ml, mut m, alen), ok_bb, oob_bb)
         ml_switch_bb(mut ml, oob_bb)
-        ml_emit_trap_oob(mut ml, mut m)
+        ml_emit_trap_oob_at(mut ml, mut m, e)
         ml_switch_bb(mut ml, ok_bb)
     }
     let ep = mir_new_vreg(mut m, MT_PTR)
@@ -11771,7 +11829,7 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
             ml_ce_eval_const_decl(mut ml, sym, it, 0)
             if ml.ce_kind == CE_ERR {
                 g_ml_const_failed.insert(sym, 1)
-                ml_diag_error(mut ml, 
+                ml_diag_error(mut ml,
                     "const_eval",
                     str.concat("cannot evaluate constant `", str.concat(ast_str0(it), str.concat("` at compile time: ", ml.ce_err_msg))),
                     g_n_start[it], g_n_end[it],
@@ -12889,8 +12947,8 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
                         let fail_bb = mir_add_bb(mut m, ml.fid)
                         ml_emit_br(mut ml, mut m, cond, ok_bb, fail_bb)
                         ml_switch_bb(mut ml, fail_bb)
-                        let msg = str.concat("precondition failed in `", str.concat(ast_str0(f), str.concat("` at ", ast_format_loc_ro(g_n_start[ch]))))
-                        ml_emit_trap(mut ml, mut m, "precondition_failed", msg)
+                        let msg = str.concat("precondition failed in `", str.concat(ast_str0(f), "`"))
+                        ml_emit_trap_at(mut ml, mut m, "precondition_failed", msg, ch)
                         ml_switch_bb(mut ml, ok_bb)
                     }
                 }
@@ -13683,9 +13741,9 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
             ml_emit_jmp(mut ml, mut m, ok)
         } else {
             let msg = if b >= 0 && g_n_kind[b] == NK_LIT_STR { ast_str0(b) } else {
-                str.concat("assertion failed at ", ast_format_loc_ro(g_n_start[s]))
+                "assertion failed"
             }
-            ml_emit_trap(mut ml, mut m, "assertion_failed", msg)
+            ml_emit_trap_at(mut ml, mut m, "assertion_failed", msg, s)
         }
         ml_switch_bb(mut ml, ok)
         return
@@ -13735,7 +13793,7 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
         }
         let _ = ml_emit_expr(mut ml, mut m, else_blk)
         if ml.terminated == 0 {
-            ml_emit_trap(mut ml, mut m, "unreachable", "let-else block fell through")
+            ml_emit_trap_at(mut ml, mut m, "unreachable", "let-else block fell through", s)
         }
         // Resume in `ok_bb` with all pattern bindings live in enclosing block
         ml_switch_bb(mut ml, ok_bb)
@@ -14180,7 +14238,7 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         let tr_b = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_SLE, nxt_st, ml_const_i64(mut ml, mut m, ml.budget_steps_limit), ok_b, tr_b)
         ml_switch_bb(mut ml, tr_b)
-        ml_emit_trap(mut ml, mut m, "budget_exceeded", "loop exceeded @budget(max_steps) limit")
+        ml_emit_trap_at(mut ml, mut m, "budget_exceeded", "loop exceeded @budget(max_steps) limit", e)
         ml_switch_bb(mut ml, ok_b)
     }
     if k == NK_FOR {
@@ -16106,7 +16164,7 @@ fn ml_indexed(mut ml: MlCtx, mut m: MirMod, e: i64, aop: i64, val: i64, rk: i64)
             let oob_bb = mir_add_bb(mut m, ml.fid)
             ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, ml_const_i64(mut ml, mut m, alen), ok_bb, oob_bb)
             ml_switch_bb(mut ml, oob_bb)
-            ml_emit_trap_oob(mut ml, mut m)
+            ml_emit_trap_oob_at(mut ml, mut m, idx)
             ml_switch_bb(mut ml, ok_bb)
         }
         let bp = ml_emit_const_arr_ptr(mut ml, mut m, casym)
@@ -17514,6 +17572,7 @@ pub fn mir_lower_module_sharded(
 ) -> bool {
     let prof = sys.has_env("GRACE_PROFILE")
     let t0 = if prof { time.now_ns() } else { 0 }
+    ast_prepare_line_indexes()
     ml_init()
     g_ml_checked_arith = if checked_arith { 1 } else { 0 }
     var c0 = ml_ctx_new(0)
@@ -18466,6 +18525,7 @@ pub fn mir_build_shard_index(
 }
 
 pub fn mir_lower_module(mod_node: i64, checked_arith: bool, is_test_runner: bool) -> MirMod {
+    ast_prepare_line_indexes()
     var master_m = mir_new()
     var shards = Vec[MirMod].new()
     var fn_owner = Vec[i64].new()
