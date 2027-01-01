@@ -19,6 +19,7 @@ use std.http
 use std.http.{HttpServer, Request, Response, HttpClient}
 use std.fs
 use std.sys
+use std.sync.{AtomicI64, Mutex}
 use std.thread
 
 test "std.bits unsigned & 128-bit hardware intrinsics" {
@@ -777,22 +778,22 @@ fn mtls_run_echo(scfg: TlsServerConfig, ccfg: TlsConfig, expect_cn: str, expect_
     var lst = TcpListener.bind("127.0.0.1", 0)
     assert(lst.is_valid(), "mtls listener bind")
     defer { lst.close() }
-    var got_cn = StrVec.new()
-    var srv_rc = Vec[i64].zeroed(1)
-    srv_rc[0] = -99
+    let accept_lst = TcpListener { fd: lst.fd, port: lst.port }
+    let got_cn = Mutex[StrVec].new(StrVec.new())
+    let srv_rc = AtomicI64.new(-99)
     thread.scope(|s| {
         let _ = s.spawn(|| {
-            let sock = lst.accept()
+            let sock = accept_lst.accept()
             sock.set_timeout_ms(3000)
             var srv = TlsStream.accept(sock, scfg)
             defer { srv.close() }
-            if !srv.is_valid() { srv_rc[0] = -1; return }
-            got_cn.push(srv.peer_cn())
+            if !srv.is_valid() { srv_rc.store(-1); return }
+            got_cn.with_lock(|mut v| { v.push(srv.peer_cn()) })
             var req = Bytes.new()
             let n = srv.read_into(mut req, 128)
-            if n <= 0 { srv_rc[0] = -2; return }
-            if !srv.write_all(Bytes.from_str("ack:" + srv.peer_cn() + ":" + req.to_str())) { srv_rc[0] = -3; return }
-            srv_rc[0] = 0
+            if n <= 0 { srv_rc.store(-2); return }
+            if !srv.write_all(Bytes.from_str("ack:" + srv.peer_cn() + ":" + req.to_str())) { srv_rc.store(-3); return }
+            srv_rc.store(0)
         })
         var cli = TlsStream.connect_config("localhost", lst.port, ccfg)
         defer { cli.close() }
@@ -812,10 +813,10 @@ fn mtls_run_echo(scfg: TlsServerConfig, ccfg: TlsConfig, expect_cn: str, expect_
         }
     })
     if expect_ok {
-        assert(srv_rc[0] == 0, "mtls server accepted cleanly")
-        assert(got_cn.len() == 1 && got_cn.get(0) == expect_cn, "mtls server peer CN")
+        assert(srv_rc.load() == 0, "mtls server accepted cleanly")
+        assert(got_cn.with_lock(|v| v.len() == 1 && v.get(0) == expect_cn), "mtls server peer CN")
     } else {
-        assert(srv_rc[0] != 0, "mtls server rejected client")
+        assert(srv_rc.load() != 0, "mtls server rejected client")
     }
 }
 

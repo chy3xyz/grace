@@ -128,7 +128,8 @@ fn pg_check_challenge(tls_cfg: TlsServerConfig, method: i64, plus: bool, prefer:
     var listener = TcpListener.bind("127.0.0.1", 0)
     assert listener.is_valid()
     defer { listener.close() }
-    var peer = thread.spawn(|| { pg_auth_peer(listener, tls_cfg, method, plus, prefer) })
+    let accept_listener = TcpListener { fd: listener.fd, port: listener.port }
+    var peer = thread.spawn(|| { pg_auth_peer(accept_listener, tls_cfg, method, plus, prefer) })
     assert peer.is_valid()
     let policy = if prefer { "prefer" } else { "require" }
     let uri = "postgres://fixture:test@127.0.0.1:" + str.from_i64(listener.port) +
@@ -368,7 +369,8 @@ test "loopback PostgreSQL direct mTLS authenticates ECDSA P-256 and Ed25519 clie
     var lst1 = TcpListener.bind("127.0.0.1", 0)
     assert lst1.is_valid()
     defer { lst1.close() }
-    var t1 = thread.spawn(|| { pg_mtls_cert_peer(lst1, scfg, "grace_ec") })
+    let accept_lst1 = TcpListener { fd: lst1.fd, port: lst1.port }
+    var t1 = thread.spawn(|| { pg_mtls_cert_peer(accept_lst1, scfg, "grace_ec") })
     let cfg1 = PgConfig.parse("postgres://grace_ec@localhost:" + str.from_i64(lst1.port) + "/test?sslmode=verify-full&sslnegotiation=direct")
         .with_tls(TlsConfig.with_ca(ca_pem, ""))
         .with_client_cert_pem(ec_cert, ec_key_sec1)
@@ -390,7 +392,8 @@ test "loopback PostgreSQL direct mTLS authenticates ECDSA P-256 and Ed25519 clie
     var lst2 = TcpListener.bind("127.0.0.1", 0)
     assert lst2.is_valid()
     defer { lst2.close() }
-    var t2 = thread.spawn(|| { pg_mtls_cert_peer(lst2, scfg, "grace_ed") })
+    let accept_lst2 = TcpListener { fd: lst2.fd, port: lst2.port }
+    var t2 = thread.spawn(|| { pg_mtls_cert_peer(accept_lst2, scfg, "grace_ed") })
     let uri2 = "host=localhost port=" + str.from_i64(lst2.port) +
         " user=grace_ed dbname=test sslmode=verify-full sslnegotiation=direct sslrootcert=" +
         pg_kw_quote(ca_p) + " sslcert=" + pg_kw_quote(cert_p) + " sslkey=" + pg_kw_quote(key_p)

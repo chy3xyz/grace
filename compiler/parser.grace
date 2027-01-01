@@ -3892,15 +3892,16 @@ fn parse_fn_item(mut p: ParseCtx, flags_in: i64, owner_sym: i64) -> i64 {
     var flags = flags_in
     p_expect(mut p, TK_FN, "`fn`")
     // `take` is a reserved unary ownership operator (`'take' UnaryExpr`).
-    // p_ident_sym accepts keywords in declaration position, so `fn take(...)`
-    // used to be accepted silently while `take(x)` at any call site parsed as
-    // UOP_TAKE(x), discarding the user function without any diagnostic.
-    // Reject it at the declaration so the failure is explicit and fail-closed.
-    if p.lx.tok_kind[p.pos] == TK_TAKE {
+    // p_ident_sym accepts keywords in declaration position, so top-level
+    // `fn take(...)` used to be accepted silently while `take(x)` at any call
+    // site parsed as UOP_TAKE(x), discarding the function without a diagnostic.
+    // Reject free/extern `fn take` while keeping dot-qualified member methods
+    // (impl/trait/effect/handler `fn take(self)`) valid.
+    if owner_sym == 0 && p_at(p, TK_TAKE) {
         p_diag_error(mut p, "reserved_keyword_fn_name",
-            "`take` is a reserved ownership operator and cannot name a function",
+            "`take` is a reserved ownership operator and cannot name a free function",
             p_start(p), p_end(p),
-            "rename the function; `take expr` always parses as an ownership-transfer unary expression")
+            "rename the function; `take expr` always parses as an ownership-transfer unary expression (member methods like `x.take()` remain valid)")
     }
     let name_sym = p_ident_sym(mut p)
     let gp = parse_generic_params(mut p)

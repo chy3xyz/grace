@@ -3049,6 +3049,11 @@ fn rp_sub_params(mut c: RpCtx, f: i64, call: i64, self_arg: bool, args: i64) {
                 } else if cls == RC_CONT || cls == RC_STR {
                     let li = rp_local_opt(mut c, node)
                     if li >= 0 && rp_read_len(mut c, li) { rp_sub_add(mut c, sym, c.rv, c.rc, -1) }
+                    else if node >= 0 && g_n_kind[node] == NK_ARRAY_LIT { rp_sub_add(mut c, sym, 0, ast_clen(node), -1) }
+                    else {
+                        let fl = rp_const_len(node)
+                        if fl >= 0 { rp_sub_add(mut c, sym, 0, fl, -1) }
+                    }
                 }
             }
         }
@@ -4209,6 +4214,12 @@ fn rp_store(mut c: RpCtx, i: i64) {
     } else if k == RC_CONT || k == RC_STR {
         if c.ln_v >= 0 { rp_set_env(mut c, i * 2 + 1, c.ln_v, c.ln_c) }
         else { rp_set_env(mut c, i * 2 + 1, rp_new(mut c, 0, RP_LENMAX), 0) }
+        let rty: i64 = g_rp_ref[c.base + i]
+        if rty >= 0 {
+            let lv = c.env_v[i * 2 + 1]
+            let lc = c.env_c[i * 2 + 1]
+            rp_refine_assume(mut c, rty, 0, 0, RT_OPAQUE, lv, lc)
+        }
     }
 }
 
@@ -4411,7 +4422,12 @@ fn rp_eval1(mut c: RpCtx, n: i64, tl: i64) {
             rp_res(mut c, v, 0, RT_OPAQUE)
             return
         }
-        if g_rp_a[n] < -1 { rp_const_val(mut c, 0 - g_rp_a[n] - 2, 0); return }
+        if g_rp_a[n] < -1 {
+            rp_const_val(mut c, 0 - g_rp_a[n] - 2, 0)
+            let fl = rp_const_len(n)
+            if fl >= 0 { c.ln_v = 0; c.ln_c = fl }
+            return
+        }
         rp_opaque(mut c, RT_UNK)
         return
     }

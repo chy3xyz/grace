@@ -123,6 +123,9 @@ const MV_INTO: i64 = 1000 // plus a local: like MV_IF_OWNED, for a local that ma
 static mut g_chk_mod_std_ui: i64 = -1
 static mut g_chk_mod_std_simd: i64 = -1
 static mut g_chk_mod_std_collections: i64 = -2
+static mut g_chk_mod_std_sync: i64 = -2
+static mut g_chk_mod_std_thread: i64 = -2
+static mut g_chk_mod_std_task: i64 = -2
 
 // Additional checker-specific well-known SymIds (cached once per process)
 static mut g_chk_syms_inited: i64 = 0
@@ -656,6 +659,7 @@ struct ChkCtx {
     hole_loc: Vec[i64],
     loc_ty_node: Vec[i64], // the type a local is declared with, or -1
     loc_fn_node: Vec[i64], // resolved NK_FN node for locals initialized from a named fn, or -1
+    loc_cl_node: Vec[i64], // NK_CLOSURE or NK_FN node for locals holding a closure/fn value, or -1
     val_ty: HashMap, // expression -> type node of its value, when that has type arguments
     val_el: HashMap, // ... or, for a vector without one, TY_* of its elements and 16 times their TNODE_*
     loc_full: HashMap, // id of a local without a type -> type node of the literal it was given, see `g_lit_full`
@@ -776,9 +780,11 @@ struct ChkCtx {
     cl_hint_p0_ty: i64,
     cl_hint_p1_ty: i64,
     in_sync_lock: i64,
-    chk_race_mode: i64,
     chk_race_lock: i64,
-    in_multi_thread: i64,
+    in_deterministic: i64,
+    len_lo: i64,
+    len_hi: i64,
+    len_has_hi: i64,
     cur_self_split: i64,
     in_use_close: i64,
     closure_loc_base: i64,
@@ -895,6 +901,7 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         hole_loc: Vec[i64].new(),
         loc_ty_node: Vec[i64].with_capacity(64),
         loc_fn_node: Vec[i64].with_capacity(64),
+        loc_cl_node: Vec[i64].with_capacity(64),
         val_ty: HashMap.new(),
         val_el: HashMap.new(),
         loc_full: HashMap.new(),
@@ -1012,9 +1019,11 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         cl_hint_p0_ty: -1,
         cl_hint_p1_ty: -1,
         in_sync_lock: 0,
-        chk_race_mode: 0,
         chk_race_lock: 0,
-        in_multi_thread: 0,
+        in_deterministic: 0,
+        len_lo: 0,
+        len_hi: 0,
+        len_has_hi: 0,
         cur_self_split: 0,
         in_use_close: 0,
         closure_loc_base: 0,
@@ -1265,6 +1274,9 @@ fn chk_init() {
     g_chk_fn_count = 0
     g_chk_mod_std_str = g_mod_by_key.get_or("std.str", -2)
     g_chk_mod_std_collections = g_mod_by_key.get_or("std.collections", -2)
+    g_chk_mod_std_sync = g_mod_by_key.get_or("std.sync", -2)
+    g_chk_mod_std_thread = g_mod_by_key.get_or("std.thread", -2)
+    g_chk_mod_std_task = g_mod_by_key.get_or("std.task", -2)
     g_chk_mod_std_ui = g_mod_by_key.get_or("std.ui", -1)
     g_chk_mod_std_simd = g_mod_by_key.get_or("std.simd", -1)
     if g_chk_inited == 1 {
@@ -1306,6 +1318,16 @@ fn loc_find_sym(mut c: ChkCtx, sym: i64) -> i64 {
     c.sym_to_loc[sym]
 }
 
+fn loc_find_sym_lim(c: ChkCtx, sym: i64, lim: i64) -> i64 {
+    if sym <= 0 || sym >= c.sym_to_loc.len() { return -1 }
+    var idx = c.sym_to_loc[sym]
+    while idx >= 0 && idx >= lim {
+        idx = c.loc_prev[idx]
+    }
+    if idx < c.stat_n { return -1 }
+    idx
+}
+
 fn loc_push_ty(mut c: ChkCtx, sym: i64, flags: i64, prov: i64, cval: i64, ty: i64, tname: i64) {
     let slot = c.loc_flags.len()
     var prev: i64 = -1
@@ -1335,6 +1357,7 @@ fn loc_push_ty(mut c: ChkCtx, sym: i64, flags: i64, prov: i64, cval: i64, ty: i6
     c.loc_velem_tup.push(0)
     c.loc_ty_node.push(-1)
     c.loc_fn_node.push(-1)
+    c.loc_cl_node.push(-1)
     c.loc_stmt_id.push(-1)
     c.loc_blk_depth.push(c.cur_blk_depth)
     c.loc_arena_src.push(0)
@@ -1415,6 +1438,7 @@ fn chk_rt_of_elem(mut c: ChkCtx, ty: i64) -> i64 {
     let t = chk_unwrap_type_alias(mut c, ty)
     let k: i64 = g_n_kind[t]
     if k == NK_TY_REF { return chk_rt_of_elem(mut c, g_n_i1[t]) }
+    if k == NK_TY_REFINED { return chk_rt_of_elem(mut c, g_n_i0[t]) }
     if k == NK_TY_ARRAY { return chk_rt_of_type(mut c, g_n_i0[t]) }
     if k == NK_TY_PATH && g_n_sym1[t] == SYM_VEC && ast_clen(t) > 0 { return chk_rt_of_type(mut c, ast_child(t, 0)) }
     if k == NK_TY_PATH && g_n_sym1[t] == SYM_BYTES { return RT_U8 }
@@ -1529,6 +1553,7 @@ fn loc_truncate(mut c: ChkCtx, mark: i64) {
     c.loc_velem_tup.set_len(mark)
     c.loc_ty_node.set_len(mark)
     c.loc_fn_node.set_len(mark)
+    c.loc_cl_node.set_len(mark)
     c.loc_stmt_id.set_len(mark)
     c.loc_blk_depth.set_len(mark)
     c.loc_arena_src.set_len(mark)
@@ -4956,7 +4981,7 @@ fn chk_scan_closure_free_prov(mut c: ChkCtx, node: i64, param_mark: i64) -> i64 
 }
 
 fn chk_is_non_send_type_name(name: str) -> bool {
-    str.eq(name, "Scope") ||
+    str.eq(name, "Scope") || str.eq(name, "TaskScope") ||
     str.starts_with(name, "LockGuard") || str.starts_with(name, "__mono_LockGuard") || str.starts_with(name, "__mono_gm_std_sync__LockGuard__") ||
     str.starts_with(name, "ReadGuard") || str.starts_with(name, "__mono_ReadGuard") || str.starts_with(name, "__mono_gm_std_sync__ReadGuard__") ||
     str.starts_with(name, "WriteGuard") || str.starts_with(name, "__mono_WriteGuard") || str.starts_with(name, "__mono_gm_std_sync__WriteGuard__")
@@ -5078,75 +5103,344 @@ fn chk_sym_in_vec(v: Vec[i64], sym: i64) -> bool {
     false
 }
 
-fn chk_is_sync_wrapper_tname(c: ChkCtx, tn: i64) -> bool {
-    if tn <= 0 { return false }
-    let s = c_sym_str(c, tn)
-    if str.contains(s, "__Mutex") || str.contains(s, "__RwLock") ||
-        str.contains(s, "__Shared") || str.contains(s, "__Channel") ||
-        str.contains(s, "__AtomicI64") || str.contains(s, "__AtomicBool") ||
-        str.contains(s, "__Condvar") || str.contains(s, "__Barrier") ||
-        str.contains(s, "__Once") || str.contains(s, "__Semaphore")
-    {
-        return true
-    }
-    str.starts_with(s, "Mutex") || str.starts_with(s, "RwLock") ||
-        str.starts_with(s, "AtomicI64") || str.starts_with(s, "AtomicBool") ||
-        str.starts_with(s, "Shared") || str.starts_with(s, "Channel") ||
-        str.starts_with(s, "Condvar") || str.starts_with(s, "Barrier") ||
-        str.starts_with(s, "Once") || str.starts_with(s, "Semaphore")
+// --- Race freedom & !Send capture analysis ----------------------------------
+const SEND_DETACHED: i64 = 1 // thread.spawn, ThreadPool.submit / try_submit
+const SEND_SCOPED: i64   = 2 // thread.Scope.spawn, TaskScope.spawn (outside deterministic)
+const SEND_FN_BODY: i64  = 4 // named fn body passed directly as thread/task callback
+
+fn chk_mth_base_is(mn_raw: str, want: str) -> bool {
+    var m = mn_raw
+    if str.starts_with(m, "__mono_mth_") { m = str.slice(m, 11, str.len(m)) }
+    if str.eq(m, want) { return true }
+    let wl = str.len(want)
+    str.len(m) >= wl + 2 && str.starts_with(m, want) && str.eq(str.slice(m, wl, wl + 2), "__")
 }
 
-fn chk_scan_send_node(mut c: ChkCtx, node: i64, is_move: bool, mut bound: Vec[i64], mut reported: Vec[i64]) {
+fn chk_decl_origin_struct(decl: i64) -> i64 {
+    if decl < 0 || g_n_kind[decl] != NK_STRUCT { return -1 }
+    let orig = mono_origin_tmpl_ro(g_n_sym0[decl])
+    if orig >= 0 && g_n_kind[orig] == NK_STRUCT { return orig }
+    decl
+}
+
+fn chk_origin_struct_decl(mut c: ChkCtx, tnode: i64, tn: i64) -> i64 {
+    if tn > 0 {
+        let orig_tn = mono_origin_tmpl_ro(tn)
+        if orig_tn >= 0 && g_n_kind[orig_tn] == NK_STRUCT { return orig_tn }
+    }
+    var decl: i64 = -1
+    if tnode >= 1 && g_n_kind[tnode - 1] == NK_STRUCT {
+        decl = tnode - 1
+    } else if tn > 0 {
+        decl = chk_resolve_struct_node(mut c, tn)
+    }
+    chk_decl_origin_struct(decl)
+}
+
+fn chk_is_std_mod_struct(mut c: ChkCtx, tnode: i64, tn: i64, want_mod: i64, want_name: str) -> bool {
+    if want_mod < 0 { return false }
+    let orig = chk_origin_struct_decl(mut c, tnode, tn)
+    orig >= 0 && g_n_mod[orig] == want_mod && str.eq(c_sym_str(c, g_n_sym0[orig]), want_name)
+}
+
+fn chk_is_std_sync_wrapper(mut c: ChkCtx, tnode: i64, tn: i64) -> bool {
+    let orig = chk_origin_struct_decl(mut c, tnode, tn)
+    if orig < 0 { return false }
+    let om: i64 = g_n_mod[orig]
+    let s = c_sym_str(c, g_n_sym0[orig])
+    if g_chk_mod_std_sync >= 0 && om == g_chk_mod_std_sync {
+        return str.eq(s, "Mutex") || str.eq(s, "RwLock") ||
+            str.eq(s, "AtomicI64") || str.eq(s, "AtomicBool") ||
+            str.eq(s, "RawMutex") || str.eq(s, "RawRwLock") ||
+            str.eq(s, "Shared") || str.eq(s, "Channel") ||
+            str.eq(s, "Condvar") || str.eq(s, "Barrier") ||
+            str.eq(s, "Once") || str.eq(s, "Semaphore")
+    }
+    if g_chk_mod_std_thread >= 0 && om == g_chk_mod_std_thread {
+        return str.eq(s, "Scope") || str.eq(s, "ThreadPool")
+    }
+    if g_chk_mod_std_task >= 0 && om == g_chk_mod_std_task {
+        return str.eq(s, "TaskScope")
+    }
+    false
+}
+
+fn chk_collect_pat_syms(pat: i64, mut bound: Vec[i64]) {
+    if pat < 0 { return }
+    let pk: i64 = g_n_kind[pat]
+    if pk == NK_PAT_IDENT {
+        let s: i64 = g_n_sym0[pat]
+        if s > 0 { bound.push(s) }
+        return
+    }
+    if pk == NK_PAT_VARIANT || pk == NK_PAT_TUPLE || pk == NK_PAT_OR {
+        var i: i64 = 0
+        while i < ast_clen(pat) {
+            chk_collect_pat_syms(ast_child(pat, i), mut bound)
+            i += 1
+        }
+    }
+}
+
+fn chk_cl_loc_find_decl(syms: Vec[i64], decls: Vec[i64], sym: i64) -> i64 {
+    var i = syms.len() - 1
+    while i >= 0 {
+        if syms[i] == sym { return decls[i] }
+        i -= 1
+    }
+    -1
+}
+
+fn chk_race_expr_struct_decl(mut c: ChkCtx, e: i64, bound: Vec[i64], loc_lim: i64,
+                             cl_syms: Vec[i64], cl_decls: Vec[i64], depth: i64) -> i64 {
+    if e < 0 || depth > 8 { return -1 }
+    let k: i64 = g_n_kind[e]
+    if k == NK_UNARY && (g_n_i0[e] == UOP_TAKE || g_n_i0[e] == UOP_MUT) {
+        return chk_race_expr_struct_decl(mut c, g_n_i1[e], bound, loc_lim, cl_syms, cl_decls, depth + 1)
+    }
+    if k == NK_BLOCK && ast_clen(e) == 0 && g_n_i0[e] >= 0 {
+        return chk_race_expr_struct_decl(mut c, g_n_i0[e], bound, loc_lim, cl_syms, cl_decls, depth + 1)
+    }
+    if k == NK_STRUCT_LIT {
+        return chk_resolve_struct_node(mut c, g_n_sym0[e])
+    }
+    if k == NK_PATH {
+        let sym: i64 = g_n_sym0[e]
+        let cl_d = chk_cl_loc_find_decl(cl_syms, cl_decls, sym)
+        if cl_d >= 0 { return cl_d }
+        if chk_sym_in_vec(bound, sym) { return -1 }
+        let li = loc_find_sym_lim(c, sym, loc_lim)
+        if li >= 0 {
+            let tn: i64 = c.loc_tnode[li]
+            if tn >= 1 && g_n_kind[tn - 1] == NK_STRUCT { return tn - 1 }
+            if c.loc_tname[li] > 0 { return chk_resolve_struct_node(mut c, c.loc_tname[li]) }
+            return -1
+        }
+        let gsym = c_resolve_local_sym(mut c, c.cur_mod, sym)
+        if gsym >= 0 && (g_n_kind[gsym] == NK_STATIC || g_n_kind[gsym] == NK_CONST) {
+            let gk = (c.res_mod << 32) | (c.res_sym & 0xFFFFFFFF)
+            let gtnode = g_global_tnode.get_or(gk, 0)
+            if gtnode >= 1 && g_n_kind[gtnode - 1] == NK_STRUCT { return gtnode - 1 }
+            let gtn = g_global_tn.get_or(gk, 0)
+            if gtn > 0 {
+                let sm = c.cur_mod
+                c.cur_mod = c.res_mod
+                let sd = chk_resolve_struct_node(mut c, gtn)
+                c.cur_mod = sm
+                return sd
+            }
+        }
+        return -1
+    }
+    if k == NK_FIELD_ACCESS {
+        let base: i64 = g_n_i0[e]
+        if base >= 0 && g_n_kind[base] == NK_PATH {
+            let bsym: i64 = g_n_sym0[base]
+            if !chk_sym_in_vec(bound, bsym) && loc_find_sym_lim(c, bsym, loc_lim) < 0 {
+                let tmod = mod_resolve_alias_sym(c.cur_mod, bsym)
+                if tmod >= 0 {
+                    let mem = c_resolve_member_sym(mut c, tmod, g_n_sym0[e])
+                    if mem >= 0 && (g_n_kind[mem] == NK_STATIC || g_n_kind[mem] == NK_CONST) {
+                        let gk = (c.res_mod << 32) | (c.res_sym & 0xFFFFFFFF)
+                        let gtnode = g_global_tnode.get_or(gk, 0)
+                        if gtnode >= 1 && g_n_kind[gtnode - 1] == NK_STRUCT { return gtnode - 1 }
+                        let gtn = g_global_tn.get_or(gk, 0)
+                        if gtn > 0 {
+                            let sm = c.cur_mod
+                            c.cur_mod = c.res_mod
+                            let sd = chk_resolve_struct_node(mut c, gtn)
+                            c.cur_mod = sm
+                            return sd
+                        }
+                    }
+                    return -1
+                }
+            }
+        }
+        let bdecl = chk_race_expr_struct_decl(mut c, base, bound, loc_lim, cl_syms, cl_decls, depth + 1)
+        if bdecl >= 0 {
+            let fnode = chk_find_struct_field(bdecl, g_n_sym0[e])
+            if fnode >= 0 {
+                let sm = c.cur_mod
+                if g_n_mod[bdecl] >= 0 { c.cur_mod = g_n_mod[bdecl] }
+                let ftn = chk_tnode_from_type_node(mut c, g_n_i0[fnode])
+                c.cur_mod = sm
+                if ftn >= 1 && g_n_kind[ftn - 1] == NK_STRUCT { return ftn - 1 }
+            }
+        }
+        return -1
+    }
+    if k == NK_METHOD_CALL {
+        let rdecl = chk_race_expr_struct_decl(mut c, g_n_i0[e], bound, loc_lim, cl_syms, cl_decls, depth + 1)
+        if rdecl >= 0 {
+            let mfn = chk_impl_method_by_tnode(rdecl + 1, g_n_sym0[e])
+            if mfn >= 0 && g_n_i1[mfn] >= 0 {
+                let sm = c.cur_mod
+                if g_n_mod[mfn] >= 0 { c.cur_mod = g_n_mod[mfn] }
+                let rtn = chk_tnode_from_type_node(mut c, g_n_i1[mfn])
+                c.cur_mod = sm
+                if rtn >= 1 && g_n_kind[rtn - 1] == NK_STRUCT { return rtn - 1 }
+            }
+        }
+        return -1
+    }
+    -1
+}
+
+fn chk_is_excl_closure_lock_call(mut c: ChkCtx, mcall: i64, bound: Vec[i64], loc_lim: i64,
+                                 cl_syms: Vec[i64], cl_decls: Vec[i64]) -> bool {
+    if mcall < 0 || g_n_kind[mcall] != NK_METHOD_CALL || g_chk_mod_std_sync < 0 { return false }
+    let rdecl = chk_race_expr_struct_decl(mut c, g_n_i0[mcall], bound, loc_lim, cl_syms, cl_decls, 0)
+    let orig = chk_decl_origin_struct(rdecl)
+    if orig < 0 || g_n_mod[orig] != g_chk_mod_std_sync { return false }
+    let tname = c_sym_str(c, g_n_sym0[orig])
+    let mname = c_sym_str(c, g_n_sym0[mcall])
+    if str.eq(tname, "Mutex") {
+        return chk_mth_base_is(mname, "with_lock") || chk_mth_base_is(mname, "try_with_lock")
+    }
+    if str.eq(tname, "RwLock") {
+        // Only exclusive write locks serialize concurrent writers; shared read/try_read do NOT!
+        return chk_mth_base_is(mname, "write") || chk_mth_base_is(mname, "try_write")
+    }
+    false
+}
+
+/// Returns: 1 = unconditional lexical guard (Mutex.lock / RwLock.write_lock),
+///          2 = fallible guard (try_lock / try_lock_ns / try_write_lock / try_write_lock_ns),
+///          0 = not a guard acquisition.
+fn chk_lex_guard_acquire_kind(mut c: ChkCtx, init: i64, bound: Vec[i64], loc_lim: i64,
+                              cl_syms: Vec[i64], cl_decls: Vec[i64]) -> i64 {
+    if init < 0 || g_n_kind[init] != NK_METHOD_CALL || g_chk_mod_std_sync < 0 { return 0 }
+    let rdecl = chk_race_expr_struct_decl(mut c, g_n_i0[init], bound, loc_lim, cl_syms, cl_decls, 0)
+    let orig = chk_decl_origin_struct(rdecl)
+    if orig < 0 || g_n_mod[orig] != g_chk_mod_std_sync { return 0 }
+    let tname = c_sym_str(c, g_n_sym0[orig])
+    let mname = c_sym_str(c, g_n_sym0[init])
+    if str.eq(tname, "Mutex") {
+        if chk_mth_base_is(mname, "lock") { return 1 }
+        if chk_mth_base_is(mname, "try_lock") || chk_mth_base_is(mname, "try_lock_ns") { return 2 }
+    } else if str.eq(tname, "RwLock") {
+        if chk_mth_base_is(mname, "write_lock") { return 1 }
+        if chk_mth_base_is(mname, "try_write_lock") || chk_mth_base_is(mname, "try_write_lock_ns") { return 2 }
+    }
+    0
+}
+
+fn chk_raw_lock_key(mut c: ChkCtx, mcall: i64, is_acquire: bool, is_try: bool,
+                    bound: Vec[i64], loc_lim: i64, cl_syms: Vec[i64], cl_decls: Vec[i64]) -> i64 {
+    if mcall < 0 || g_n_kind[mcall] != NK_METHOD_CALL || g_chk_mod_std_sync < 0 { return 0 }
+    let recv: i64 = g_n_i0[mcall]
+    if recv < 0 || g_n_kind[recv] != NK_PATH { return 0 }
+    let rdecl = chk_race_expr_struct_decl(mut c, recv, bound, loc_lim, cl_syms, cl_decls, 0)
+    let orig = chk_decl_origin_struct(rdecl)
+    if orig < 0 || g_n_mod[orig] != g_chk_mod_std_sync { return 0 }
+    let tname = c_sym_str(c, g_n_sym0[orig])
+    let mname = c_sym_str(c, g_n_sym0[mcall])
+    let rsym: i64 = g_n_sym0[recv]
+    if is_acquire {
+        if str.eq(tname, "RawMutex") {
+            if !is_try && chk_mth_base_is(mname, "lock") { return 0 - rsym }
+            if is_try && (chk_mth_base_is(mname, "try_lock") || chk_mth_base_is(mname, "try_lock_ns")) { return 0 - rsym }
+        } else if str.eq(tname, "RawRwLock") {
+            if !is_try && chk_mth_base_is(mname, "write_lock") { return 0 - rsym }
+            if is_try && (chk_mth_base_is(mname, "try_write_lock") || chk_mth_base_is(mname, "try_write_lock_ns")) { return 0 - rsym }
+        }
+    } else {
+        if str.eq(tname, "LockGuard") && chk_mth_base_is(mname, "unlock") { return rsym }
+        if str.eq(tname, "WriteGuard") && (chk_mth_base_is(mname, "unlock") || chk_mth_base_is(mname, "downgrade")) { return rsym }
+        if str.eq(tname, "RawMutex") && chk_mth_base_is(mname, "unlock") { return 0 - rsym }
+        if str.eq(tname, "RawRwLock") && (chk_mth_base_is(mname, "write_unlock") || chk_mth_base_is(mname, "downgrade")) { return 0 - rsym }
+    }
+    0
+}
+
+fn chk_lex_lock_release_key(mut c: ChkCtx, key: i64, mut lex_locks: Vec[i64]) {
+    if key == 0 { return }
+    var i = lex_locks.len() - 1
+    while i >= 0 {
+        if lex_locks[i] == key {
+            lex_locks[i] = 0
+            if c.chk_race_lock > 0 { c.chk_race_lock -= 1 }
+            return
+        }
+        i -= 1
+    }
+}
+
+fn chk_cond_excl_lock_key(mut c: ChkCtx, cond: i64, bound: Vec[i64], loc_lim: i64,
+                          cl_syms: Vec[i64], cl_decls: Vec[i64], try_guards: Vec[i64]) -> i64 {
+    if cond < 0 { return 0 }
+    if g_n_kind[cond] == NK_METHOD_CALL {
+        let recv: i64 = g_n_i0[cond]
+        if recv >= 0 && g_n_kind[recv] == NK_PATH && g_n_sym0[cond] > 0 &&
+            chk_mth_base_is(c_sym_str(c, g_n_sym0[cond]), "is_locked") &&
+            chk_sym_in_vec(try_guards, g_n_sym0[recv])
+        {
+            return g_n_sym0[recv]
+        }
+        return chk_raw_lock_key(mut c, cond, true, true, bound, loc_lim, cl_syms, cl_decls)
+    }
+    0
+}
+
+fn chk_is_copy_capture_val(c: ChkCtx, li: i64) -> bool {
+    let fl: i64 = c.loc_flags[li]
+    if (fl & LF_REF) != 0 { return false }
+    let ty: i64 = c.loc_ty[li]
+    ty == TY_INT || ty == TY_FLOAT || ty == TY_BOOL || ty == TY_STR ||
+        ty == TY_UNIT || ty == TY_SIMD || ty == TY_FN || ty == TY_ANY
+}
+
+fn chk_local_is_mut_shared(c: ChkCtx, li: i64) -> bool {
+    let fl: i64 = c.loc_flags[li]
+    if (fl & LF_MUT) != 0 { return true }
+    if (fl & LF_ALIAS) != 0 {
+        let o = chk_owner_of(c, li) - 1
+        if o >= c.stat_n && (c.loc_flags[o] & LF_MUT) != 0 { return true }
+    }
+    false
+}
+
+fn chk_report_static_mut_race(mut c: ChkCtx, mod_id: i64, sym: i64, node: i64, label: str, mut rep_static: Vec[i64]) {
+    let gk = (mod_id << 32) | (sym & 0xFFFFFFFF)
+    if chk_sym_in_vec(rep_static, gk) { return }
+    let gm = g_global_mut.get_or(gk, 0)
+    if gm == 2 {
+        rep_static.push(gk)
+        c_diag_error(mut c,
+            "static_mut_data_race",
+            str.concat("mutable static `", str.concat(label, "` is shared across concurrent threads without synchronization")),
+            g_n_start[node], g_n_end[node],
+            "use std.sync.Shared[Mutex[T]] / AtomicI64, or guard access with an exclusive lock (Mutex.with_lock / RwLock.write / Mutex.lock)"
+        )
+    }
+}
+
+fn chk_scan_send_node(mut c: ChkCtx, node: i64, send_mode: i64, is_move: bool, loc_lim: i64,
+                      mut bound: Vec[i64], mut reported: Vec[i64], mut rep_static: Vec[i64],
+                      mut lex_locks: Vec[i64], mut try_guards: Vec[i64],
+                      mut cl_syms: Vec[i64], mut cl_decls: Vec[i64], mut visited_cls: Vec[i64]) {
     if node < 0 { return }
     let k: i64 = g_n_kind[node]
     if k == NK_PATH {
         let sym: i64 = g_n_sym0[node]
-        if chk_sym_in_vec(bound, sym) || chk_sym_in_vec(reported, sym) { return }
-        // Prototype P1: race freedom for mutable statics captured by detached
-        // thread closures. Grace has no unannotated ambient mutable state;
-        // unsynchronized shared static mut across real OS threads is a data race.
-        // Deterministic task.scope/task.deterministic remains single-threaded.
-        if c.chk_race_mode != 0 {
+        if chk_sym_in_vec(bound, sym) { return }
+        let li = if (send_mode & SEND_FN_BODY) != 0 { -1 } else { loc_find_sym_lim(c, sym, loc_lim) }
+        if li < 0 {
             if c.chk_race_lock == 0 {
                 let gsym = c_resolve_local_sym(mut c, c.cur_mod, sym)
-                if gsym >= 0 {
-                    let gm = g_global_mut.get_or((c.res_mod << 32) | (c.res_sym & 0xFFFFFFFF), 0)
-                    if gm == 2 {
-                        reported.push(sym)
-                        c_diag_error(mut c,
-                            "static_mut_data_race",
-                            str.concat("mutable static `", str.concat(c_sym_str(c, sym), "` is shared across a detached thread without synchronization")),
-                            g_n_start[node], g_n_end[node],
-                            "use std.sync.Shared[Mutex[T]] / AtomicI64, or guard the access with with_lock / read / write"
-                        )
-                    }
-                }
-                if c.chk_race_mode >= 2 {
-                    // Under `with task.multi_thread()`, `TaskScope.spawn` runs
-                    // child tasks on real OS threads; borrowed outer `var`
-                    // bindings are a data race unless lock-guarded. Deterministic
-                    // `task.deterministic` never reaches this mode.
-                    let li = loc_find_sym(mut c, sym)
-                    if li >= 0 && (c.loc_flags[li] & LF_MUT) != 0 &&
-                        !chk_is_sync_wrapper_tname(c, c.loc_tname[li]) {
-                        reported.push(sym)
-                        c_diag_error(mut c,
-                            "captured_mut_data_race",
-                            str.concat("mutable binding `", str.concat(c_sym_str(c, sym), "` is shared across multi-threaded child tasks without synchronization")),
-                            g_n_start[node], g_n_end[node],
-                            "wrap shared mutable state in std.sync.Mutex[T] / AtomicI64, or guard the access with with_lock / read / write"
-                        )
-                    }
+                if gsym >= 0 && g_n_kind[gsym] == NK_STATIC {
+                    chk_report_static_mut_race(mut c, c.res_mod, c.res_sym, node, c_sym_str(c, sym), mut rep_static)
                 }
             }
             return
         }
-        let li = loc_find_sym(mut c, sym)
-        if li < 0 { return }
+        if chk_sym_in_vec(reported, sym) { return }
         let fl: i64 = c.loc_flags[li]
         let tn: i64 = c.loc_tname[li]
         let tnode: i64 = c.loc_tnode[li]
-        if (fl & LF_REF) != 0 {
+        let is_detached = (send_mode & SEND_DETACHED) != 0
+        if is_detached && (fl & LF_REF) != 0 {
             reported.push(sym)
             c_diag_error(mut c,
                 "non_send_capture",
@@ -5156,7 +5450,9 @@ fn chk_scan_send_node(mut c: ChkCtx, node: i64, is_move: bool, mut bound: Vec[i6
             )
             return
         }
-        if chk_is_non_send_tnode(mut c, tnode, tn) {
+        let is_scope_handle = chk_is_std_mod_struct(mut c, tnode, tn, g_chk_mod_std_thread, "Scope") ||
+            chk_is_std_mod_struct(mut c, tnode, tn, g_chk_mod_std_task, "TaskScope")
+        if (is_detached || !is_scope_handle) && chk_is_non_send_tnode(mut c, tnode, tn) {
             reported.push(sym)
             c_diag_error(mut c,
                 "non_send_capture",
@@ -5166,7 +5462,7 @@ fn chk_scan_send_node(mut c: ChkCtx, node: i64, is_move: bool, mut bound: Vec[i6
             )
             return
         }
-        if !is_move && tn > 0 && chk_is_unmoved_container_name(c_sym_str(c, tn)) {
+        if is_detached && !is_move && tn > 0 && chk_is_unmoved_container_name(c_sym_str(c, tn)) {
             reported.push(sym)
             c_diag_error(mut c,
                 "non_send_capture",
@@ -5174,104 +5470,386 @@ fn chk_scan_send_node(mut c: ChkCtx, node: i64, is_move: bool, mut bound: Vec[i6
                 g_n_start[node], g_n_end[node],
                 "use `move || { ... }` to transfer ownership into the thread, `thread.scope` to borrow safely, or `Shared[Mutex[T]]`"
             )
+            return
+        }
+        if c.chk_race_lock == 0 && g_mod_is_rt[c.cur_mod] == 0 {
+            let exclusively_moved = is_move &&
+                chk_is_noncopy_type(c.loc_ty[li], tn, tnode, c.loc_tup[li]) &&
+                (fl & (LF_REF | LF_BORROWED | LF_ALIAS)) == 0 &&
+                ((fl & LF_PARAM) == 0 || (fl & LF_TAKE_PARAM) != 0)
+            if !exclusively_moved && !chk_is_copy_capture_val(c, li) &&
+                !chk_is_std_sync_wrapper(mut c, tnode, tn) &&
+                chk_local_is_mut_shared(c, li)
+            {
+                reported.push(sym)
+                c_diag_error(mut c,
+                    "captured_mut_data_race",
+                    str.concat("mutable binding `", str.concat(c_sym_str(c, sym), "` is shared across concurrent threads without synchronization")),
+                    g_n_start[node], g_n_end[node],
+                    "wrap shared mutable state in std.sync.Mutex[T] / AtomicI64, guard access with an exclusive lock, or transfer ownership with `move ||`"
+                )
+            }
         }
         return
     }
+    if k == NK_FIELD_ACCESS {
+        let base: i64 = g_n_i0[node]
+        if base >= 0 && g_n_kind[base] == NK_PATH {
+            let bsym: i64 = g_n_sym0[base]
+            if !chk_sym_in_vec(bound, bsym) &&
+                ((send_mode & SEND_FN_BODY) != 0 || loc_find_sym_lim(c, bsym, loc_lim) < 0)
+            {
+                let tmod = mod_resolve_alias_sym(c.cur_mod, bsym)
+                if tmod >= 0 {
+                    if c.chk_race_lock == 0 {
+                        let mem = c_resolve_member_sym(mut c, tmod, g_n_sym0[node])
+                        if mem >= 0 && g_n_kind[mem] == NK_STATIC {
+                            let lbl = str.concat(c_sym_str(c, bsym), str.concat(".", c_sym_str(c, g_n_sym0[node])))
+                            chk_report_static_mut_race(mut c, c.res_mod, c.res_sym, node, lbl, mut rep_static)
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        chk_scan_send_node(mut c, base, send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        return
+    }
     if k == NK_BLOCK {
-        let mark = bound.len()
+        let b_mark = bound.len()
+        let lex_mark = lex_locks.len()
+        let tg_mark = try_guards.len()
+        let cl_mark = cl_syms.len()
         var i: i64 = 0
         while i < ast_clen(node) {
             let st = ast_child(node, i)
             let sk: i64 = g_n_kind[st]
             if sk == NK_STMT_LET || sk == NK_STMT_VAR {
-                chk_scan_send_node(mut c, g_n_i1[st], is_move, mut bound, mut reported)
-                if ast_clen(st) > 0 { chk_scan_send_node(mut c, ast_child(st, 0), is_move, mut bound, mut reported) }
-                bound.push(g_n_sym0[st])
+                let init_e: i64 = g_n_i1[st]
+                chk_scan_send_node(mut c, init_e, send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+                if ast_clen(st) > 0 {
+                    chk_scan_send_node(mut c, ast_child(st, 0), send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+                }
+                let bsym: i64 = g_n_sym0[st]
+                let init_decl = if bsym > 0 { chk_race_expr_struct_decl(mut c, init_e, bound, loc_lim, cl_syms, cl_decls, 0) } else { -1 }
+                let gk = if bsym > 0 { chk_lex_guard_acquire_kind(mut c, init_e, bound, loc_lim, cl_syms, cl_decls) } else { 0 }
+                if g_n_i3[st] >= 0 { chk_collect_pat_syms(g_n_i3[st], mut bound) }
+                if bsym > 0 {
+                    bound.push(bsym)
+                    if init_decl >= 0 {
+                        cl_syms.push(bsym)
+                        cl_decls.push(init_decl)
+                    }
+                    if gk == 1 {
+                        lex_locks.push(bsym)
+                        c.chk_race_lock += 1
+                    } else if gk == 2 {
+                        try_guards.push(bsym)
+                    }
+                }
             } else {
-                chk_scan_send_node(mut c, st, is_move, mut bound, mut reported)
+                chk_scan_send_node(mut c, st, send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
             }
             i += 1
         }
-        chk_scan_send_node(mut c, g_n_i0[node], is_move, mut bound, mut reported)
-        bound.set_len(mark)
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        var li_k = lex_mark
+        while li_k < lex_locks.len() {
+            if lex_locks[li_k] != 0 && c.chk_race_lock > 0 { c.chk_race_lock -= 1 }
+            li_k += 1
+        }
+        lex_locks.set_len(lex_mark)
+        try_guards.set_len(tg_mark)
+        cl_syms.set_len(cl_mark)
+        cl_decls.set_len(cl_mark)
+        bound.set_len(b_mark)
         return
     }
-    if k == NK_STMT_EXPR || k == NK_RETURN || k == NK_THROW || k == NK_STMT_DEFER ||
-        k == NK_FIELD_ACCESS || k == NK_CAST || k == NK_IS ||
-        k == NK_TRY || k == NK_COMPTIME || k == NK_WITH || k == NK_HANDLE
+    if k == NK_STMT_DEFER {
+        // Deferred cleanup runs at scope exit, so unlocking inside `defer` must not
+        // prematurely clear locks held for the rest of the current block.
+        let saved_lk = c.chk_race_lock
+        var d_locks = Vec[i64].with_capacity(lex_locks.len())
+        var di: i64 = 0
+        while di < lex_locks.len() { d_locks.push(lex_locks[di]); di += 1 }
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut d_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        c.chk_race_lock = saved_lk
+        return
+    }
+    if k == NK_STMT_EXPR || k == NK_RETURN || k == NK_BREAK || k == NK_THROW ||
+        k == NK_BECOME || k == NK_CAST || k == NK_IS || k == NK_TRY || k == NK_COMPTIME ||
+        k == NK_VNODE_TEXT || k == NK_VNODE_RAW || k == NK_VNODE_COMP || k == NK_VNODE_CODE || k == NK_VNODE_STMT || k == NK_VATTR
     {
-        chk_scan_send_node(mut c, g_n_i0[node], is_move, mut bound, mut reported)
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        return
+    }
+    if k == NK_LOOP {
+        let pre_lk = c.chk_race_lock
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        if c.chk_race_lock < pre_lk {
+            chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        }
+        return
+    }
+    if k == NK_WHILE {
+        let pre_lk = c.chk_race_lock
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        chk_scan_send_node(mut c, g_n_i1[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        if c.chk_race_lock < pre_lk {
+            chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+            chk_scan_send_node(mut c, g_n_i1[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        }
+        return
+    }
+    if k == NK_FOR {
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        let b_mark = bound.len()
+        if g_n_sym0[node] > 0 { bound.push(g_n_sym0[node]) }
+        let pre_lk = c.chk_race_lock
+        chk_scan_send_node(mut c, g_n_i1[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        if c.chk_race_lock < pre_lk {
+            chk_scan_send_node(mut c, g_n_i1[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        }
+        bound.set_len(b_mark)
+        return
+    }
+    if k == NK_CATCH {
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        let b_mark = bound.len()
+        if g_n_sym0[node] > 0 { bound.push(g_n_sym0[node]) }
+        chk_scan_send_node(mut c, g_n_i1[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        bound.set_len(b_mark)
+        return
+    }
+    if k == NK_WITH {
+        var i: i64 = 0
+        while i < ast_clen(node) {
+            chk_scan_send_node(mut c, ast_child(node, i), send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+            i += 1
+        }
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        return
+    }
+    if k == NK_HANDLE {
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        var i: i64 = 0
+        while i < ast_clen(node) {
+            let h = ast_child(node, i)
+            if g_n_kind[h] == NK_HANDLER {
+                var j: i64 = 0
+                while j < ast_clen(h) {
+                    let m = ast_child(h, j)
+                    if g_n_kind[m] == NK_FN {
+                        let b_mark = bound.len()
+                        var pi: i64 = 0
+                        while pi < ast_clen(m) {
+                            let p = ast_child(m, pi)
+                            if g_n_kind[p] == NK_PARAM && g_n_sym0[p] > 0 { bound.push(g_n_sym0[p]) }
+                            pi += 1
+                        }
+                        chk_scan_send_node(mut c, g_n_i2[m], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+                        bound.set_len(b_mark)
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
         return
     }
     if k == NK_UNARY {
-        chk_scan_send_node(mut c, g_n_i1[node], is_move, mut bound, mut reported)
+        let inner: i64 = g_n_i1[node]
+        chk_scan_send_node(mut c, inner, send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        if g_n_i0[node] == UOP_TAKE && inner >= 0 && g_n_kind[inner] == NK_PATH {
+            chk_lex_lock_release_key(mut c, g_n_sym0[inner], mut lex_locks)
+        }
         return
     }
     if k == NK_BINARY || k == NK_ASSIGN {
-        chk_scan_send_node(mut c, g_n_i1[node], is_move, mut bound, mut reported)
-        chk_scan_send_node(mut c, g_n_i2[node], is_move, mut bound, mut reported)
+        chk_scan_send_node(mut c, g_n_i1[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        chk_scan_send_node(mut c, g_n_i2[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
         return
     }
-    if k == NK_INDEX || k == NK_WHILE || k == NK_FOR || k == NK_RANGE || k == NK_CATCH ||
-        k == NK_STMT_CHECK || k == NK_STMT_ASSERT
-    {
-        chk_scan_send_node(mut c, g_n_i0[node], is_move, mut bound, mut reported)
-        chk_scan_send_node(mut c, g_n_i1[node], is_move, mut bound, mut reported)
+    if k == NK_INDEX || k == NK_RANGE || k == NK_STMT_CHECK || k == NK_STMT_ASSERT {
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        chk_scan_send_node(mut c, g_n_i1[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
         return
     }
     if k == NK_IF {
-        chk_scan_send_node(mut c, g_n_i0[node], is_move, mut bound, mut reported)
-        chk_scan_send_node(mut c, g_n_i1[node], is_move, mut bound, mut reported)
-        chk_scan_send_node(mut c, g_n_i2[node], is_move, mut bound, mut reported)
+        let cond: i64 = g_n_i0[node]
+        chk_scan_send_node(mut c, cond, send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        let cond_key = chk_cond_excl_lock_key(mut c, cond, bound, loc_lim, cl_syms, cl_decls, try_guards)
+        let snap_len = lex_locks.len()
+        let snap_cnt = c.chk_race_lock
+        var snap = Vec[i64].with_capacity(snap_len)
+        var si: i64 = 0
+        while si < snap_len { snap.push(lex_locks[si]); si += 1 }
+        if cond_key != 0 {
+            lex_locks.push(cond_key)
+            c.chk_race_lock += 1
+        }
+        chk_scan_send_node(mut c, g_n_i1[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        if cond_key != 0 {
+            if snap_len < lex_locks.len() && lex_locks[snap_len] != 0 && c.chk_race_lock > 0 { c.chk_race_lock -= 1 }
+        }
+        var then_locks = Vec[i64].with_capacity(snap_len)
+        si = 0
+        while si < snap_len { then_locks.push(lex_locks[si]); si += 1 }
+        lex_locks.set_len(snap_len)
+        si = 0
+        while si < snap_len { lex_locks[si] = snap[si]; si += 1 }
+        c.chk_race_lock = snap_cnt
+        if g_n_i2[node] >= 0 {
+            chk_scan_send_node(mut c, g_n_i2[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        }
+        si = 0
+        while si < snap_len {
+            if lex_locks[si] != 0 && then_locks[si] == 0 {
+                lex_locks[si] = 0
+                if c.chk_race_lock > 0 { c.chk_race_lock -= 1 }
+            }
+            si += 1
+        }
         return
     }
     if k == NK_CALL || k == NK_METHOD_CALL {
-        chk_scan_send_node(mut c, g_n_i0[node], is_move, mut bound, mut reported)
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        let is_excl_cl_lock = k == NK_METHOD_CALL && chk_is_excl_closure_lock_call(mut c, node, bound, loc_lim, cl_syms, cl_decls)
         var i: i64 = 0
         while i < ast_clen(node) {
             let aexpr = g_n_i0[ast_child(node, i)]
             var guarded = false
-            if c.chk_race_mode != 0 && k == NK_METHOD_CALL && c.chk_race_lock == 0 &&
-                g_n_kind[aexpr] == NK_CLOSURE
-            {
-                var mn = c_sym_str(c, g_n_sym0[node])
-                if str.starts_with(mn, "__mono_mth_") { mn = str.slice(mn, 11, str.len(mn)) }
-                if str.starts_with(mn, "with_lock") || str.starts_with(mn, "try_with_lock") ||
-                    str.starts_with(mn, "try_read") || str.starts_with(mn, "try_write") ||
-                    str.eq(mn, "read") || str.eq(mn, "write")
-                {
+            if is_excl_cl_lock && aexpr >= 0 {
+                if g_n_kind[aexpr] == NK_CLOSURE {
                     c.chk_race_lock += 1
-                    chk_scan_send_node(mut c, aexpr, is_move, mut bound, mut reported)
-                    c.chk_race_lock -= 1
+                    chk_scan_send_node(mut c, aexpr, send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+                    if c.chk_race_lock > 0 { c.chk_race_lock -= 1 }
                     guarded = true
+                } else if g_n_kind[aexpr] == NK_PATH && !chk_sym_in_vec(bound, g_n_sym0[aexpr]) && (send_mode & SEND_FN_BODY) == 0 {
+                    let cli = loc_find_sym_lim(c, g_n_sym0[aexpr], loc_lim)
+                    if cli >= 0 && c.loc_cl_node[cli] >= 0 && g_n_kind[c.loc_cl_node[cli]] == NK_CLOSURE &&
+                        !chk_sym_in_vec(visited_cls, c.loc_cl_node[cli])
+                    {
+                        let cnode = c.loc_cl_node[cli]
+                        visited_cls.push(cnode)
+                        c.chk_race_lock += 1
+                        var cbound = Vec[i64].with_capacity(4)
+                        var ci: i64 = 0
+                        while ci < ast_clen(cnode) { cbound.push(g_n_sym0[ast_child(cnode, ci)]); ci += 1 }
+                        var cl_s2 = Vec[i64].new()
+                        var cl_d2 = Vec[i64].new()
+                        var tg2 = Vec[i64].new()
+                        var ll2 = Vec[i64].new()
+                        chk_scan_send_node(mut c, g_n_i0[cnode], send_mode, g_n_i2[cnode] != 0, cli, mut cbound, mut reported, mut rep_static, mut ll2, mut tg2, mut cl_s2, mut cl_d2, mut visited_cls)
+                        if c.chk_race_lock > 0 { c.chk_race_lock -= 1 }
+                        guarded = true
+                    }
                 }
             }
             if !guarded {
-                chk_scan_send_node(mut c, aexpr, is_move, mut bound, mut reported)
+                chk_scan_send_node(mut c, aexpr, send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
             }
             i += 1
+        }
+        if k == NK_CALL && (send_mode & SEND_FN_BODY) == 0 {
+            let cal: i64 = g_n_i0[node]
+            if cal >= 0 && g_n_kind[cal] == NK_PATH && !chk_sym_in_vec(bound, g_n_sym0[cal]) {
+                let cli = loc_find_sym_lim(c, g_n_sym0[cal], loc_lim)
+                if cli >= 0 && c.loc_cl_node[cli] >= 0 && g_n_kind[c.loc_cl_node[cli]] == NK_CLOSURE &&
+                    !chk_sym_in_vec(visited_cls, c.loc_cl_node[cli])
+                {
+                    let cnode = c.loc_cl_node[cli]
+                    visited_cls.push(cnode)
+                    var cbound = Vec[i64].with_capacity(4)
+                    var ci: i64 = 0
+                    while ci < ast_clen(cnode) { cbound.push(g_n_sym0[ast_child(cnode, ci)]); ci += 1 }
+                    var cl_s2 = Vec[i64].new()
+                    var cl_d2 = Vec[i64].new()
+                    var tg2 = Vec[i64].new()
+                    var ll2 = Vec[i64].new()
+                    chk_scan_send_node(mut c, g_n_i0[cnode], send_mode, g_n_i2[cnode] != 0, cli, mut cbound, mut reported, mut rep_static, mut ll2, mut tg2, mut cl_s2, mut cl_d2, mut visited_cls)
+                }
+            }
+        }
+        if k == NK_METHOD_CALL {
+            let rel_key = chk_raw_lock_key(mut c, node, false, false, bound, loc_lim, cl_syms, cl_decls)
+            if rel_key != 0 {
+                chk_lex_lock_release_key(mut c, rel_key, mut lex_locks)
+            } else {
+                let acq_key = chk_raw_lock_key(mut c, node, true, false, bound, loc_lim, cl_syms, cl_decls)
+                if acq_key != 0 {
+                    lex_locks.push(acq_key)
+                    c.chk_race_lock += 1
+                }
+            }
         }
         return
     }
     if k == NK_MATCH {
-        chk_scan_send_node(mut c, g_n_i0[node], is_move, mut bound, mut reported)
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        let snap_len = lex_locks.len()
+        let snap_cnt = c.chk_race_lock
+        var snap = Vec[i64].with_capacity(snap_len)
+        var inter = Vec[i64].with_capacity(snap_len)
+        var si: i64 = 0
+        while si < snap_len { snap.push(lex_locks[si]); inter.push(lex_locks[si]); si += 1 }
         var i: i64 = 0
         while i < ast_clen(node) {
             let arm = ast_child(node, i)
-            chk_scan_send_node(mut c, g_n_i1[arm], is_move, mut bound, mut reported)
-            chk_scan_send_node(mut c, g_n_i2[arm], is_move, mut bound, mut reported)
+            let b_mark = bound.len()
+            chk_collect_pat_syms(g_n_i0[arm], mut bound)
+            chk_scan_send_node(mut c, g_n_i1[arm], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+            chk_scan_send_node(mut c, g_n_i2[arm], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+            bound.set_len(b_mark)
+            si = 0
+            while si < snap_len {
+                if lex_locks[si] == 0 { inter[si] = 0 }
+                lex_locks[si] = snap[si]
+                si += 1
+            }
+            lex_locks.set_len(snap_len)
+            c.chk_race_lock = snap_cnt
             i += 1
+        }
+        si = 0
+        while si < snap_len {
+            if lex_locks[si] != 0 && inter[si] == 0 {
+                lex_locks[si] = 0
+                if c.chk_race_lock > 0 { c.chk_race_lock -= 1 }
+            }
+            si += 1
         }
         return
     }
-    if k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_INTERP_STR {
+    if k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_INTERP_STR || k == NK_VIEW || k == NK_VNODE_ELEM {
         var i: i64 = 0
         while i < ast_clen(node) {
             let ch = ast_child(node, i)
             let ev = if g_n_kind[ch] == NK_ARG { g_n_i0[ch] } else { ch }
-            chk_scan_send_node(mut c, ev, is_move, mut bound, mut reported)
+            chk_scan_send_node(mut c, ev, send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
             i += 1
         }
+        return
+    }
+    if k == NK_VNODE_IF {
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        var i: i64 = 0
+        while i < ast_clen(node) {
+            chk_scan_send_node(mut c, ast_child(node, i), send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+            i += 1
+        }
+        return
+    }
+    if k == NK_VNODE_FOR {
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+        let b_mark = bound.len()
+        if g_n_sym0[node] > 0 { bound.push(g_n_sym0[node]) }
+        var i: i64 = 0
+        while i < ast_clen(node) {
+            chk_scan_send_node(mut c, ast_child(node, i), send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+            i += 1
+        }
+        bound.set_len(b_mark)
         return
     }
     if k == NK_CLOSURE {
@@ -5281,32 +5859,100 @@ fn chk_scan_send_node(mut c: ChkCtx, node: i64, is_move: bool, mut bound: Vec[i6
             bound.push(g_n_sym0[ast_child(node, i)])
             i += 1
         }
-        chk_scan_send_node(mut c, g_n_i0[node], is_move, mut bound, mut reported)
+        chk_scan_send_node(mut c, g_n_i0[node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
         bound.set_len(mark)
     }
 }
 
-fn chk_check_send_closure_core(mut c: ChkCtx, cl_node: i64, race_mode: i64) {
+fn chk_check_send_closure_ex(mut c: ChkCtx, cl_node: i64, send_mode: i64, loc_lim: i64) {
     if cl_node < 0 || g_n_kind[cl_node] != NK_CLOSURE { return }
     let is_move = g_n_i2[cl_node] != 0
     var bound = Vec[i64].with_capacity(8)
     var reported = Vec[i64].with_capacity(4)
+    var rep_static = Vec[i64].with_capacity(4)
+    var lex_locks = Vec[i64].with_capacity(4)
+    var try_guards = Vec[i64].with_capacity(4)
+    var cl_syms = Vec[i64].with_capacity(4)
+    var cl_decls = Vec[i64].with_capacity(4)
+    var visited_cls = Vec[i64].with_capacity(4)
+    visited_cls.push(cl_node)
     var i: i64 = 0
     while i < ast_clen(cl_node) {
         bound.push(g_n_sym0[ast_child(cl_node, i)])
         i += 1
     }
-    let saved_mode = c.chk_race_mode
     let saved_lock = c.chk_race_lock
-    c.chk_race_mode = race_mode
     c.chk_race_lock = 0
-    chk_scan_send_node(mut c, g_n_i0[cl_node], is_move, mut bound, mut reported)
-    c.chk_race_mode = saved_mode
+    chk_scan_send_node(mut c, g_n_i0[cl_node], send_mode, is_move, loc_lim, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
     c.chk_race_lock = saved_lock
 }
 
-fn chk_check_send_closure(mut c: ChkCtx, cl_node: i64) {
-    chk_check_send_closure_core(mut c, cl_node, 0)
+fn chk_check_send_fn_body(mut c: ChkCtx, fn_node: i64, send_mode: i64) {
+    if fn_node < 0 || g_n_kind[fn_node] != NK_FN || g_n_i2[fn_node] < 0 { return }
+    let fmod: i64 = g_n_mod[fn_node]
+    if fmod >= 0 && fmod < g_mod_is_rt.len() && g_mod_is_rt[fmod] != 0 { return }
+    var bound = Vec[i64].with_capacity(8)
+    var reported = Vec[i64].with_capacity(4)
+    var rep_static = Vec[i64].with_capacity(4)
+    var lex_locks = Vec[i64].with_capacity(4)
+    var try_guards = Vec[i64].with_capacity(4)
+    var cl_syms = Vec[i64].with_capacity(4)
+    var cl_decls = Vec[i64].with_capacity(4)
+    var visited_cls = Vec[i64].with_capacity(4)
+    var i: i64 = 0
+    while i < ast_clen(fn_node) {
+        let ch = ast_child(fn_node, i)
+        if g_n_kind[ch] == NK_PARAM && g_n_sym0[ch] > 0 { bound.push(g_n_sym0[ch]) }
+        i += 1
+    }
+    let saved_mod = c.cur_mod
+    let saved_lock = c.chk_race_lock
+    if fmod >= 0 { c.cur_mod = fmod }
+    c.chk_race_lock = 0
+    chk_scan_send_node(mut c, g_n_i2[fn_node], send_mode | SEND_FN_BODY, false, 0, mut bound, mut reported, mut rep_static, mut lex_locks, mut try_guards, mut cl_syms, mut cl_decls, mut visited_cls)
+    c.cur_mod = saved_mod
+    c.chk_race_lock = saved_lock
+}
+
+fn chk_check_spawn_arg(mut c: ChkCtx, aval: i64, send_mode: i64) {
+    if aval < 0 { return }
+    let ak: i64 = g_n_kind[aval]
+    if ak == NK_CLOSURE {
+        chk_check_send_closure_ex(mut c, aval, send_mode, c.loc_flags.len())
+        return
+    }
+    if ak == NK_PATH {
+        let sym: i64 = g_n_sym0[aval]
+        let li = loc_find_sym(mut c, sym)
+        if li >= 0 {
+            let cn: i64 = c.loc_cl_node[li]
+            if cn >= 0 {
+                if g_n_kind[cn] == NK_CLOSURE {
+                    chk_check_send_closure_ex(mut c, cn, send_mode, li)
+                } else if g_n_kind[cn] == NK_FN {
+                    chk_check_send_fn_body(mut c, cn, send_mode)
+                }
+            }
+            return
+        }
+        let gsym = c_resolve_local_sym(mut c, c.cur_mod, sym)
+        if gsym >= 0 && g_n_kind[gsym] == NK_FN {
+            chk_check_send_fn_body(mut c, gsym, send_mode)
+        }
+        return
+    }
+    if ak == NK_FIELD_ACCESS {
+        let base: i64 = g_n_i0[aval]
+        if base >= 0 && g_n_kind[base] == NK_PATH && loc_find_sym(mut c, g_n_sym0[base]) < 0 {
+            let tmod = mod_resolve_alias_sym(c.cur_mod, g_n_sym0[base])
+            if tmod >= 0 {
+                let mem = c_resolve_member_sym(mut c, tmod, g_n_sym0[aval])
+                if mem >= 0 && g_n_kind[mem] == NK_FN {
+                    chk_check_send_fn_body(mut c, mem, send_mode)
+                }
+            }
+        }
+    }
 }
 
 fn chk_collect_move_captures(node: i64, mut bound: Vec[i64], mut seen: Vec[i64], mut nodes: Vec[i64]) {
@@ -7010,17 +7656,20 @@ fn chk_adapt_flags_for_ity(fl: i64, src_ity: i64, dst_ity: i64) -> i64 {
     base
 }
 
-// --- Prototype P1: container refinement length lower bounds -----------------
-// A refined container type `{ v: Vec[T] | v.len() > 0 }` carries a length
-// obligation. Previously `chk_subst_req_expr` only substituted top-level
-// `NK_PATH` nodes, so `v.len()` never saw the bound value and construction
-// from an empty container silently passed. These helpers substitute the
-// receiver of a zero-argument `.len()` call and evaluate length-vs-literal
-// comparisons against static length bounds, using REQ_UNKNOWN when no
-// bound is provable (conservative: never rejects valid code).
+// --- Container refinement length bounds -------------------------------------
+// Evaluates `.len()` / `.is_empty()` refinement predicates against statically
+// sound length intervals `[len_lo, len_hi]` (or `[len_lo, +inf)` when
+// `len_has_hi == 0`). Inside functions, check elision is always delegated to
+// `relprove.grace`'s sound DBM length/alias/mutation analysis; this checker
+// fast-path only reports statically provable violations/proofs on constructors,
+// array literals, `const` arrays, and immutable `str` bindings.
 
 fn chk_is_zero_arg_len_call(e: i64) -> bool {
     e >= 0 && g_n_kind[e] == NK_METHOD_CALL && g_n_sym0[e] == SYM_LEN && ast_clen(e) == 0
+}
+
+fn chk_is_zero_arg_is_empty_call(e: i64) -> bool {
+    e >= 0 && g_n_kind[e] == NK_METHOD_CALL && g_n_sym0[e] == SYM_IS_EMPTY && ast_clen(e) == 0
 }
 
 fn chk_subst_len_recv(mut c: ChkCtx, e: i64, fn_node: i64, call_e: i64, recv: i64) -> i64 {
@@ -7029,52 +7678,240 @@ fn chk_subst_len_recv(mut c: ChkCtx, e: i64, fn_node: i64, call_e: i64, recv: i6
     e
 }
 
-fn chk_pred_is_len_gt_zero(c: ChkCtx, pred: i64) -> bool {
-    if pred < 0 || g_n_kind[pred] != NK_BINARY { return false }
-    let op = g_n_i0[pred]
-    let lhs = g_n_i1[pred]
-    let rhs = g_n_i2[pred]
+fn chk_is_builtin_zero_ctor_sym(mut c: ChkCtx, rsym: i64) -> bool {
+    if rsym != SYM_VEC && rsym != SYM_BYTES && rsym != SYM_STRVEC && rsym != SYM_SB { return false }
+    if loc_find_sym(mut c, rsym) >= 0 { return false }
+    chk_resolve_struct_node(mut c, rsym) < 0
+}
+
+fn chk_is_std_collections_zero_ctor_recv(mut c: ChkCtx, recv: i64) -> bool {
+    if recv < 0 || g_chk_mod_std_collections < 0 { return false }
+    var snode: i64 = -1
+    let rk: i64 = g_n_kind[recv]
+    if rk == NK_PATH {
+        let rsym: i64 = g_n_sym0[recv]
+        if loc_find_sym(mut c, rsym) < 0 {
+            snode = chk_resolve_struct_node(mut c, rsym)
+        }
+    } else if rk == NK_FIELD_ACCESS {
+        let rbase: i64 = g_n_i0[recv]
+        if rbase >= 0 && g_n_kind[rbase] == NK_PATH && loc_find_sym(mut c, g_n_sym0[rbase]) < 0 {
+            let tmod = mod_resolve_alias_sym(c.cur_mod, g_n_sym0[rbase])
+            if tmod >= 0 {
+                let mem = c_resolve_member_sym(mut c, tmod, g_n_sym0[recv])
+                if mem >= 0 && g_n_kind[mem] == NK_STRUCT { snode = mem }
+            }
+        }
+    }
+    if snode < 0 { return false }
+    let orig = chk_decl_origin_struct(snode)
+    if orig < 0 || g_n_mod[orig] != g_chk_mod_std_collections { return false }
+    let tname = c_sym_str(c, g_n_sym0[orig])
+    str.eq(tname, "HashMap") || str.eq(tname, "SecureMap") || str.eq(tname, "HashSet") ||
+        str.eq(tname, "StrMap") || str.eq(tname, "Dict") || str.eq(tname, "Deque") ||
+        str.eq(tname, "BinaryHeap") || str.eq(tname, "Map") || str.eq(tname, "Set") ||
+        str.eq(tname, "IndexMap") || str.eq(tname, "IndexSet")
+}
+
+fn chk_pred_extract_len_bounds_expr(mut c: ChkCtx, pred: i64, bsym: i64, negated: bool, depth: i64) -> bool {
+    if pred < 0 || bsym <= 0 || depth > 8 { return false }
+    let k: i64 = g_n_kind[pred]
+    if k == NK_UNARY && g_n_i0[pred] == UOP_NOT {
+        return chk_pred_extract_len_bounds_expr(mut c, g_n_i1[pred], bsym, !negated, depth + 1)
+    }
+    if k == NK_BLOCK && ast_clen(pred) == 0 && g_n_i0[pred] >= 0 {
+        return chk_pred_extract_len_bounds_expr(mut c, g_n_i0[pred], bsym, negated, depth + 1)
+    }
+    if chk_is_zero_arg_is_empty_call(pred) {
+        let r: i64 = g_n_i0[pred]
+        if r < 0 || g_n_kind[r] != NK_PATH || g_n_sym0[r] != bsym { return false }
+        if !negated {
+            c.len_lo = 0; c.len_hi = 0; c.len_has_hi = 1
+        } else {
+            c.len_lo = 1; c.len_hi = 0; c.len_has_hi = 0
+        }
+        return true
+    }
+    if k != NK_BINARY { return false }
+    let op: i64 = g_n_i0[pred]
+    let lhs: i64 = g_n_i1[pred]
+    let rhs: i64 = g_n_i2[pred]
+    if (op == BOP_AND && !negated) || (op == BOP_OR && negated) {
+        let ok1 = chk_pred_extract_len_bounds_expr(mut c, lhs, bsym, negated, depth + 1)
+        let lo1 = c.len_lo
+        let hi1 = c.len_hi
+        let h1 = c.len_has_hi
+        let ok2 = chk_pred_extract_len_bounds_expr(mut c, rhs, bsym, negated, depth + 1)
+        let lo2 = c.len_lo
+        let hi2 = c.len_hi
+        let h2 = c.len_has_hi
+        if !ok1 && !ok2 { return false }
+        if ok1 && !ok2 { c.len_lo = lo1; c.len_hi = hi1; c.len_has_hi = h1; return true }
+        if !ok1 && ok2 { c.len_lo = lo2; c.len_hi = hi2; c.len_has_hi = h2; return true }
+        let lo = if lo1 > lo2 { lo1 } else { lo2 }
+        var has_hi: i64 = 0
+        var hi: i64 = 0
+        if h1 != 0 && h2 != 0 {
+            has_hi = 1
+            hi = if hi1 < hi2 { hi1 } else { hi2 }
+        } else if h1 != 0 {
+            has_hi = 1
+            hi = hi1
+        } else if h2 != 0 {
+            has_hi = 1
+            hi = hi2
+        }
+        if has_hi != 0 && lo > hi { return false }
+        c.len_lo = lo
+        c.len_hi = hi
+        c.len_has_hi = has_hi
+        return true
+    }
+    if op < BOP_EQ || op > BOP_GE { return false }
     let ll = chk_is_zero_arg_len_call(lhs)
     let rl = chk_is_zero_arg_len_call(rhs)
-    if ll == rl || g_n_kind[if ll { rhs } else { lhs }] != NK_LIT_INT { return false }
-    let k = g_n_i0[if ll { rhs } else { lhs }]
-    let eff = if rl {
-        if op == BOP_LT { BOP_GT } else if op == BOP_LE { BOP_GE }
-        else if op == BOP_GT { BOP_LT } else if op == BOP_GE { BOP_LE } else { op }
-    } else { op }
-    if eff == BOP_GT { return k == 0 }
-    if eff == BOP_GE { return k == 1 }
-    if eff == BOP_LT { return k == 1 }
-    if eff == BOP_LE { return k == 0 }
-    if eff == BOP_NE { return k == 0 }
+    if ll == rl { return false }
+    let le = if ll { lhs } else { rhs }
+    let re = if ll { rhs } else { lhs }
+    let recv: i64 = g_n_i0[le]
+    if recv < 0 || g_n_kind[recv] != NK_PATH || g_n_sym0[recv] != bsym { return false }
+    let saved_bsym = c.bind_sym
+    let saved_bexpr = c.bind_expr
+    let saved_bity = c.bind_ity
+    c.bind_sym = 0
+    c.bind_expr = -1
+    c.bind_ity = ITY_NONE
+    let kv = chk_eval_req_int(mut c, re, -1, -1, -1, 0)
+    let kok = c.ce_ok
+    let kity = c.ce_ity
+    let kuntyped = c.ce_untyped
+    c.bind_sym = saved_bsym
+    c.bind_expr = saved_bexpr
+    c.bind_ity = saved_bity
+    if kok == 0 || chk_ity_is_unsigned(kity) { return false }
+    if kuntyped != 0 && !chk_ity_val_fits(kv, kity, kuntyped, ITY_NONE) { return false }
+    var eff = op
+    if rl {
+        if op == BOP_LT { eff = BOP_GT }
+        else if op == BOP_LE { eff = BOP_GE }
+        else if op == BOP_GT { eff = BOP_LT }
+        else if op == BOP_GE { eff = BOP_LE }
+    }
+    if negated {
+        if eff == BOP_EQ { eff = BOP_NE }
+        else if eff == BOP_NE { eff = BOP_EQ }
+        else if eff == BOP_LT { eff = BOP_GE }
+        else if eff == BOP_LE { eff = BOP_GT }
+        else if eff == BOP_GT { eff = BOP_LE }
+        else if eff == BOP_GE { eff = BOP_LT }
+    }
+    if eff == BOP_EQ {
+        if kv < 0 { return false }
+        c.len_lo = kv; c.len_hi = kv; c.len_has_hi = 1
+        return true
+    }
+    if eff == BOP_NE {
+        if kv == 0 { c.len_lo = 1; c.len_hi = 0; c.len_has_hi = 0; return true }
+        return false
+    }
+    if eff == BOP_GE {
+        c.len_lo = if kv > 0 { kv } else { 0 }
+        c.len_hi = 0; c.len_has_hi = 0
+        return true
+    }
+    if eff == BOP_GT {
+        if kv == 9223372036854775807 { return false }
+        c.len_lo = if kv >= 0 { kv + 1 } else { 0 }
+        c.len_hi = 0; c.len_has_hi = 0
+        return true
+    }
+    if eff == BOP_LE {
+        if kv < 0 { return false }
+        c.len_lo = 0; c.len_hi = kv; c.len_has_hi = 1
+        return true
+    }
+    if eff == BOP_LT {
+        if kv <= 0 { return false }
+        c.len_lo = 0; c.len_hi = kv - 1; c.len_has_hi = 1
+        return true
+    }
     false
 }
 
-/// Returns -1 when the length is unknown, 0 for a statically empty value,
-/// and 1 when the value is known to have length >= 1.
-fn chk_len_lower_bound(mut c: ChkCtx, e: i64) -> i64 {
-    if e < 0 { return -1 }
-    let k = g_n_kind[e]
-    if k == NK_METHOD_CALL || k == NK_CALL {
-        let msym = g_n_sym0[e]
-        var mname = c_sym_str(c, msym)
-        if str.starts_with(mname, "__mono_mth_") { mname = str.slice(mname, 11, str.len(mname)) }
-        if str.eq(mname, "new") || str.starts_with(mname, "with_capacity") || str.eq(mname, "zeroed") {
-            let rt = chk_infer_expr_ty(mut c, e)
-            let tn = c.last_tn
-            if chk_is_len_container_sym(tn) || rt == TY_STR || msym == SYM_NEW || msym == SYM_WITH_CAPACITY { return 0 }
-        }
-        return -1
+/// Computes a sound length interval `(c.len_lo, c.len_hi, c.len_has_hi)` for
+/// expression `e`. Returns `false` whenever the length is not statically certain.
+fn chk_len_bounds(mut c: ChkCtx, e0: i64, fn_node: i64, call_e: i64, recv: i64) -> bool {
+    var e = e0
+    while e >= 0 && g_n_kind[e] == NK_UNARY && g_n_i0[e] == UOP_TAKE { e = g_n_i1[e] }
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_ARRAY_LIT {
+        let n = ast_clen(e)
+        c.len_lo = n; c.len_hi = n; c.len_has_hi = 1
+        return true
     }
-    if k == NK_ARRAY_LIT { return if ast_clen(e) > 0 { 1 } else { 0 } }
+    if k == NK_METHOD_CALL {
+        let msym: i64 = g_n_sym0[e]
+        let mn = c_sym_str(c, msym)
+        var r: i64 = g_n_i0[e]
+        if r >= 0 && g_n_kind[r] == NK_INDEX { r = g_n_i0[r] }
+        let nargs = ast_clen(e)
+        if r >= 0 && g_n_kind[r] == NK_PATH && chk_is_builtin_zero_ctor_sym(mut c, g_n_sym0[r]) {
+            let rsym: i64 = g_n_sym0[r]
+            if (chk_mth_base_is(mn, "new") && nargs == 0) ||
+                (chk_mth_base_is(mn, "with_capacity") && nargs == 1)
+            {
+                c.len_lo = 0; c.len_hi = 0; c.len_has_hi = 1
+                return true
+            }
+            if (rsym == SYM_VEC || rsym == SYM_BYTES) && chk_mth_base_is(mn, "zeroed") && nargs == 1 {
+                let a0: i64 = g_n_i0[ast_child(e, 0)]
+                let nv = chk_eval_req_int(mut c, a0, fn_node, call_e, recv, 0)
+                if c.ce_ok != 0 && !chk_ity_is_unsigned(c.ce_ity) &&
+                    (c.ce_untyped == 0 || chk_ity_val_fits(nv, c.ce_ity, c.ce_untyped, ITY_NONE))
+                {
+                    let exact = if nv > 0 { nv } else { 0 }
+                    c.len_lo = exact; c.len_hi = exact; c.len_has_hi = 1
+                    return true
+                }
+                return false
+            }
+            return false
+        }
+        if chk_is_std_collections_zero_ctor_recv(mut c, r) {
+            if (chk_mth_base_is(mn, "new") && nargs == 0) ||
+                (chk_mth_base_is(mn, "with_capacity") && nargs == 1)
+            {
+                c.len_lo = 0; c.len_hi = 0; c.len_has_hi = 1
+                return true
+            }
+        }
+        return false
+    }
     if k == NK_PATH {
-        let idx = loc_find_sym(mut c, g_n_sym0[e])
-        if idx >= 0 && c.loc_refine[idx] >= 0 {
-            if chk_pred_is_len_gt_zero(c, g_n_i1[c.loc_refine[idx]]) { return 1 }
+        let sym: i64 = g_n_sym0[e]
+        let idx = loc_find_sym(mut c, sym)
+        if idx >= 0 {
+            // Mutable-handle containers (`Vec`, `Bytes`, ...) can be mutated in place
+            // or through aliases; `relprove.grace` handles their length facts soundly.
+            // Only immutable `let` `str` bindings are guaranteed length-immutable here.
+            if (c.loc_flags[idx] & LF_MUT) == 0 && c.loc_ty[idx] == TY_STR && c.loc_refine[idx] >= 0 {
+                let rty: i64 = c.loc_refine[idx]
+                if g_n_kind[rty] == NK_TY_REFINED {
+                    return chk_pred_extract_len_bounds_expr(mut c, g_n_i1[rty], g_n_sym0[rty], false, 0)
+                }
+            }
+            return false
         }
-        return -1
+        let gsym = c_resolve_local_sym(mut c, c.cur_mod, sym)
+        if gsym >= 0 && g_n_kind[gsym] == NK_CONST && g_n_i1[gsym] >= 0 && g_n_kind[g_n_i1[gsym]] == NK_ARRAY_LIT {
+            let n = ast_clen(g_n_i1[gsym])
+            c.len_lo = n; c.len_hi = n; c.len_has_hi = 1
+            return true
+        }
+        return false
     }
-    -1
+    false
 }
 
 fn chk_eval_len_cmp(mut c: ChkCtx, op: i64, lhs: i64, rhs: i64,
@@ -7093,25 +7930,47 @@ fn chk_eval_len_cmp(mut c: ChkCtx, op: i64, lhs: i64, rhs: i64,
         else if op == BOP_GT { eff = BOP_LT }
         else if op == BOP_GE { eff = BOP_LE }
     }
-    if g_n_kind[re] != NK_LIT_INT { return REQ_UNKNOWN }
-    let k = g_n_i0[re]
-    let target = chk_subst_len_recv(mut c, g_n_i0[le], fn_node, call_e, recv)
-    let lb = chk_len_lower_bound(mut c, target)
-    if lb < 0 { return REQ_UNKNOWN }
-    if lb == 0 {
-        if eff == BOP_EQ { return if k == 0 { REQ_PROVED } else { REQ_VIOLATED } }
-        if eff == BOP_NE { return if k == 0 { REQ_VIOLATED } else { REQ_PROVED } }
-        if eff == BOP_LE { return if k >= 0 { REQ_PROVED } else { REQ_VIOLATED } }
-        if eff == BOP_GT { return if k < 0 { REQ_PROVED } else { REQ_VIOLATED } }
-        if eff == BOP_GE { return if k <= 0 { REQ_PROVED } else { REQ_VIOLATED } }
-        if eff == BOP_LT { return if k > 0 { REQ_PROVED } else { REQ_VIOLATED } }
-    } else {
-        if eff == BOP_GT { return if k < 1 { REQ_PROVED } else { REQ_UNKNOWN } }
-        if eff == BOP_GE { return if k <= 1 { REQ_PROVED } else { REQ_UNKNOWN } }
-        if eff == BOP_NE { return if k == 0 { REQ_PROVED } else { REQ_UNKNOWN } }
-        if eff == BOP_EQ { return if k == 0 { REQ_VIOLATED } else { REQ_UNKNOWN } }
-        if eff == BOP_LT { return if k > 1 { REQ_PROVED } else { REQ_VIOLATED } }
-        if eff == BOP_LE { return if k >= 1 { REQ_PROVED } else { REQ_VIOLATED } }
+    let k = chk_eval_req_int(mut c, re, fn_node, call_e, recv, 0)
+    if c.ce_ok == 0 || chk_ity_is_unsigned(c.ce_ity) { return REQ_UNKNOWN }
+    if c.ce_untyped != 0 && !chk_ity_val_fits(k, c.ce_ity, c.ce_untyped, ITY_NONE) { return REQ_UNKNOWN }
+    let orig_recv: i64 = g_n_i0[le]
+    let target = chk_subst_len_recv(mut c, orig_recv, fn_node, call_e, recv)
+    if (fn_node >= 0 || c.bind_sym > 0) && target == orig_recv && orig_recv >= 0 && g_n_kind[orig_recv] == NK_PATH {
+        return REQ_UNKNOWN
+    }
+    if !chk_len_bounds(mut c, target, fn_node, call_e, recv) { return REQ_UNKNOWN }
+    let lo = c.len_lo
+    let hi = c.len_hi
+    let has_hi = c.len_has_hi != 0
+    if eff == BOP_EQ {
+        if has_hi && lo == hi && lo == k { return REQ_PROVED }
+        if k < lo || (has_hi && k > hi) { return REQ_VIOLATED }
+        return REQ_UNKNOWN
+    }
+    if eff == BOP_NE {
+        if k < lo || (has_hi && k > hi) { return REQ_PROVED }
+        if has_hi && lo == hi && lo == k { return REQ_VIOLATED }
+        return REQ_UNKNOWN
+    }
+    if eff == BOP_LT {
+        if has_hi && hi < k { return REQ_PROVED }
+        if lo >= k { return REQ_VIOLATED }
+        return REQ_UNKNOWN
+    }
+    if eff == BOP_LE {
+        if has_hi && hi <= k { return REQ_PROVED }
+        if lo > k { return REQ_VIOLATED }
+        return REQ_UNKNOWN
+    }
+    if eff == BOP_GT {
+        if lo > k { return REQ_PROVED }
+        if has_hi && hi <= k { return REQ_VIOLATED }
+        return REQ_UNKNOWN
+    }
+    if eff == BOP_GE {
+        if lo >= k { return REQ_PROVED }
+        if has_hi && hi < k { return REQ_VIOLATED }
+        return REQ_UNKNOWN
     }
     REQ_UNKNOWN
 }
@@ -7121,6 +7980,17 @@ fn chk_eval_precond(mut c: ChkCtx, req: i64, fn_node: i64, call_e: i64, recv: i6
     let k: i64 = g_n_kind[req]
     if k == NK_LIT_BOOL {
         return if g_n_i0[req] != 0 { REQ_PROVED } else { REQ_VIOLATED }
+    }
+    if k == NK_METHOD_CALL && chk_is_zero_arg_is_empty_call(req) {
+        let orig_recv: i64 = g_n_i0[req]
+        let target = chk_subst_len_recv(mut c, orig_recv, fn_node, call_e, recv)
+        if !((fn_node >= 0 || c.bind_sym > 0) && target == orig_recv && orig_recv >= 0 && g_n_kind[orig_recv] == NK_PATH) {
+            if chk_len_bounds(mut c, target, fn_node, call_e, recv) {
+                if c.len_has_hi != 0 && c.len_lo == 0 && c.len_hi == 0 { return REQ_PROVED }
+                if c.len_lo > 0 { return REQ_VIOLATED }
+            }
+        }
+        return REQ_UNKNOWN
     }
     if k == NK_PATH {
         let s = chk_subst_req_expr(mut c, req, fn_node, call_e, recv)
@@ -7442,7 +8312,9 @@ fn chk_check_refinement(mut c: ChkCtx, rty: i64, val_e: i64, site_node: i64, ctx
     if g_n_kind[val_e] == NK_PATH {
         let idx = loc_find_sym(mut c, g_n_sym0[val_e])
         if idx >= 0 && c.loc_refine[idx] == rty {
-            res = REQ_PROVED
+            if c.cur_fn_body < 0 || (c.loc_ty[idx] == TY_INT || ((c.loc_flags[idx] & LF_MUT) == 0 && c.loc_ty[idx] == TY_STR)) {
+                res = REQ_PROVED
+            }
         }
     }
     if res == REQ_UNKNOWN {
@@ -9448,6 +10320,14 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
                 }
             }
             c.loc_ty_node[lidx] = if ty_node >= 0 { ty_node } else { init_ty_node }
+            if init_e >= 0 && g_n_kind[init_e] == NK_CLOSURE {
+                c.loc_cl_node[lidx] = init_e
+            } else if init_fn_node >= 0 {
+                c.loc_cl_node[lidx] = init_fn_node
+            } else if init_e >= 0 && g_n_kind[init_e] == NK_PATH {
+                let s_idx = loc_find_sym_lim(c, g_n_sym0[init_e], lidx)
+                if s_idx >= 0 && c.loc_cl_node[s_idx] >= 0 { c.loc_cl_node[lidx] = c.loc_cl_node[s_idx] }
+            }
             if ty_node < 0 {
                 if init_fn_node >= 0 {
                     c.loc_fn_node[lidx] = init_fn_node
@@ -10935,6 +11815,18 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         CHK_CTX_ASSIGN, vsym, 0,
                         g_n_start[e], g_n_end[e]
                     )
+                    if tt == TY_FN && vt == TY_FN {
+                        if val >= 0 && g_n_kind[val] == NK_CLOSURE {
+                            c.loc_cl_node[idx] = val
+                        } else if vfn_node >= 0 {
+                            c.loc_cl_node[idx] = vfn_node
+                        } else if val >= 0 && g_n_kind[val] == NK_PATH {
+                            let s_idx = loc_find_sym(mut c, g_n_sym0[val])
+                            c.loc_cl_node[idx] = if s_idx >= 0 { c.loc_cl_node[s_idx] } else { -1 }
+                        } else {
+                            c.loc_cl_node[idx] = -1
+                        }
+                    }
                     if tt == TY_FN && c.loc_ty_node[idx] < 0 && vt == TY_FN {
                         if c.loc_fn_node[idx] >= 0 {
                             let err_before = c.diag_n
@@ -11309,6 +12201,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 {
                     c.in_sync_lock += 1
                 }
+            }
+            if i == 0 && fn_node >= 0 && g_chk_mod_std_thread >= 0 &&
+                g_n_mod[fn_node] == g_chk_mod_std_thread && str.eq(c_sym_str(c, g_n_sym0[fn_node]), "spawn")
+            {
+                chk_check_spawn_arg(mut c, aval, SEND_DETACHED)
             }
             if amode == PM_TAKE { chk_move_begin(mut c, aval, 1, param_ty_node) }
             let aty = check_expr(mut c, aval, false)
@@ -12170,20 +13067,25 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c.in_sync_lock += 1
                 }
             }
-            if g_n_kind[aval] == NK_CLOSURE {
+            if i == 0 {
                 let mn_s = c_sym_str(c, msym)
-                let is_nonscoped_spawn = (is_mod_call && recv_is_path && str.eq(c_sym_str(c, recv_sym), "thread") && str.eq(mn_s, "spawn")) ||
-                    (!is_mod_call && r_tn > 0 && str.eq(c_sym_str(c, r_tn), "ThreadPool") && (str.eq(mn_s, "submit") || str.eq(mn_s, "try_submit")))
+                let is_nonscoped_spawn =
+                    (is_mod_call && mod_fn_node >= 0 && g_chk_mod_std_thread >= 0 &&
+                        g_n_mod[mod_fn_node] == g_chk_mod_std_thread && chk_mth_base_is(mn_s, "spawn")) ||
+                    (!is_mod_call && chk_is_std_mod_struct(mut c, r_tnode, r_tn, g_chk_mod_std_thread, "ThreadPool") &&
+                        (chk_mth_base_is(mn_s, "submit") || chk_mth_base_is(mn_s, "try_submit")))
                 if is_nonscoped_spawn {
-                    chk_check_send_closure(mut c, aval)
-                    chk_check_send_closure_core(mut c, aval, 1)
-                }
-                var mn_base = mn_s
-                if str.starts_with(mn_base, "__mono_mth_") { mn_base = str.slice(mn_base, 11, str.len(mn_base)) }
-                let is_mt_scoped_spawn = !is_mod_call && r_tn > 0 &&
-                    str.eq(c_sym_str(c, r_tn), "TaskScope") && str.starts_with(mn_base, "spawn")
-                if is_mt_scoped_spawn && c.in_multi_thread > 0 {
-                    chk_check_send_closure_core(mut c, aval, 2)
+                    chk_check_spawn_arg(mut c, aval, SEND_DETACHED)
+                } else {
+                    let is_thread_scoped_spawn = !is_mod_call &&
+                        chk_is_std_mod_struct(mut c, r_tnode, r_tn, g_chk_mod_std_thread, "Scope") &&
+                        chk_mth_base_is(mn_s, "spawn")
+                    let is_task_scoped_spawn = !is_mod_call && c.in_deterministic == 0 &&
+                        chk_is_std_mod_struct(mut c, r_tnode, r_tn, g_chk_mod_std_task, "TaskScope") &&
+                        chk_mth_base_is(mn_s, "spawn")
+                    if is_thread_scoped_spawn || is_task_scoped_spawn {
+                        chk_check_spawn_arg(mut c, aval, SEND_SCOPED)
+                    }
                 }
             }
             let into_vec = !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC && amode != PM_TAKE
@@ -14629,7 +15531,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
     if k == NK_WITH {
         let nh = ast_clen(e)
         let mark = c.active_with_effs.len()
-        let saved_mt = c.in_multi_thread
+        let saved_det = c.in_deterministic
         var is_arena_with = false
         var h_div = false
         var i: i64 = 0
@@ -14676,13 +15578,15 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             g_n_i0[ast_child(h, 1)] >= 0 && g_n_kind[g_n_i0[ast_child(h, 1)]] == NK_LIT_BOOL &&
                             g_n_i0[g_n_i0[ast_child(h, 1)]] != 0
                         if !is_ro_sd { c.active_with_effs.push(CS_FS_WRITE) }
-                    } else if rsym == SYM_TASK && (g_n_sym0[h] == SYM_DETERMINISTIC || g_n_sym0[h] == SYM_MULTI_THREAD) {
+                    } else if (rsym == SYM_TASK || (g_chk_mod_std_task >= 0 && mod_resolve_alias_sym(c.cur_mod, rsym) == g_chk_mod_std_task)) &&
+                        (g_n_sym0[h] == SYM_DETERMINISTIC || g_n_sym0[h] == SYM_MULTI_THREAD)
+                    {
                         c.active_with_effs.push(SYM_TASK)
                         if g_n_sym0[h] == SYM_DETERMINISTIC {
                             c.active_with_effs.push(CS_CLOCK)
-                            c.in_multi_thread = 0
+                            c.in_deterministic = 1
                         } else {
-                            c.in_multi_thread += 1
+                            c.in_deterministic = 0
                         }
                     } else {
                         c.active_with_effs.push(rsym)
@@ -14733,7 +15637,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if warena >= this_depth { warena = 0 }
         }
         c.active_with_effs.set_len(mark)
-        c.in_multi_thread = saved_mt
+        c.in_deterministic = saved_det
         if h_div || wdiv {
             c.last_tn = 0
             c.last_tnode = 0

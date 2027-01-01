@@ -4273,11 +4273,6 @@ fn ml_velem_from_type_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
     let ty = ml_unwrap_type_alias(mut ml, ty)
     if ty < 0 { return 0 }
     let k: i64 = g_n_kind[ty]
-    if k == NK_TY_PATH && g_n_sym1[ty] != SYM_VEC && ast_clen(ty) == 0 {
-        let t = ml_unwrap_type_alias(mut ml, ty)
-        if t != ty { return ml_velem_from_type_in(mut ml, t, mid) }
-        return 0
-    }
     if k == NK_TY_REF { return ml_velem_from_type_in(mut ml, g_n_i1[ty], mid) }
     if k == NK_TY_REFINED { return ml_velem_from_type_in(mut ml, g_n_i0[ty], mid) }
     if k == NK_TY_PATH && g_n_sym1[ty] == SYM_VEC && ast_clen(ty) > 0 {
