@@ -7982,43 +7982,11 @@ fn chk_check_fn_ret_compat_node(mut c: ChkCtx, exp_node: i64, val_e: i64, pfx: s
     }
 }
 
-// A `fn(T)` pointer passes borrowed arguments: the caller keeps ownership and
-// drops them after the call. Binding a callable that declares `take` on any
-// parameter lets the callee free the same value a second time.
-fn chk_check_fn_ptr_take(mut c: ChkCtx, exp_ty: i64, act_ty: i64, exp_ty_node: i64, val_e: i64, pfx: str, st: i64, en: i64) {
-    if exp_ty != TY_FN || act_ty != TY_FN || exp_ty_node < 0 || g_n_kind[exp_ty_node] != NK_TY_FN || val_e < 0 { return }
-    let vk = g_n_kind[val_e]
-    var callee: i64 = -1
-    if vk == NK_CLOSURE {
-        callee = val_e
-    } else if vk == NK_PATH && loc_find_sym(mut c, g_n_sym0[val_e]) < 0 {
-        let f = c_resolve_local_sym(mut c, c.cur_mod, g_n_sym0[val_e])
-        if f >= 0 && g_n_kind[f] == NK_FN { callee = f }
-    }
-    if callee < 0 { return }
-    var pi: i64 = 0
-    while pi < ast_clen(callee) {
-        let p = ast_child(callee, pi)
-        if g_n_kind[p] != NK_PARAM { break }
-        if g_n_i0[p] == PM_TAKE {
-            c_diag_error(mut c,
-                "fn_ptr_take_param",
-                str.concat(pfx, "cannot bind a callable with a `take` parameter to `fn(...)`: function pointers borrow their arguments"),
-                st, en,
-                "remove `take` from the parameter and clone inside the callable, or call the function directly"
-            )
-            return
-        }
-        pi += 1
-    }
-}
-
 fn chk_check_value_lazy(mut c: ChkCtx, 
     exp_ty: i64, exp_tnode: i64, exp_tup: i64, exp_ity: i64, exp_ty_node: i64,
     act_ty: i64, act_tnode: i64, act_tup: i64, act_ity: i64, val_e: i64,
     site_node: i64, ctx_kind: i64, ctx_s0: i64, ctx_s1: i64, err_st: i64, err_en: i64
 ) {
-    chk_check_fn_ptr_take(mut c, exp_ty, act_ty, exp_ty_node, val_e, chk_fmt_ctx(ctx_kind, ctx_s0, ctx_s1), err_st, err_en)
     if exp_ty_node >= 0 && g_n_kind[exp_ty_node] == NK_TY_FN && g_n_i1[exp_ty_node] != 0 && val_e >= 0 {
         if g_n_kind[val_e] == NK_CLOSURE {
             let pfx = chk_fmt_ctx(ctx_kind, ctx_s0, ctx_s1)
@@ -8434,7 +8402,6 @@ fn chk_check_value_against_type(mut c: ChkCtx,
     act_ty: i64, act_tnode: i64, act_tup: i64, act_ity: i64, val_e: i64,
     site_node: i64, msg_prefix: str, err_st: i64, err_en: i64
 ) {
-    chk_check_fn_ptr_take(mut c, exp_ty, act_ty, exp_ty_node, val_e, msg_prefix, err_st, err_en)
     if exp_ty_node >= 0 && g_n_kind[exp_ty_node] == NK_TY_ARRAY && val_e >= 0 {
         let vk = g_n_kind[val_e]
         if vk == NK_LIT_BSTR { return }
