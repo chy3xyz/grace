@@ -2642,11 +2642,36 @@ fn http_h1_error_wire(status: i64, body: str, mut wire: Bytes) -> i64 {
     2
 }
 
+// Bounded budgets for immediate rejections on freshly accepted sockets; a peer
+// that refuses to read cannot stall the accept loop indefinitely.
+const HTTP_REJECT_WRITE_BUDGET_MS: i64 = 250
+const HTTP_REJECT_DRAIN_BUDGET_MS: i64 = 50
+
 fn http_h1_error_wire_fd(fd: i64, status: i64, body: str) {
     var wire = Bytes.with_capacity(256)
     let _ = http_h1_error_wire(status, body, mut wire)
-    // Single non-blocking send: a peer that refuses to read is simply closed.
-    let _ = grace_net_fd_write_slice(fd, wire, 0, wire.len())
+    // `grace_net_fd_write_all` polls with a 5s timeout per retry and no total
+    // deadline, so use an overall bounded write loop for rejection responses.
+    let start = os_monotonic_ns()
+    var sent: i64 = 0
+    while sent < wire.len() {
+        let n = grace_net_fd_write_slice(fd, wire, sent, wire.len() - sent)
+        if n > 0 { sent += n; continue }
+        if n != NET_WOULD_BLOCK { break }
+        let left = HTTP_REJECT_WRITE_BUDGET_MS - (os_monotonic_ns() - start) / 1000000
+        if left <= 0 || os_net_poll(fd, NET_WRITABLE, left) <= 0 { break }
+    }
+    // Winsock `closesocket` sends an abortive RST if unread request bytes are
+    // still queued on the socket, which can discard an already sent 503 before
+    // the client reads it. Drain received input briefly, then half-close the
+    // write side so the response is followed by a graceful FIN before close.
+    let drain_start = os_monotonic_ns()
+    let sink = __mem.stack_alloc(256)
+    while (os_monotonic_ns() - drain_start) / 1000000 < HTTP_REJECT_DRAIN_BUDGET_MS {
+        let n = os_net_recv(fd, sink, 256, 0, 0)
+        if n <= 0 { break }
+    }
+    let _ = net_fd_shutdown(fd, SHUT_WR)
 }
 
 // The Connection field is a comma-separated token list. Close takes
