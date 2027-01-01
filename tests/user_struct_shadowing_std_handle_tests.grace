@@ -17,7 +17,7 @@ fn test_grace_bin() -> str with fs.Read {
 }
 
 test "user structs named Request/Response/Color work across modules and Vec[Request]" {
-    let tmp = "/tmp/grace_shadow_std_" + str.from_i64(time.now_ns())
+    let tmp = fs.path_join(sys.temp_dir(), "grace_shadow_std_" + str.from_i64(sys.pid()) + "_" + str.from_i64(time.now_ns()))
     let _ = fs.mkdir_all(fs.path_join(tmp, "sub"))
 
     let m_src =
@@ -64,7 +64,7 @@ test "user structs named Request/Response/Color work across modules and Vec[Requ
     let main_p = fs.path_join(tmp, "main.grace")
     assert fs.write_text(main_p, main_src)
 
-    let out_bin = fs.path_join(tmp, "app")
+    let out_bin = fs.path_join(tmp, if str.eq(sys.os(), "windows") { "app.exe" } else { "app" })
     var bargs = StrVec.new()
     bargs.push(test_grace_bin())
     bargs.push("build")

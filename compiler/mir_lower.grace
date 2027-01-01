@@ -837,6 +837,7 @@ pub struct MlCtx {
     fn_has_ens: i64,
     in_ens: i64,
     cur_fn_body: i64,
+    cur_loc_node: i64,
     last_block_node: i64,
     last_block_ftag: i64,
     fn_has_non_i64_loc: i64,
@@ -1030,6 +1031,7 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         fn_has_ens: 0,
         in_ens: 0,
         cur_fn_body: -1,
+        cur_loc_node: -1,
         last_block_node: -1,
         last_block_ftag: FT_I64,
         fn_has_non_i64_loc: 0,
@@ -1196,6 +1198,7 @@ fn ml_ctx_stub() -> MlCtx {
         fn_has_ens: 0,
         in_ens: 0,
         cur_fn_body: -1,
+        cur_loc_node: -1,
         last_block_node: -1,
         last_block_ftag: FT_I64,
         fn_has_non_i64_loc: 0,
@@ -2393,10 +2396,6 @@ fn ml_emit_trap_ovf_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     ml_emit_trap_ro_at(mut ml, mut m, ml.ro_ovf_k, ml.ro_ovf_m, node)
 }
 
-fn ml_emit_trap_ovf(mut ml: MlCtx, mut m: MirMod) {
-    ml_emit_trap_ovf_at(mut ml, mut m, -1)
-}
-
 fn ml_emit_trap_div0_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
     if ml.ro_div_k < 0 {
@@ -2404,10 +2403,6 @@ fn ml_emit_trap_div0_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
         ml.ro_div_m = mir_intern_str(mut m, "division by zero")
     }
     ml_emit_trap_ro_at(mut ml, mut m, ml.ro_div_k, ml.ro_div_m, node)
-}
-
-fn ml_emit_trap_div0(mut ml: MlCtx, mut m: MirMod) {
-    ml_emit_trap_div0_at(mut ml, mut m, -1)
 }
 
 fn ml_emit_trap_at(mut ml: MlCtx, mut m: MirMod, kind: str, msg: str, node: i64) {
@@ -6666,7 +6661,7 @@ fn ml_narrow_int_checked(mut ml: MlCtx, mut m: MirMod, v0: i64, ft: i64) -> i64 
         let ok_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_NE, narrowed, v, trap_bb, ok_bb)
         ml_switch_bb(mut ml, trap_bb)
-        ml_emit_trap_ovf(mut ml, mut m)
+        ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
         ml_switch_bb(mut ml, ok_bb)
     }
     narrowed
@@ -6690,7 +6685,7 @@ fn ml_emit_arith_op_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64, 
             let ok_bb = mir_add_bb(mut m, ml.fid)
             ml_emit_br_icmp(mut ml, mut m, CC_NE, narrowed, raw, trap_bb, ok_bb)
             ml_switch_bb(mut ml, trap_bb)
-            ml_emit_trap_ovf(mut ml, mut m)
+            ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
             ml_switch_bb(mut ml, ok_bb)
         }
         return narrowed
@@ -6712,7 +6707,7 @@ fn ml_emit_arith_op_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64, 
                 ml_emit_br_icmp(mut ml, mut m, CC_NE, hi, ml_const_i64(mut ml, mut m, 0), trap_bb, ok_bb)
             }
             ml_switch_bb(mut ml, trap_bb)
-            ml_emit_trap_ovf(mut ml, mut m)
+            ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
             ml_switch_bb(mut ml, ok_bb)
         }
         return out
@@ -6725,7 +6720,7 @@ fn ml_emit_arith_op_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64, 
         let ok_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br(mut ml, mut m, ovf, trap_bb, ok_bb)
         ml_switch_bb(mut ml, trap_bb)
-        ml_emit_trap_ovf(mut ml, mut m)
+        ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
         ml_switch_bb(mut ml, ok_bb)
     }
     let out = mir_new_vreg(mut m, MT_I64)
@@ -6798,7 +6793,7 @@ fn ml_emit_div_or_mod_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64
         let ok_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_EQ, r, z, trap_bb, ok_bb)
         ml_switch_bb(mut ml, trap_bb)
-        ml_emit_trap_div0(mut ml, mut m)
+        ml_emit_trap_div0_at(mut ml, mut m, ml.cur_loc_node)
         ml_switch_bb(mut ml, ok_bb)
     }
     if !ml_ftag_is_unsigned(ft) {
@@ -6818,7 +6813,7 @@ fn ml_emit_div_or_mod_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64
             ml_emit_br_icmp(mut ml, mut m, CC_EQ, l, ml_const_i64(mut ml, mut m, type_min), ovf_bb, do_div_bb)
             if checked {
                 ml_switch_bb(mut ml, ovf_bb)
-                ml_emit_trap_ovf(mut ml, mut m)
+                ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
                 ml_switch_bb(mut ml, do_div_bb)
                 let out = mir_new_vreg(mut m, MT_I64)
                 let mop = if op == BOP_MOD { MOP_SREM } else { MOP_SDIV }
@@ -6907,7 +6902,7 @@ fn ml_emit_compound_op_ft(mut ml: MlCtx, mut m: MirMod, aop: i64, cur: i64, rhs:
         let ok_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_UGE, r, ml_const_i64(mut ml, mut m, width), trap_bb, ok_bb)
         ml_switch_bb(mut ml, trap_bb)
-        ml_emit_trap(mut ml, mut m, "overflow", "shift overflow")
+        ml_emit_trap_at(mut ml, mut m, "overflow", "shift overflow", ml.cur_loc_node)
         ml_switch_bb(mut ml, ok_bb)
     }
     var mop = MOP_AND
@@ -7906,16 +7901,14 @@ fn ml_emit_rt_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, av: Vec[i64]) ->
         return ml_const_i64(mut ml, mut m, 0)
     }
 
-    // `__rt.cli_term_is_tty()` probes stdin (fd 0) and
-    // `__rt.cli_term_color_enabled()` probes stdout (fd 1) with the platform's
-    // real isatty equivalent. `TERM` alone must never make piped input/output
-    // look interactive (see bootstrap/build.sh CLI smoke test).
+    // `__rt.cli_term_is_tty()` and `__rt.cli_term_color_enabled()` probe stdout
+    // (fd 1) with the platform's real isatty equivalent (matching `std.cli` docs).
+    // `TERM` alone must never make piped output look interactive.
     if str.eq(mth, "cli_term_is_tty") || str.eq(mth, "cli_term_color_enabled") {
         let tty_rty = ml_lk_to_mty(rt_return_kind(mth))
-        let tty_fd = if str.eq(mth, "cli_term_is_tty") { 0 } else { 1 }
         let tty_sym = if str.eq(mth, "cli_term_is_tty") { "grace_term_is_tty" } else { "grace_term_color_enabled" }
         ml.tmp_args.clear()
-        ml.tmp_args.push(ml_const_i64(mut ml, mut m, tty_fd))
+        ml.tmp_args.push(ml_const_i64(mut ml, mut m, 1))
         return ml_emit_rt_call(mut ml, mut m, tty_sym, tty_rty, ml.tmp_args)
     }
     if str.eq(mth, "cli_ansi_wrap") && av.len() >= 2 {
@@ -7943,8 +7936,6 @@ fn ml_emit_rt_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, av: Vec[i64]) ->
     else if str.eq(mth, "net_tcp_listen") { sym = "grace_net_tcp_listen_raw" }
     else if str.eq(mth, "net_tcp_accept") { sym = "grace_net_tcp_accept_raw" }
     else if str.eq(mth, "cli_term_width") { sym = "grace_term_width" }
-    else if str.eq(mth, "cli_term_color_enabled") { sym = "grace_term_color_enabled" }
-    else if str.eq(mth, "cli_ansi_wrap") { sym = "grace_ansi_wrap" }
     else if str.eq(mth, "cli_ansi_strip") { sym = "grace_ansi_strip" }
     else if str.eq(mth, "regex_is_match") { sym = "grace_re_is_match" }
     else if str.eq(mth, "regex_find") { sym = "grace_re_find" }
@@ -11829,7 +11820,7 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
             ml_ce_eval_const_decl(mut ml, sym, it, 0)
             if ml.ce_kind == CE_ERR {
                 g_ml_const_failed.insert(sym, 1)
-                ml_diag_error(mut ml,
+                ml_diag_error(mut ml, 
                     "const_eval",
                     str.concat("cannot evaluate constant `", str.concat(ast_str0(it), str.concat("` at compile time: ", ml.ce_err_msg))),
                     g_n_start[it], g_n_end[it],
@@ -13724,6 +13715,13 @@ fn ml_infer_vec_velem_from_pushes(mut ml: MlCtx, node: i64, var_sym: i64) -> i64
 
 fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64, nll_base: i64, nll_end: i64) {
     if s < 0 || ml.terminated != 0 { return }
+    let prev_loc = ml.cur_loc_node
+    ml.cur_loc_node = s
+    ml_emit_stmt_nll_inner(mut ml, mut m, s, dm, stmt_idx, nll_base, nll_end)
+    ml.cur_loc_node = prev_loc
+}
+
+fn ml_emit_stmt_nll_inner(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64, nll_base: i64, nll_end: i64) {
     let k = g_n_kind[s]
     let a = g_n_i0[s]
     let b = g_n_i1[s]
@@ -16670,6 +16668,14 @@ fn ml_sequence(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
 pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     if ml.terminated != 0 { return -1 }
     if e < 0 { return ml_const_i64(mut ml, mut m, 0) }
+    let prev_loc = ml.cur_loc_node
+    ml.cur_loc_node = e
+    let res = ml_emit_expr_inner(mut ml, mut m, e)
+    ml.cur_loc_node = prev_loc
+    res
+}
+
+fn ml_emit_expr_inner(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     let k = g_n_kind[e]
     let a = g_n_i0[e]
     let b = g_n_i1[e]

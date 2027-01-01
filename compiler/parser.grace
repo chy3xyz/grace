@@ -4523,31 +4523,71 @@ fn fast_std_hash64_sym(canon_sym: i64, src: str) -> str {
     sb.finish()
 }
 
-fn resolve_local_module_path(use_path: str, entry_dir: str) -> str with fs.Read {
+fn resolve_local_module_ex(use_path: str, entry_dir: str) -> PkgModRes with fs.Read {
     // 1. Check `package.grace` dependencies (`use dep` / `use dep.submod`) and project `src/`
-    let pkg_p = pkg_resolve_module_path(use_path, entry_dir)
-    if str.len(pkg_p) > 0 { return pkg_p }
+    let pkg_res = pkg_resolve_module_ex(use_path, entry_dir)
+    if str.len(pkg_res.path) > 0 { return pkg_res }
 
     // 2. Fallback to direct relative filesystem paths
     let rel_slashes = str.replace_all(use_path, ".", "/")
     let cand1 = str.concat(rel_slashes, ".grace")
-    if fs.exists(cand1) { return cand1 }
+    if fs.exists(cand1) { return PkgModRes { path: cand1, dep_alias: "", pkg_root: pkg_res.pkg_root } }
     let cand1_mod = fs.path_join(rel_slashes, "mod.grace")
-    if fs.exists(cand1_mod) { return cand1_mod }
+    if fs.exists(cand1_mod) { return PkgModRes { path: cand1_mod, dep_alias: "", pkg_root: pkg_res.pkg_root } }
     if str.len(entry_dir) > 0 {
         let cand2 = fs.path_join(entry_dir, cand1)
-        if fs.exists(cand2) { return cand2 }
+        if fs.exists(cand2) { return PkgModRes { path: cand2, dep_alias: "", pkg_root: pkg_res.pkg_root } }
         let cand2_mod = fs.path_join(entry_dir, cand1_mod)
-        if fs.exists(cand2_mod) { return cand2_mod }
+        if fs.exists(cand2_mod) { return PkgModRes { path: cand2_mod, dep_alias: "", pkg_root: pkg_res.pkg_root } }
         let parent = fs.path_parent(entry_dir)
         if str.len(parent) > 0 {
             let cand3 = fs.path_join(parent, cand1)
-            if fs.exists(cand3) { return cand3 }
+            if fs.exists(cand3) { return PkgModRes { path: cand3, dep_alias: "", pkg_root: pkg_res.pkg_root } }
             let cand3_mod = fs.path_join(parent, cand1_mod)
-            if fs.exists(cand3_mod) { return cand3_mod }
+            if fs.exists(cand3_mod) { return PkgModRes { path: cand3_mod, dep_alias: "", pkg_root: pkg_res.pkg_root } }
         }
     }
-    ""
+    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_res.pkg_root }
+}
+
+fn link_norm_slashes(p: str) -> str {
+    var s = str.replace_all(p, "\\", "/")
+    while str.len(s) > 1 && str.ends_with(s, "/") {
+        s = str.slice(s, 0, str.len(s) - 1)
+    }
+    s
+}
+
+fn link_is_inside_root_pkg(fpath: str, root_pkg: str) -> bool with fs.Read {
+    let nf = link_norm_slashes(fs.abs_path(fpath))
+    if str.contains(nf, "/.grace_deps/") { return false }
+    if str.len(root_pkg) == 0 { return true }
+    let nr = link_norm_slashes(root_pkg)
+    if str.eq(nf, nr) { return true }
+    str.starts_with(nf, str.concat(nr, "/"))
+}
+
+fn link_classify_origin(parent_mid: i64, res: PkgModRes, mod_path: str) -> (i64, str) with fs.Read {
+    let p_orig = if parent_mid >= 0 && parent_mid < g_mod_origin.len() { g_mod_origin[parent_mid] } else { MOD_ORIGIN_ROOT }
+    let p_chain = if parent_mid >= 0 && parent_mid < g_mod_dep_chain.len() { g_mod_dep_chain.get(parent_mid) } else { "" }
+    if p_orig == MOD_ORIGIN_ROOT {
+        if str.len(res.dep_alias) > 0 {
+            return (MOD_ORIGIN_DIRECT_DEP, str.concat(res.dep_alias, ""))
+        }
+        if link_is_inside_root_pkg(res.path, g_link_root_pkg) {
+            return (MOD_ORIGIN_ROOT, "")
+        }
+        return (MOD_ORIGIN_TRANS_DEP, str.concat(mod_path, ""))
+    }
+    if str.len(res.dep_alias) > 0 {
+        let next_chain = if str.len(p_chain) > 0 {
+            str.concat(p_chain, str.concat("/", res.dep_alias))
+        } else {
+            str.concat(res.dep_alias, "")
+        }
+        return (MOD_ORIGIN_TRANS_DEP, next_chain)
+    }
+    (p_orig, p_chain)
 }
 
 fn path_last_segment(path: str) -> str {
@@ -4578,6 +4618,7 @@ static mut g_link_span_cursor: i64 = 0
 static mut g_link_allow_gmeta: i64 = 0
 pub static mut g_link_platform: i64 = 0
 static mut g_link_has_cycle: i64 = 0
+static mut g_link_root_pkg: str = ""
 static mut g_link_visiting: Vec = 0
 static mut g_link_v_inited: i64 = 0
 
@@ -4621,6 +4662,10 @@ fn link_append_dep(mid: i64, dep_key: str) {
 // Loads module `mod_path` if it exists (embedded `std.<name>` or local `.grace` file).
 // Returns its `mod_id` (>= 0), or `-1` if `mod_path` is not a module.
 fn ensure_module_loaded(request: str, entry_dir: str) -> i64 with fs.Read {
+    ensure_module_loaded_from(request, entry_dir, -1)
+}
+
+fn ensure_module_loaded_from(request: str, entry_dir: str, parent_mid: i64) -> i64 with fs.Read {
     let mod_path = platform_module(g_link_platform, request)
     if str.len(mod_path) == 0 { return -1 }
     // Fast O(1) cache hit BEFORE touching the filesystem or slicing `std.*`!
@@ -4633,6 +4678,8 @@ fn ensure_module_loaded(request: str, entry_dir: str) -> i64 with fs.Read {
     var canon: str = mod_path
     var fpath: str = ""
     var src: str = ""
+    var orig: i64 = MOD_ORIGIN_ROOT
+    var dep_chain: str = ""
     if str.starts_with(mod_path, "std.") {
         let rest = str.slice(mod_path, 4, str.len(mod_path))
         if str.find(rest, ".") >= 0 { return -1 } // `std.fs.foo` is a symbol, not a module!
@@ -4642,8 +4689,12 @@ fn ensure_module_loaded(request: str, entry_dir: str) -> i64 with fs.Read {
         fpath = str.concat("std/", str.concat(rest, ".grace"))
         src = embedded_std_source(rest)
     } else {
-        fpath = resolve_local_module_path(mod_path, entry_dir)
+        let lres = resolve_local_module_ex(mod_path, entry_dir)
+        fpath = lres.path
         if str.len(fpath) == 0 { return -1 }
+        let oc = link_classify_origin(parent_mid, lres, mod_path)
+        orig = oc.0
+        dep_chain = oc.1
         src = fs.read_text(fpath)
     }
 
@@ -4654,6 +4705,7 @@ fn ensure_module_loaded(request: str, entry_dir: str) -> i64 with fs.Read {
         crypto.sha256_str(src)
     }
     mod_set_fpath(mid, fpath)
+    if !is_std { mod_set_origin(mid, orig, dep_chain) }
     g_mod_src_hash.set(mid, src_hash)
     link_set_visiting(mid, 1)
 
@@ -4666,8 +4718,9 @@ fn ensure_module_loaded(request: str, entry_dir: str) -> i64 with fs.Read {
             if gmeta_validate_header(gtxt, canon, src_hash, dep_keys) {
                 var all_deps_ok = true
                 var di: i64 = 0
+                let gmeta_dir = if !is_std && str.len(fpath) > 0 { fs.path_parent(fpath) } else { entry_dir }
                 while di < dep_keys.len() {
-                    let dmid = ensure_module_loaded(dep_keys.get(di), entry_dir)
+                    let dmid = ensure_module_loaded_from(dep_keys.get(di), gmeta_dir, mid)
                     if dmid < 0 { all_deps_ok = false; break }
                     di += 1
                 }
@@ -4719,7 +4772,7 @@ fn load_module_deps(mid: i64, entry_dir: str) with fs.Read {
                     i += 1
                     continue
                 }
-                let tmod = ensure_module_loaded(upath, entry_dir)
+                let tmod = ensure_module_loaded_from(upath, entry_dir, mid)
                 if tmod >= 0 {
                     // Resolved as a module import (`use std.fs` or `use app.routes as r`)
                     g_n_i0[it] = USE_MODULE
@@ -4729,7 +4782,7 @@ fn load_module_deps(mid: i64, entry_dir: str) with fs.Read {
                     // Try stripping final segment as a symbol import (`use std.fs.read_text`)
                     let parent_mod = path_strip_last_segment(upath)
                     let sym = path_last_segment(upath)
-                    let pmod = ensure_module_loaded(parent_mod, entry_dir)
+                    let pmod = ensure_module_loaded_from(parent_mod, entry_dir, mid)
                     if pmod >= 0 {
                         let al = ast_str1(it)
                         g_n_i0[it] = USE_SYMBOL
@@ -4752,7 +4805,7 @@ fn load_module_deps(mid: i64, entry_dir: str) with fs.Read {
                     }
                 }
             } else {
-                let tmod = ensure_module_loaded(upath, entry_dir)
+                let tmod = ensure_module_loaded_from(upath, entry_dir, mid)
                 g_n_i1[it] = tmod
                 if tmod >= 0 {
                     link_append_dep(mid, g_mod_key.get(tmod))
@@ -5036,6 +5089,10 @@ fn prescan_module_uses(src: str, mut out_paths: StrVec) {
 }
 
 fn discover_module_dfs(request: str, entry_dir: str, mut dm: DiscoveredMods) -> i64 with fs.Read {
+    discover_module_dfs_from(request, entry_dir, -1, mut dm)
+}
+
+fn discover_module_dfs_from(request: str, entry_dir: str, parent_mid: i64, mut dm: DiscoveredMods) -> i64 with fs.Read {
     let mod_path = platform_module(g_link_platform, request)
     if str.len(mod_path) == 0 { return -1 }
     if g_mod_by_key.contains(mod_path) {
@@ -5045,6 +5102,8 @@ fn discover_module_dfs(request: str, entry_dir: str, mut dm: DiscoveredMods) -> 
     var canon: str = mod_path
     var fpath: str = ""
     var src: str = ""
+    var orig: i64 = MOD_ORIGIN_ROOT
+    var dep_chain: str = ""
     if str.starts_with(mod_path, "std.") {
         let rest = str.slice(mod_path, 4, str.len(mod_path))
         if str.find(rest, ".") >= 0 { return -1 }
@@ -5054,13 +5113,18 @@ fn discover_module_dfs(request: str, entry_dir: str, mut dm: DiscoveredMods) -> 
         fpath = str.concat("std/", str.concat(rest, ".grace"))
         src = embedded_std_source(rest)
     } else {
-        fpath = resolve_local_module_path(mod_path, entry_dir)
+        let lres = resolve_local_module_ex(mod_path, entry_dir)
+        fpath = lres.path
         if str.len(fpath) == 0 { return -1 }
+        let oc = link_classify_origin(parent_mid, lres, mod_path)
+        orig = oc.0
+        dep_chain = oc.1
         src = fs.read_text(fpath)
     }
 
     let mid = mod_register_module(canon)
     mod_set_fpath(mid, fpath)
+    if is_std == 0 { mod_set_origin(mid, orig, dep_chain) }
     var fdir: str = ""
     if is_std == 0 { fdir = fs.path_parent(fpath) }
     var dep_dir: str = entry_dir
@@ -5078,11 +5142,11 @@ fn discover_module_dfs(request: str, entry_dir: str, mut dm: DiscoveredMods) -> 
     var ui: i64 = 0
     while ui < uses.len() {
         let up = uses.get(ui)
-        let tmod = discover_module_dfs(up, dep_dir, mut dm)
+        let tmod = discover_module_dfs_from(up, dep_dir, mid, mut dm)
         if tmod < 0 {
             let parent_mod = path_strip_last_segment(up)
             if str.len(parent_mod) > 0 {
-                let _ = discover_module_dfs(parent_mod, dep_dir, mut dm)
+                let _ = discover_module_dfs_from(parent_mod, dep_dir, mid, mut dm)
             }
         }
         ui += 1
@@ -5543,6 +5607,7 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
     g_link_allow_gmeta = if allow_gmeta && mode_key == "check" && !sys.has_env("GRACE_NO_CACHE") { 1 } else { 0 }
     g_link_has_cycle = 0
     let entry_dir = fs.path_parent(entry_path)
+    g_link_root_pkg = pkg_find_root(entry_path)
     g_link_span_cursor = str.len(entry_src) + 16
 
     var root: i64 = -1
@@ -5578,11 +5643,11 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
         var ui: i64 = 0
         while ui < root_uses.len() {
             let up = root_uses.get(ui)
-            let tmod = discover_module_dfs(up, entry_dir, mut dm)
+            let tmod = discover_module_dfs_from(up, entry_dir, root_mid, mut dm)
             if tmod < 0 {
                 let parent_mod = path_strip_last_segment(up)
                 if str.len(parent_mod) > 0 {
-                    let _ = discover_module_dfs(parent_mod, entry_dir, mut dm)
+                    let _ = discover_module_dfs_from(parent_mod, entry_dir, root_mid, mut dm)
                 }
             }
             ui += 1

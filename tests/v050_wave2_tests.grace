@@ -264,8 +264,12 @@ test "negative diagnostics for Wave 2 (double resume, resume outside ctl, uncons
     let eb = sys.env("GRACE_TEST_BIN")
     let bin = if str.len(eb) > 0 { eb } else { "./build/grace" }
 
+    let tmp = fs.path_join(sys.temp_dir(), str.concat("grace_w2_neg_", str.from_i64(sys.pid())))
+    let _ = fs.mkdir_all(tmp)
+    defer { let _ = fs.remove_all(tmp) }
+
     // 1. Double resume -> continuation_already_resumed
-    let p1 = "/tmp/grace_w2_neg_double_resume.grace"
+    let p1 = fs.path_join(tmp, "double_resume.grace")
     fs.write_text(p1, "effect E {\n    ctl fn step() -> i64\n}\nfn main() {\n    let _ = handle { E.step() } with E {\n        ctl fn step() -> i64 {\n            let a = resume(1)\n            let b = resume(2)\n            a + b\n        }\n    }\n}\n")
     var a1 = StrVec.new(); a1.push(bin); a1.push("check"); a1.push(p1)
     let _ = sys.exec_capture(a1)
@@ -273,7 +277,7 @@ test "negative diagnostics for Wave 2 (double resume, resume outside ctl, uncons
     assert str.contains(out1, "continuation_already_resumed")
 
     // 2. resume outside ctl -> resume_outside_ctl
-    let p2 = "/tmp/grace_w2_neg_resume_outside.grace"
+    let p2 = fs.path_join(tmp, "resume_outside.grace")
     fs.write_text(p2, "fn main() {\n    let _ = resume(1)\n}\n")
     var a2 = StrVec.new(); a2.push(bin); a2.push("check"); a2.push(p2)
     let _ = sys.exec_capture(a2)
@@ -281,7 +285,7 @@ test "negative diagnostics for Wave 2 (double resume, resume outside ctl, uncons
     assert str.contains(out2, "resume_outside_ctl")
 
     // 3. Unconsumed must Task[T] -> unconsumed_must
-    let p3 = "/tmp/grace_w2_neg_unconsumed_task.grace"
+    let p3 = fs.path_join(tmp, "unconsumed_task.grace")
     fs.write_text(p3, "use std.task\nfn main() {\n    let _ = task.scope[i64](|mut s| {\n        let t = s.spawn[i64](move || 42)\n        0\n    })\n}\n")
     var a3 = StrVec.new(); a3.push(bin); a3.push("check"); a3.push(p3)
     let _ = sys.exec_capture(a3)

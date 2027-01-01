@@ -71,7 +71,24 @@ def main():
     print("ok: initialize advertised capabilities")
 
     clean_uri = "file:///tmp/grace_lsp_clean.grace"
-    clean_src = "fn helper(x: i64) -> i64 {\n    x + 1\n}\n\nfn main() {\n    println(helper(41))\n}\n"
+    clean_src = (
+        "static mut COUNTER: i64 = 0\n"
+        "extern \"C\" fn c_add(a: i64, b: i64) -> i64 { a + b }\n"
+        "fn helper(x: i64) -> i64 {\n"
+        "    let local_only = 1\n"
+        "    let _ = \"\"\"\n"
+        "fn fake_in_str() {}\n"
+        "\"\"\"\n"
+        "    /*\n"
+        "fn fake_comment() {}\n"
+        "    */\n"
+        "    x + local_only\n"
+        "}\n"
+        "\n"
+        "fn main() {\n"
+        "    println(helper(c_add(COUNTER, 41)))\n"
+        "}\n"
+    )
     send({
         "jsonrpc": "2.0",
         "method": "textDocument/didOpen",
@@ -92,19 +109,73 @@ def main():
     }
     send(doc_syms)
     syms = next_response(3).get("result", [])
-    assert [s["name"] for s in syms] == ["helper", "main"], f"unexpected symbols: {syms}"
-    print("ok: documentSymbol listed top-level declarations")
+    assert [s["name"] for s in syms] == ["COUNTER", "c_add", "helper", "main"], f"unexpected symbols: {syms}"
+    assert syms[0]["selectionRange"]["start"]["character"] == len("static mut "), f"bad static mut col: {syms[0]}"
+    assert syms[1]["selectionRange"]["start"]["character"] == len('extern "C" fn '), f"bad extern fn col: {syms[1]}"
+    print("ok: documentSymbol parsed static mut, extern C fn, and ignored body/comment decls")
 
-    def_pos = {"line": 5, "character": 14}
+    def_pos = {"line": 14, "character": 14}
     send({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
           "params": {"textDocument": {"uri": clean_uri}, "position": def_pos}})
     defn = next_response(4).get("result")
-    assert defn and defn["range"]["start"]["line"] == 0, f"unexpected definition: {defn}"
+    assert defn and defn["range"]["start"]["line"] == 2 and defn["range"]["start"]["character"] == 3, f"unexpected definition: {defn}"
     send({"jsonrpc": "2.0", "id": 5, "method": "textDocument/hover",
           "params": {"textDocument": {"uri": clean_uri}, "position": def_pos}})
     hover = next_response(5).get("result", {})
     assert "fn helper" in hover.get("contents", {}).get("value", ""), f"unexpected hover: {hover}"
     print("ok: definition and hover resolved symbol")
+
+    # Null definition/hover on blank line must return valid JSON with result: null
+    blank_pos = {"line": 12, "character": 0}
+    send({"jsonrpc": "2.0", "id": 7, "method": "textDocument/definition",
+          "params": {"textDocument": {"uri": clean_uri}, "position": blank_pos}})
+    null_def = next_response(7)
+    assert null_def.get("result") is None, f"expected null definition: {null_def}"
+    send({"jsonrpc": "2.0", "id": 8, "method": "textDocument/hover",
+          "params": {"textDocument": {"uri": clean_uri}, "position": blank_pos}})
+    null_hover = next_response(8)
+    assert null_hover.get("result") is None, f"expected null hover: {null_hover}"
+    print("ok: null hover and definition returned valid JSON")
+
+    # Formatting an open buffer that SHRINKS in line count must replace the full
+    # original range without leaving duplicated trailing lines.
+    def apply_text_edits(text, edits):
+        lines = text.splitlines(keepends=True)
+        def offset(pos):
+            ln, ch = pos["line"], pos["character"]
+            return sum(len(lines[i]) for i in range(min(ln, len(lines)))) + ch
+        for ed in reversed(edits):
+            s = offset(ed["range"]["start"])
+            e = offset(ed["range"]["end"])
+            text = text[:s] + ed["newText"] + text[e:]
+        return text
+
+    shrink_uri = "file:///tmp/grace_lsp_shrink.grace"
+    shrink_src = "fn a() -> i64 {\n    1   \n}\n\n\n\n\nfn b() -> i64 {\n    2\n}\n"
+    expected_fmt = "fn a() -> i64 {\n    1\n}\n\n\nfn b() -> i64 {\n    2\n}\n"
+    send({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": shrink_uri, "languageId": "grace", "version": 1,
+                                    "text": shrink_src}},
+    })
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == shrink_uri:
+            break
+    send({"jsonrpc": "2.0", "id": 9, "method": "textDocument/formatting",
+          "params": {"textDocument": {"uri": shrink_uri}, "options": {"tabSize": 4, "insertSpaces": True}}})
+    shrink_edits = next_response(9).get("result")
+    assert shrink_edits and len(shrink_edits) == 1, f"unexpected shrink formatting edits: {shrink_edits}"
+    applied = apply_text_edits(shrink_src, shrink_edits)
+    assert applied == expected_fmt, f"formatting duplicated/corrupted text:\nGOT: {applied!r}\nEXP: {expected_fmt!r}"
+    print("ok: documentFormatting shrank buffer cleanly without trailing duplication")
+
+    # Requesting documentSymbol for an earlier open URI must still use that URI's buffer
+    send({"jsonrpc": "2.0", "id": 10, "method": "textDocument/documentSymbol",
+          "params": {"textDocument": {"uri": clean_uri}}})
+    syms_again = next_response(10).get("result", [])
+    assert [s["name"] for s in syms_again] == ["COUNTER", "c_add", "helper", "main"], f"multi-doc symbols mixed up: {syms_again}"
+    print("ok: multi-document buffer map preserved earlier document")
 
     real_file = ROOT / "examples" / "cli_grep_tool.grace"
     real_uri = real_file.as_uri()

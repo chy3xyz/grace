@@ -11,6 +11,7 @@
 use std.str
 use std.fs
 use std.sys
+use std.term
 use std.cli
 use std.cli.{Cli}
 use std.regex.{Regex}
@@ -50,7 +51,7 @@ fn main() -> i64 {
     }
 
     // If invoked with only a pattern and piped stdin, search stdin directly (UNIX filter mode)
-    if cmd.pos_count() == 1 && !cli.is_tty() {
+    if cmd.pos_count() == 1 && !term.is_tty_fd(0) {
         let stdin_text = sys.read_stdin_all()
         var hits: i64 = 0
         var lineno: i64 = 0

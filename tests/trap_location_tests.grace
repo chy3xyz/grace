@@ -50,4 +50,37 @@ test "runtime traps report source file and line" {
     assert asp.exit_code == 101, asp.stderr
     assert str.contains(asp.stderr, "grace trap [assertion_failed]"), asp.stderr
     assert str.contains(asp.stderr, "assert.grace:2"), asp.stderr
+
+    let div0 = run_src(gbin, dir, "div0.grace",
+        "fn divide(a: i64, b: i64) -> i64 {\n" +
+        "    a / b\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    println(divide(10, 0))\n" +
+        "    0\n" +
+        "}\n")
+    assert div0.exit_code == 101, div0.stderr
+    assert str.contains(div0.stderr, "grace trap [div_by_zero]"), div0.stderr
+    assert str.contains(div0.stderr, "div0.grace:2"), div0.stderr
+
+    // Checked-arithmetic overflow trap also reports exact file:line
+    let ovf_path = fs.path_join(dir, "ovf.grace")
+    let _ = fs.write_text(ovf_path,
+        "fn add1(x: i64) -> i64 {\n" +
+        "    x + 1\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    println(add1(9223372036854775807))\n" +
+        "    0\n" +
+        "}\n")
+    var ovf_argv = StrVec.new()
+    ovf_argv.push(gbin)
+    ovf_argv.push("run")
+    ovf_argv.push("--checked-arith")
+    ovf_argv.push(ovf_path)
+    let ovf_rc = sys.exec_capture(ovf_argv)
+    let ovf_err = sys.last_stderr()
+    assert ovf_rc == 101, ovf_err
+    assert str.contains(ovf_err, "grace trap [overflow]"), ovf_err
+    assert str.contains(ovf_err, "ovf.grace:2"), ovf_err
 }

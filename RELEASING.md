@@ -1,6 +1,6 @@
 # Releasing Grace
 
-Grace releases can be published either by pushing a `vX.Y.Z` tag (which triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to run the full verification gates, cross-compile all 8 targets, generate `SHA256SUMS.txt` and create the GitHub Release) or **locally** using the GitHub CLI (`gh`) checklist below.
+Grace releases are built **locally** and published directly to [GitHub Releases](https://github.com/egoist/grace/releases) using the GitHub CLI (`gh`).
 
 Because the self-hosted Grace compiler emits x86-64 and ARM64 machine code and writes ELF, Mach-O (including ad-hoc `LC_CODE_SIGNATURE`), and PE executables directly without an external C compiler or linker, a single local machine can build and package all release binaries and bootstrap seeds in one pass.
 

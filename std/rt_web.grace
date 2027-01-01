@@ -297,11 +297,14 @@ pub fn grace_sys_fd_close(fd: i64) { let _ = fd }
 pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 { let _ = pid; let _ = nohang; -1 }
 pub fn grace_term_is_tty(fd: i64) -> i64 { let _ = fd; 0 }
 pub fn grace_term_color_enabled(fd: i64) -> i64 {
-    let fc = grace_sys_env("FORCE_COLOR")
+    let _ = fd
+    let env = web_env()
+    if str.len(env.get("NO_COLOR")) > 0 { return 0 }
+    let fc = env.get("FORCE_COLOR")
     if str.len(fc) > 0 && !str.eq(fc, "0") { return 1 }
-    let cf = grace_sys_env("CLICOLOR_FORCE")
+    let cf = env.get("CLICOLOR_FORCE")
     if str.len(cf) > 0 && !str.eq(cf, "0") { return 1 }
-    if str.len(grace_sys_env("NO_COLOR")) > 0 { return 0 }
+    if str.eq(env.get("CLICOLOR"), "0") { return 0 }
     0
 }
 pub fn grace_term_size(fd: i64) -> i64 { let _ = fd; (80 << 32) | 24 }

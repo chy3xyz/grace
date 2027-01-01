@@ -53,4 +53,4 @@ Do not file public issues for vulnerabilities; follow [SECURITY.md](SECURITY.md)
 
 ## Releases
 
-See [RELEASING.md](RELEASING.md) for the local release checklist and `.github/workflows/release.yml` for the tag-triggered reproducible release build.
+See [RELEASING.md](RELEASING.md) for the local reproducible release checklist.

@@ -60,6 +60,7 @@ jobs:
         with:
           platforms: arm64
       - name: Bootstrap compiler
+        shell: bash
         run: sh bootstrap/build.sh
       - name: Execute cross-target binaries
         shell: bash

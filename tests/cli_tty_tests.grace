@@ -4,6 +4,7 @@
 use std.fs
 use std.str
 use std.sys
+use std.cli
 
 fn grace_bin() -> str with fs.Read {
     fs.abs_path(sys.env("GRACE_TEST_BIN") ?? "./build/grace")
@@ -75,4 +76,14 @@ test "NO_COLOR and FORCE_COLOR override TTY detection" {
     assert sys.exec_capture_stdin(argv, "alpha\ngrace-fast\nbeta\n") == 0
     assert str.contains(sys.last_stdout(), "2:grace-fast"), sys.last_stdout()
     assert !str.contains(sys.last_stdout(), "\u{1b}"), sys.last_stdout()
+}
+
+test "cli color helpers degrade gracefully under env.allow_keys" {
+    var allowed = StrVec.new()
+    allowed.push("GRACE_TEST_UNRELATED_KEY")
+    with env.allow_keys(allowed) {
+        let _ = cli.color_enabled()
+        let styled = cli.red("safe")
+        assert str.contains(styled, "safe"), styled
+    }
 }

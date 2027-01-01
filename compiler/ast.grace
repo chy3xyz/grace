@@ -72,6 +72,11 @@ pub const FFI_POL_DENY: i64           = 1
 pub const FFI_POL_SANDBOX_WASM: i64   = 2
 pub const FFI_POL_TRUSTED_NATIVE: i64 = 3
 
+// Module origin classification (g_mod_origin[mid])
+pub const MOD_ORIGIN_ROOT: i64       = 0
+pub const MOD_ORIGIN_DIRECT_DEP: i64 = 1
+pub const MOD_ORIGIN_TRANS_DEP: i64  = 2
+
 // Struct / Enum flags (bitmask in NK_STRUCT.i0 / NK_ENUM.i0; bit 0 remains is_pub)
 pub const STRUCT_PUB: i64    = 1
 pub const STRUCT_PACKED: i64 = 2
@@ -571,6 +576,8 @@ pub static mut g_mod_root: Vec            = 0 // mod_id -> NK_MODULE AST node ID
 pub static mut g_mod_key_sym: Vec         = 0 // mod_id -> SymId of canonical module key
 pub static mut g_mod_is_std: Vec          = 0 // mod_id -> 1 if std.* or std/
 pub static mut g_mod_is_rt: Vec           = 0 // mod_id -> 1 if std.rt_*
+pub static mut g_mod_origin: Vec          = 0 // mod_id -> MOD_ORIGIN_ROOT | DIRECT_DEP | TRANS_DEP
+pub static mut g_mod_dep_chain: StrVec    = 0 // mod_id -> "" (root), "alias" (direct), or "a/b" (transitive)
 pub static mut g_mod_intrinsics: Vec      = 0 // mod_id -> bitmask of opted-in intrinsics (`use __mem`, ...)
 pub static mut g_mod_pfx_empty: Vec       = 0 // mod_id -> 1 if prefix is ""
 pub static mut g_mod_by_key: StrMap       = 0 // key -> mod_id
@@ -1612,6 +1619,8 @@ pub fn ast_init() {
         g_mod_key_sym.clear()
         g_mod_is_std.clear()
         g_mod_is_rt.clear()
+        g_mod_origin.clear()
+        g_mod_dep_chain.clear()
         g_mod_intrinsics.clear()
         g_mod_pfx_empty.clear()
         g_mod_by_key.clear()
@@ -1755,6 +1764,8 @@ pub fn ast_init() {
     g_mod_key_sym         = Vec.with_capacity(32)
     g_mod_is_std          = Vec.with_capacity(32)
     g_mod_is_rt           = Vec.with_capacity(32)
+    g_mod_origin          = Vec.with_capacity(32)
+    g_mod_dep_chain       = StrVec.with_capacity(32)
     g_mod_intrinsics      = Vec.with_capacity(32)
     g_mod_pfx_empty       = Vec.with_capacity(32)
     g_mod_by_key          = StrMap.with_capacity(32)
@@ -2148,6 +2159,8 @@ pub fn mod_register_module(key: str) -> i64 {
     g_mod_key_sym.push(sym_intern_str(key))
     g_mod_is_std.push(if str.starts_with(key, "std.") { 1 } else { 0 })
     g_mod_is_rt.push(if str.starts_with(key, "std.rt_") { 1 } else { 0 })
+    g_mod_origin.push(MOD_ORIGIN_ROOT)
+    g_mod_dep_chain.push("")
     g_mod_intrinsics.push(0)
     g_mod_pfx_empty.push(if str.len(pfx) == 0 { 1 } else { 0 })
     g_mod_by_key.insert(key, id)
@@ -2159,6 +2172,12 @@ pub fn mod_set_fpath(mid: i64, fpath: str) {
     if g_mod_is_std[mid] == 0 && (str.starts_with(fpath, "std/") || str.find(fpath, "/std/") >= 0) {
         g_mod_is_std[mid] = 1
     }
+}
+
+pub fn mod_set_origin(mid: i64, origin: i64, dep_chain: str) {
+    if mid < 0 || mid >= g_mod_origin.len() { return }
+    g_mod_origin[mid] = origin
+    g_mod_dep_chain.set(mid, dep_chain)
 }
 
 pub fn mod_intrinsic_bit(sym: i64) -> i64 {

@@ -66,11 +66,10 @@ extern struct CListener {
 extern "C" {
     fn cos(x: f64) -> f64
     fn strlen(s: i64) -> i64
-    fn snprintf(buf: i64, size: i64, fmt: str, ...) -> i64
     fn qsort(base: i64, nmemb: i64, size: i64, cmp: extern "C" fn(i64, i64) -> i64)
 }
 
-fn c_cmp_i64_asc(pa: i64, pb: i64) -> i64 {
+extern "C" fn c_cmp_i64_asc(pa: i64, pb: i64) -> i64 {
     let a = __mem.load_i64(pa)
     let b = __mem.load_i64(pb)
     if a < b { return -1 }
@@ -78,7 +77,7 @@ fn c_cmp_i64_asc(pa: i64, pb: i64) -> i64 {
     0
 }
 
-fn c_handle_global(a: i64, b: i64) -> i64 { a * 10 + b }
+extern "C" fn c_handle_global(a: i64, b: i64) -> i64 { a * 10 + b }
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -189,19 +188,40 @@ test "const arrays and NUL-safe byte literals work in rodata and runtime" {
 // ---------------------------------------------------------------------------
 
 test "C varargs, qsort callback, extern fn pointers, and @link libm work end-to-end" {
-    // @link("libm.so.6")
+    // @link("libm.so.6") / ucrtbase.dll on Windows
     let c = cos(0.0)
     assert c > 0.99 && c < 1.01
 
-    // Variadic C call (`snprintf`) with int, str, and float args
-    let buf = __mem.stack_alloc(128)
-    let n = snprintf(buf, 128, "n=%d s=%s f=%.1f", 7, "ok", 3.5)
-    assert n == 14
-    assert strlen(buf) == 14
-    assert __mem.load_u8(buf) == 110      // 'n'
-    assert __mem.load_u8(buf + 2) == 55   // '7'
-    assert __mem.load_u8(buf + 6) == 111  // 'o'
-    assert __mem.load_u8(buf + 11) == 51  // '3'
+    // Variadic C call (`snprintf`) with int, str, and float args (POSIX libc;
+    // Windows UCRT inlines `snprintf` over `__stdio_common_vsprintf`).
+    if !str.eq(sys.os(), "windows") {
+        let dir = tmp_dir_for("varargs")
+        defer { let _ = fs.remove_all(dir) }
+        let vsrc = fs.path_join(dir, "varargs.grace")
+        let vbin = fs.path_join(dir, "varargs_bin")
+        assert fs.write_text(vsrc,
+            "use __mem\n" +
+            "extern \"C\" {\n" +
+            "    fn strlen(s: i64) -> i64\n" +
+            "    fn snprintf(buf: i64, size: i64, fmt: str, ...) -> i64\n" +
+            "}\n" +
+            "fn main() {\n" +
+            "    let buf = __mem.stack_alloc(128)\n" +
+            "    let n = snprintf(buf, 128, \"n=%d s=%s f=%.1f\", 7, \"ok\", 3.5)\n" +
+            "    assert n == 14\n" +
+            "    assert strlen(buf) == 14\n" +
+            "    assert __mem.load_u8(buf) == 110\n" +
+            "    assert __mem.load_u8(buf + 2) == 55\n" +
+            "    assert __mem.load_u8(buf + 6) == 111\n" +
+            "    assert __mem.load_u8(buf + 11) == 51\n" +
+            "}\n")
+        var ba = StrVec.new()
+        ba.push(test_grace_bin()); ba.push("build"); ba.push(vsrc); ba.push("-o"); ba.push(vbin)
+        let (brc, _) = run_cmd_out(ba)
+        assert brc == 0
+        var ra = StrVec.new(); ra.push(vbin)
+        assert sys.exec_capture(ra) == 0
+    }
 
     // Typed `extern "C" fn` passed directly to libc `qsort`
     let arr = __mem.stack_alloc(32)
@@ -356,33 +376,35 @@ fn check_cli_linking_and_diags() with fs.Read + fs.Write {
     let dir = tmp_dir_for("cli")
     defer { let _ = fs.remove_all(dir) }
 
-    // 5a. `-l libm.so.6`
-    let src_l = fs.path_join(dir, "cli_lib.grace")
-    let bin_l = fs.path_join(dir, "cli_lib_bin")
-    assert fs.write_text(src_l, "extern \"C\" { fn cos(x: f64) -> f64 }\nfn main() -> i64 { if cos(0.0) > 0.99 { 42 } else { 1 } }\n")
-    var a1 = StrVec.new()
-    a1.push(gbin); a1.push("build"); a1.push(src_l); a1.push("-l"); a1.push("libm.so.6"); a1.push("--release"); a1.push("-o"); a1.push(bin_l)
-    let (rc1, out1) = run_cmd_out(a1)
-    assert rc1 == 0
-    var r1 = StrVec.new(); r1.push(bin_l)
-    assert sys.exec_capture(r1) == 42
-    // Also verify packed binary size (Mach-O headers are larger than ELF).
-    let bdata = fs.read_bytes(bin_l)
-    assert bdata.len() < if sys.os() == "macos" { 65536 } else { 4096 }
+    // 5a-5b. `-l libm.so.6` and `package.grace libs: ["libm.so.6"]` (Unix ELF/Mach-O)
+    if !str.eq(sys.os(), "windows") {
+        let src_l = fs.path_join(dir, "cli_lib.grace")
+        let bin_l = fs.path_join(dir, "cli_lib_bin")
+        assert fs.write_text(src_l, "extern \"C\" { fn cos(x: f64) -> f64 }\nfn main() -> i64 { if cos(0.0) > 0.99 { 42 } else { 1 } }\n")
+        var a1 = StrVec.new()
+        a1.push(gbin); a1.push("build"); a1.push(src_l); a1.push("-l"); a1.push("libm.so.6"); a1.push("--release"); a1.push("-o"); a1.push(bin_l)
+        let (rc1, out1) = run_cmd_out(a1)
+        assert rc1 == 0
+        var r1 = StrVec.new(); r1.push(bin_l)
+        assert sys.exec_capture(r1) == 42
+        // Also verify packed binary size (Mach-O headers are larger than ELF).
+        let bdata = fs.read_bytes(bin_l)
+        assert bdata.len() < if sys.os() == "macos" { 65536 } else { 4096 }
 
-    // 5b. `package.grace` `libs: ["libm.so.6"]`
-    let pdir = fs.path_join(dir, "pkg_libs")
-    let _ = fs.mkdir_all(pdir)
-    assert fs.write_text(fs.path_join(pdir, "package.grace"), "package {\n    name: \"pkg_libs\",\n    version: \"0.1.0\",\n    libs: [\"libm.so.6\"],\n}\n")
-    let psrc = fs.path_join(pdir, "main.grace")
-    let pbin = fs.path_join(pdir, "main_bin")
-    assert fs.write_text(psrc, "extern \"C\" { fn cos(x: f64) -> f64 }\nfn main() -> i64 { if cos(0.0) > 0.99 { 42 } else { 1 } }\n")
-    var a2 = StrVec.new()
-    a2.push(gbin); a2.push("build"); a2.push(psrc); a2.push("--release"); a2.push("-o"); a2.push(pbin)
-    let (rc2, _) = run_cmd_out(a2)
-    assert rc2 == 0
-    var r2 = StrVec.new(); r2.push(pbin)
-    assert sys.exec_capture(r2) == 42
+        // 5b. `package.grace` `libs: ["libm.so.6"]`
+        let pdir = fs.path_join(dir, "pkg_libs")
+        let _ = fs.mkdir_all(pdir)
+        assert fs.write_text(fs.path_join(pdir, "package.grace"), "package {\n    name: \"pkg_libs\",\n    version: \"0.1.0\",\n    libs: [\"libm.so.6\"],\n}\n")
+        let psrc = fs.path_join(pdir, "main.grace")
+        let pbin = fs.path_join(pdir, "main_bin")
+        assert fs.write_text(psrc, "extern \"C\" { fn cos(x: f64) -> f64 }\nfn main() -> i64 { if cos(0.0) > 0.99 { 42 } else { 1 } }\n")
+        var a2 = StrVec.new()
+        a2.push(gbin); a2.push("build"); a2.push(psrc); a2.push("--release"); a2.push("-o"); a2.push(pbin)
+        let (rc2, _) = run_cmd_out(a2)
+        assert rc2 == 0
+        var r2 = StrVec.new(); r2.push(pbin)
+        assert sys.exec_capture(r2) == 42
+    }
 
     // 5c. Missing `use __mem` produces `intrinsic_not_imported` diagnostic
     let bad_mem = fs.path_join(dir, "bad_mem.grace")
@@ -436,7 +458,7 @@ fn check_cli_linking_and_diags() with fs.Read + fs.Write {
     let _ = fs.mkdir_all(mdir)
     assert fs.write_text(fs.path_join(mdir, "cffi.grace"), "@link(\"libm.so.6\")\nextern \"C\" {\n    pub fn cos(x: f64) -> f64\n}\n")
     let msrc = fs.path_join(mdir, "main.grace")
-    let mbin = fs.path_join(mdir, "main_bin")
+    let mbin = fs.path_join(mdir, if str.eq(sys.os(), "windows") { "main_bin.exe" } else { "main_bin" })
     assert fs.write_text(msrc, "use cffi\nfn main() -> i64 { if cffi.cos(0.0) > 0.99 { 42 } else { 1 } }\n")
     var a8 = StrVec.new()
     a8.push(gbin); a8.push("build"); a8.push(msrc); a8.push("--release"); a8.push("-o"); a8.push(mbin)

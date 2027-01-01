@@ -72,9 +72,9 @@ Package {
 }
 ```
 
-- `Dep.caps` restricts ambient host effects declared by that dependency's modules (`error[undeclared_capability]`). Omitting `caps` leaves the dependency unconstrained by a dep-specific list; `caps: []` forbids all ambient effects.
-- `Dep.ffi` restricts `extern` declarations in that dependency to `.Deny`, `.SandboxWasm`, or specific `.TrustedNative(["lib"])` libraries (`error[ffi_policy_denied]`), intersected with the root `ffi:` policy.
-- `Grant.via` grants capabilities and FFI to transitive dependencies. Module aliases of transitive dependencies must appear in a root `Grant.via`; otherwise they fail closed with no ambient capabilities and `ffi: .Deny`.
+- `Dep.caps` restricts ambient host effects declared by that direct dependency's modules (`error[undeclared_capability]`). Omitting `caps` leaves the dependency unconstrained by a dep-specific list; `caps: []` forbids all ambient effects. Root-package submodules (`src/*.grace`) are governed by root `caps` / `test_caps` and enclosing `with` handlers, never by dependency grants.
+- `Dep.ffi` restricts `extern` declarations in that dependency to `.Deny`, `.SandboxWasm`, or specific `.TrustedNative(["lib"])` libraries (`error[ffi_policy_denied]`), intersected with the root `ffi:` policy. Omitting `Dep.ffi` defaults to `.Deny`. Under `.TrustedNative([...])`, every linked library must appear in both root and dependency allowlists, `.TrustedNative([])` denies all native FFI, and unannotated `extern "C"` blocks without a library name are rejected.
+- `Grant.via` grants capabilities and FFI to transitive dependencies by their full dependency chain (e.g. `["mathkit", "codec"]`). Any transitive dependency without a matching root `Grant` fails closed with zero ambient capabilities (`caps: []`) and `ffi: .Deny`.
 
 > Local aliases prevent global name collisions: if two dependencies share a repo name, give each its own alias in `deps` (or pass `--as <alias>` to `grace add`).
 

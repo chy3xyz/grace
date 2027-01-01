@@ -1,6 +1,6 @@
 // tests/c_abi_struct_byval_tests.grace — End-to-end tests for C ABI integer
 // struct pass-by-value & return-by-value (1..16 bytes) across:
-//   - `extern "C" { fn ... }` (direct libc `div`/`ldiv` and compiled C shared libs)
+//   - `extern "C" { fn ... }` (direct libc `div`/`lldiv` and compiled C shared libs)
 //   - Defined `extern "C" fn ... { ... }` (`FN_C_ABI`)
 //   - Indirect `extern "C" fn(...) -> Struct` pointers & struct callback fields
 //   - SysV AMD64 (`R9`) and AAPCS64 (`X7`) 9..16B non-splitting ABI rules
@@ -66,7 +66,7 @@ struct Handler {
 
 extern "C" {
     fn div(numer: i32, denom: i32) -> DivT
-    fn ldiv(numer: i64, denom: i64) -> LDivT
+    fn lldiv(numer: i64, denom: i64) -> LDivT
 }
 
 extern "C" fn echo_tiny1(v: Tiny1, delta: u8) -> Tiny1 {
@@ -127,7 +127,7 @@ extern "C" fn passthrough_js(v: JSValue) -> JSValue {
     combine_js(v, JSValue { u: 10, tag: 2 })
 }
 
-test "libc div (8B) and ldiv (16B) return C structs by value" {
+test "libc div (8B) and lldiv (16B) return C structs by value" {
     let d = div(17, 5)
     assert d.quot == 3
     assert d.rem == 2
@@ -136,16 +136,14 @@ test "libc div (8B) and ldiv (16B) return C structs by value" {
     assert dneg.quot == -5
     assert dneg.rem == -3
 
-    // MSVCRT declares `ldiv` with 32-bit `long` on Windows (LLP64), not i64.
-    if !str.eq(sys.os(), "windows") {
-        let ld = ldiv(1000000000007, 1000)
-        assert ld.quot == 1000000000
-        assert ld.rem == 7
+    // `lldiv` uses 64-bit `long long` on both LP64 (Linux/macOS) and LLP64 (Windows).
+    let ld = lldiv(1000000000007, 1000)
+    assert ld.quot == 1000000000
+    assert ld.rem == 7
 
-        let ld2 = ldiv(-9876543210123, 97)
-        assert ld2.quot == -101820033094
-        assert ld2.rem == -5
-    }
+    let ld2 = lldiv(-9876543210123, 97)
+    assert ld2.quot == -101820033094
+    assert ld2.rem == -5
 }
 
 test "defined extern C fn passes and returns 1B..16B structs including non-splitting boundaries" {
@@ -225,6 +223,9 @@ fn find_c_compiler() -> str {
 }
 
 test "live C shared library round-trip matches host C compiler ABI (O0 and O3)" {
+    // POSIX `.so`/`.dylib` dynamic shared library linking is Unix-only; Windows
+    // uses static COFF `.obj`/`.lib` linking (covered in cross_static_link_tests).
+    if str.eq(sys.os(), "windows") { return }
     let cc = find_c_compiler()
     if str.len(cc) == 0 { return }
 
@@ -387,8 +388,8 @@ JSValue c_invoke_take7(Take7Fn fn, JSValue v, int64_t after) {
     let _ = fs.remove_all(tmp)
 }
 
-fn wrap_ldiv(n: i64, d: i64) -> LDivT {
-    ldiv(n, d)
+fn wrap_lldiv(n: i64, d: i64) -> LDivT {
+    lldiv(n, d)
 }
 
 fn wrap_div(n: i32, d: i32) -> DivT {
@@ -407,7 +408,7 @@ fn clobber_stack(depth: i64) -> i64 {
 }
 
 test "C ABI struct return escapes cleanly from Grace wrappers and survives loops/discards" {
-    let r1 = wrap_ldiv(10000000007, 100)
+    let r1 = wrap_lldiv(10000000007, 100)
     let r2 = wrap_div(123, 10)
     let r3 = wrap_cfunc_ind(my_js_cfunc, 1000, 7)
     // Clobber stack frames deeply to catch any dangling stack allocation.
@@ -418,7 +419,7 @@ test "C ABI struct return escapes cleanly from Grace wrappers and survives loops
     assert r3.u == 1015 && r3.tag == 9
 
     // Discarded 9..16B struct return must preserve pair-ret slot across the call.
-    let _ = ldiv(55, 6)
+    let _ = lldiv(55, 6)
     let h = Handler { call: my_js_cfunc }
     let _ = (h.call)(1, JSValue { u: 2, tag: 3 }, 4, 5)
 
@@ -426,7 +427,7 @@ test "C ABI struct return escapes cleanly from Grace wrappers and survives loops
     var items = Vec[LDivT].new()
     var i: i64 = 1
     while i <= 8 {
-        items.push(wrap_ldiv(i * 100 + i, 10))
+        items.push(wrap_lldiv(i * 100 + i, 10))
         i += 1
     }
     assert clobber_stack(16) > 0

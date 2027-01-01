@@ -2858,8 +2858,178 @@ fn tail_args_fit(m: MirMod, fid: i64, bytes: i64, needs_ymm: bool) -> bool {
     size >= bytes && (!needs_ymm || aligned_ymm)
 }
 
+fn x64_win_int_reg(idx: i64) -> i64 {
+    if idx == 0 { return RCX }
+    if idx == 1 { return RDX }
+    if idx == 2 { return R8 }
+    R9
+}
+
+// Windows x64 indirect `extern "C" fn(...)` call (`MOP_CALL_IND` with `in_sub & 1 != 0`).
+// On Windows x64, function pointers to `extern "C" fn` / `@export` (and foreign C pointers)
+// use the Microsoft x64 ABI (RCX/RDX/R8/R9, 32-byte shadow space, pointer-passed 16B structs,
+// and hidden RCX sret pointer for 9..16B struct returns).
+fn isel_win64_cfn_call_ind(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64) {
+    let dst = m.in_dst[iid]
+    let st = m.in_aux_start[iid]
+    let ln = m.in_aux_len[iid]
+    let has_sret = (m.in_sub[iid] & CALL_SUB_PAIR_RET) != 0
+
+    var c_kind = Vec[i64].with_capacity(ln)
+    var c_av0 = Vec[i64].with_capacity(ln)
+    var c_av1 = Vec[i64].with_capacity(ln)
+    var c_pidx = Vec[i64].with_capacity(ln)
+    var num_pairs: i64 = 0
+    var k: i64 = 0
+    while k < ln {
+        if m.aux_b[st + k] != 0 && k + 1 < ln {
+            c_kind.push(2)
+            c_av0.push(m.aux_a[st + k])
+            c_av1.push(m.aux_a[st + k + 1])
+            c_pidx.push(num_pairs)
+            num_pairs += 1
+            k += 2
+        } else {
+            let av = m.aux_a[st + k]
+            let ty = m.vreg_ty[av]
+            c_kind.push(if x64_ty_is_xmm(ty) { 1 } else { 0 })
+            c_av0.push(av)
+            c_av1.push(-1)
+            c_pidx.push(-1)
+            k += 1
+        }
+    }
+
+    let num_c = c_kind.len()
+    let sret_slots = if has_sret { 1 } else { 0 }
+    let win_n = sret_slots + num_c
+    let out_bytes = align_up(if win_n > 4 { win_n * 8 } else { 32 }, 16)
+    let sret_off = out_bytes
+    let pairs_base = out_bytes + (if has_sret { 16 } else { 0 })
+    let stk_alloc = align_up(pairs_base + num_pairs * 16, 16)
+
+    emit_stack_reserve(mut a, stk_alloc)
+
+    // 1. Copy 16-byte struct pair args into `[rsp + pairs_base + p*16]`
+    var ci: i64 = 0
+    while ci < num_c {
+        if c_kind[ci] == 2 {
+            let boff = pairs_base + c_pidx[ci] * 16
+            let av0 = c_av0[ci]
+            let av1 = c_av1[ci]
+            if ra.vreg_remat_kind[av0] == 1 {
+                mov_ri64(mut a, SCRATCH_GPR, ra.vreg_remat_val[av0])
+                mov_mr(mut a, RSP, boff, SCRATCH_GPR)
+            } else {
+                let r0 = load_gpr(mut a, ra, av0, SCRATCH_GPR)
+                mov_mr(mut a, RSP, boff, r0)
+            }
+            if ra.vreg_remat_kind[av1] == 1 {
+                mov_ri64(mut a, SCRATCH_GPR, ra.vreg_remat_val[av1])
+                mov_mr(mut a, RSP, boff + 8, SCRATCH_GPR)
+            } else {
+                let r1 = load_gpr(mut a, ra, av1, SCRATCH_GPR)
+                mov_mr(mut a, RSP, boff + 8, r1)
+            }
+        }
+        ci += 1
+    }
+
+    // 2. Store Win64 stack arguments (`wi >= 4`)
+    ci = 0
+    while ci < num_c {
+        let wi = sret_slots + ci
+        if wi >= 4 {
+            let ck = c_kind[ci]
+            if ck == 2 {
+                lea_rm(mut a, SCRATCH_GPR, RSP, pairs_base + c_pidx[ci] * 16)
+                mov_mr(mut a, RSP, wi * 8, SCRATCH_GPR)
+            } else if ck == 1 {
+                let ax = load_xmm(mut a, m, ra, c_av0[ci], SCRATCH_XMM0)
+                vmovsd_mx(mut a, RSP, wi * 8, ax)
+            } else if ra.vreg_remat_kind[c_av0[ci]] == 1 {
+                mov_ri64(mut a, SCRATCH_GPR, ra.vreg_remat_val[c_av0[ci]])
+                mov_mr(mut a, RSP, wi * 8, SCRATCH_GPR)
+            } else {
+                let ar = load_gpr(mut a, ra, c_av0[ci], SCRATCH_GPR)
+                mov_mr(mut a, RSP, wi * 8, ar)
+            }
+        }
+        ci += 1
+    }
+
+    // 3. Marshal register args (`wi < 4`, non-pair) and `fp` -> R10 in parallel
+    pc_clear(mut ra.pc)
+    ci = 0
+    while ci < num_c {
+        let wi = sret_slots + ci
+        if wi < 4 {
+            let ck = c_kind[ci]
+            if ck == 0 {
+                let av = c_av0[ci]
+                pc_add(mut ra.pc, PC_GPR, x64_win_int_reg(wi), pc_vreg_kind(m, ra, av), pc_vreg_val(ra, av))
+            } else if ck == 1 {
+                let av = c_av0[ci]
+                pc_add(mut ra.pc, PC_XMM64, wi, pc_vreg_kind(m, ra, av), pc_vreg_val(ra, av))
+            }
+        }
+        ci += 1
+    }
+    let fp = m.in_a[iid]
+    pc_add(mut ra.pc, PC_GPR, R10, pc_vreg_kind(m, ra, fp), pc_vreg_val(ra, fp))
+    x64_emit_parallel_copies_mut(mut a, mut ra.pc)
+
+    // 4. Materialize sret pointer and pair arg pointers into `wi < 4`
+    if has_sret {
+        lea_rm(mut a, RCX, RSP, sret_off)
+    }
+    ci = 0
+    while ci < num_c {
+        let wi = sret_slots + ci
+        if wi < 4 && c_kind[ci] == 2 {
+            lea_rm(mut a, x64_win_int_reg(wi), RSP, pairs_base + c_pidx[ci] * 16)
+        }
+        ci += 1
+    }
+
+    if ra.uses_ymm { vzeroupper(mut a) }
+    call_r(mut a, R10)
+
+    if has_sret {
+        mov_rm(mut a, RAX, RSP, sret_off)
+        mov_rm(mut a, RDX, RSP, sret_off + 8)
+    }
+    add_ri(mut a, RSP, stk_alloc)
+
+    if has_sret && m.in_b[iid] >= 0 {
+        let rslot = m.in_b[iid]
+        let rdef = m.vreg_def[rslot]
+        if rdef >= 0 && m.in_op[rdef] == MOP_ALLOCA && m.in_sub[rdef] <= 16 && ra.alloca_off[rdef] != 0 {
+            let roff = ra.alloca_off[rdef]
+            mov_mr(mut a, RBP, roff, RAX)
+            mov_mr(mut a, RBP, roff + 8, RDX)
+        } else {
+            let sr = load_gpr(mut a, ra, rslot, SCRATCH_GPR)
+            mov_mr(mut a, sr, 0, RAX)
+            mov_mr(mut a, sr, 8, RDX)
+        }
+    }
+
+    if dst >= 0 {
+        if x64_ty_is_xmm(m.in_ty[iid]) {
+            store_xmm(mut a, m, ra, dst, XMM0)
+        } else {
+            store_gpr(mut a, ra, dst, RAX)
+        }
+    }
+}
+
 fn isel_call(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64, is_tail: bool) {
     let op = m.in_op[iid]
+    if a.windows && op == MOP_CALL_IND && !is_tail && (m.in_sub[iid] & 1) != 0 {
+        isel_win64_cfn_call_ind(mut a, m, mut ra, iid)
+        return
+    }
     let dst = m.in_dst[iid]
     let st = m.in_aux_start[iid]
     let ln = m.in_aux_len[iid]

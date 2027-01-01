@@ -270,7 +270,8 @@ test "post-mono generic comptime for, extra derives, SoA, @tag_literal, .rodata 
 // 5. Negative Compile-Time & Runtime Diagnostics for Wave 3
 // ---------------------------------------------------------------------------
 fn must_fail_check(bin: str, tag: str, src: str, expected: str) -> bool with fs.Write {
-    let p = str.concat("/tmp/grace_w3_neg_", str.concat(tag, ".grace"))
+    let p = fs.path_join(sys.temp_dir(), str.concat("grace_w3_neg_", str.concat(str.from_i64(sys.pid()), str.concat("_", str.concat(tag, ".grace")))))
+    defer { let _ = fs.remove(p) }
     fs.write_text(p, src)
     var args = StrVec.new()
     args.push(bin); args.push("check"); args.push(p)
@@ -324,7 +325,8 @@ test "negative diagnostics for Wave 3 (linear Vec, arena escape, mut holes, call
         "use_after_move")
 
     // 9. @budget(max_steps: 5) traps at runtime when loop exceeds 5 iterations!
-    let bp = "/tmp/grace_w3_neg_budget.grace"
+    let bp = fs.path_join(sys.temp_dir(), str.concat("grace_w3_neg_budget_", str.concat(str.from_i64(sys.pid()), ".grace")))
+    defer { let _ = fs.remove(bp) }
     fs.write_text(bp, "@budget(max_steps: 5)\nfn spin() -> i64 {\n    var i: i64 = 0\n    while i < 100 { i += 1 }\n    i\n}\nfn main() { println(spin()) }\n")
     var bargs = StrVec.new()
     bargs.push(bin); bargs.push("run"); bargs.push(bp)

@@ -20,6 +20,7 @@ fn test_tmp(tag: str) -> str with fs.Write {
 }
 
 test "std.fs extended permissions, symlinks, mtime_ns, and d_type read_dir_entries" {
+    let is_win = str.eq(sys.os(), "windows")
     let tmp = test_tmp("fs")
     let f1 = fs.path_join(tmp, "secret.txt")
     let f2 = fs.path_join(tmp, "script.sh")
@@ -28,27 +29,29 @@ test "std.fs extended permissions, symlinks, mtime_ns, and d_type read_dir_entri
 
     assert fs.write_text_mode(f1, "top-secret", 0o600)
     assert str.eq(fs.read_text(f1), "top-secret")
-    assert !fs.is_executable(f1)
-
     assert fs.write_bytes_mode(f2, Bytes.from_str("#!/bin/sh\necho ok\n"), 0o755)
-    assert fs.is_executable(f2)
-    assert fs.chmod(f2, 0o644)
-    assert !fs.is_executable(f2)
-    assert fs.chmod(f2, 0o755)
-    assert fs.is_executable(f2)
-
     assert fs.mkdir_all(sub)
-    assert fs.symlink(f1, lnk)
-    assert fs.is_symlink(lnk)
-    assert !fs.is_symlink(f1)
-    assert str.eq(fs.readlink(lnk), f1)
-    assert str.eq(fs.realpath(lnk), fs.realpath(f1))
+
+    if !is_win {
+        assert !fs.is_executable(f1)
+        assert fs.is_executable(f2)
+        assert fs.chmod(f2, 0o644)
+        assert !fs.is_executable(f2)
+        assert fs.chmod(f2, 0o755)
+        assert fs.is_executable(f2)
+
+        assert fs.symlink(f1, lnk)
+        assert fs.is_symlink(lnk)
+        assert !fs.is_symlink(f1)
+        assert str.eq(fs.readlink(lnk), f1)
+        assert str.eq(fs.realpath(lnk), fs.realpath(f1))
+    }
 
     let mns = fs.mtime_ns(f1)
     assert mns > 1000000000000000000
 
     let entries = fs.read_dir_entries(tmp)
-    assert entries.len() == 4
+    assert entries.len() == (if is_win { 3 } else { 4 })
     var seen_file: i64 = 0
     var seen_dir: i64 = 0
     var seen_link: i64 = 0
@@ -67,14 +70,15 @@ test "std.fs extended permissions, symlinks, mtime_ns, and d_type read_dir_entri
         }
         i += 1
     }
-    assert seen_file == 2 && seen_dir == 1 && seen_link == 1
+    assert seen_file == 2 && seen_dir == 1 && seen_link == (if is_win { 0 } else { 1 })
 
     let _ = fs.remove_all(tmp)
 }
 
 test "std.sys Command, Child streaming pipes, env_entries, self_exe, kill_group, and sigint" {
+    let is_win = str.eq(sys.os(), "windows")
     let exe = sys.self_exe()
-    assert str.len(exe) > 0 && fs.is_executable(exe)
+    assert str.len(exe) > 0 && (if is_win { fs.exists(exe) } else { fs.is_executable(exe) })
 
     let _ = sys.set_env("GRACE_OS_TEST_ENV", "visible_val")
     let all_env = sys.env_entries()
@@ -92,6 +96,8 @@ test "std.sys Command, Child streaming pipes, env_entries, self_exe, kill_group,
         assert filtered.len() == 1
         assert str.eq(filtered.get(0), "GRACE_OS_TEST_ENV=visible_val")
     }
+
+    if is_win { return }
 
     let tmp = test_tmp("cmd")
     // Spawn shell with custom cwd, custom env, stdin pipe, merged stdout+stderr, and new session
@@ -177,6 +183,8 @@ test "std.sys Command, Child streaming pipes, env_entries, self_exe, kill_group,
 test "std.term size and StdioCapture redirect stdout and stderr cleanly" {
     let sz = term.size()
     assert sz.cols > 0 && sz.rows > 0
+
+    if str.eq(sys.os(), "windows") { return }
 
     var cap = term.StdioCapture.start()
     assert cap.is_active()

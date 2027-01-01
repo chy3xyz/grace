@@ -82,45 +82,345 @@ pub fn pkg_read_workspace_members(ws_root: str) -> StrVec with fs.Read {
     out
 }
 
+// Strips `//` line comments outside double-quoted strings and trims whitespace.
+fn pkg_strip_line_comment(line: str) -> str {
+    let n = str.len(line)
+    var in_str = false
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(line, i)
+        if in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { in_str = false }
+        } else {
+            if c == 34 { in_str = true }
+            else if c == 47 && i + 1 < n && str.byte_at(line, i + 1) == 47 {
+                return str.trim(str.slice(line, 0, i))
+            }
+        }
+        i += 1
+    }
+    str.trim(line)
+}
+
+// Net count of `open_ch` minus `close_ch` outside double-quoted strings.
+fn pkg_delim_delta(s: str, open_ch: i64, close_ch: i64) -> i64 {
+    let n = str.len(s)
+    var in_str = false
+    var delta: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { in_str = false }
+        } else {
+            if c == 34 { in_str = true }
+            else if c == open_ch { delta += 1 }
+            else if c == close_ch { delta -= 1 }
+        }
+        i += 1
+    }
+    delta
+}
+
+// Finds the index of the matching `}` for the `{` at `open_pos` (quote-aware), or -1.
+fn pkg_find_matching_brace(s: str, open_pos: i64) -> i64 {
+    let n = str.len(s)
+    var in_str = false
+    var depth: i64 = 0
+    var i = open_pos
+    while i < n {
+        let c = str.byte_at(s, i)
+        if in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { in_str = false }
+        } else {
+            if c == 34 { in_str = true }
+            else if c == 123 { depth += 1 }
+            else if c == 125 {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+// Splits a single-line `deps: { ... }` inner body on top-level commas (outside
+// nested `{...}`, `[...]`, and `"..."`) and pushes each trimmed entry.
+fn pkg_split_top_level_commas(inner: str, mut out: StrVec) {
+    let n = str.len(inner)
+    var in_str = false
+    var bdepth: i64 = 0
+    var kdepth: i64 = 0
+    var st: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(inner, i)
+        if in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { in_str = false }
+        } else {
+            if c == 34 { in_str = true }
+            else if c == 123 { bdepth += 1 }
+            else if c == 125 { bdepth -= 1 }
+            else if c == 91 { kdepth += 1 }
+            else if c == 93 { kdepth -= 1 }
+            else if c == 44 && bdepth == 0 && kdepth == 0 {
+                let seg = str.trim(str.slice(inner, st, i))
+                if str.len(seg) > 0 { out.push(seg) }
+                st = i + 1
+            }
+        }
+        i += 1
+    }
+    let tail = str.trim(str.slice(inner, st, n))
+    if str.len(tail) > 0 { out.push(tail) }
+}
+
+// Shared manifest pre-processor: strips quote-aware `//` comments and expands
+// single-line `deps: { ... }` (including `deps: {}`) into multi-line form so
+// all manifest readers (`deps`, `dep_grants`, `ffi`, `caps`, `grants`, `entry`,
+// `libs`) share identical normalization and block-skipping semantics.
+fn pkg_manifest_lines(raw: str) -> StrVec {
+    var out = StrVec.with_capacity(32)
+    for ln0 in raw.lines() {
+        let tr0 = pkg_strip_line_comment(ln0)
+        if str.len(tr0) == 0 { continue }
+        if str.starts_with(tr0, "deps:") || str.starts_with(tr0, "test_deps:") {
+            let ob = str.find(tr0, "{")
+            if ob >= 0 {
+                let cb = pkg_find_matching_brace(tr0, ob)
+                if cb > ob {
+                    out.push(str.slice(tr0, 0, ob + 1))
+                    let inner = str.trim(str.slice(tr0, ob + 1, cb))
+                    if str.len(inner) > 0 {
+                        pkg_split_top_level_commas(inner, mut out)
+                    }
+                    out.push("}")
+                    continue
+                }
+            }
+        }
+        out.push(tr0)
+    }
+    out
+}
+
+// Returns top-level manifest lines with `deps: { ... }`, `test_deps: { ... }`,
+// and `grants: [ ... ]` blocks cleanly skipped (block-depth aware).
+fn pkg_top_level_lines(raw: str) -> StrVec {
+    let lines = pkg_manifest_lines(raw)
+    var out = StrVec.with_capacity(lines.len())
+    var skip_brace: i64 = 0
+    var skip_brack: i64 = 0
+    var i: i64 = 0
+    while i < lines.len() {
+        let tr = lines.get(i)
+        if skip_brace > 0 {
+            skip_brace += pkg_delim_delta(tr, 123, 125)
+            if skip_brace < 0 { skip_brace = 0 }
+            i += 1
+            continue
+        }
+        if skip_brack > 0 {
+            skip_brack += pkg_delim_delta(tr, 91, 93)
+            if skip_brack < 0 { skip_brack = 0 }
+            i += 1
+            continue
+        }
+        if str.starts_with(tr, "deps:") || str.starts_with(tr, "test_deps:") {
+            let d = pkg_delim_delta(tr, 123, 125)
+            if d > 0 { skip_brace = d }
+            i += 1
+            continue
+        }
+        if str.starts_with(tr, "grants:") {
+            let d = pkg_delim_delta(tr, 91, 93)
+            if d > 0 { skip_brack = d }
+            i += 1
+            continue
+        }
+        out.push(tr)
+        i += 1
+    }
+    out
+}
+
+// Shared extractor for `deps: { "alias": Dep { ... } }` entries (handles single-line
+// `deps: { ... }`, single-line `Dep { ... }`, and multi-line `Dep { ... }` entries).
+fn pkg_read_dep_entries(raw: str, mut out_aliases: StrVec, mut out_bodies: StrVec) {
+    let lines = pkg_manifest_lines(raw)
+    var deps_depth: i64 = 0
+    var skip_brack: i64 = 0
+    var skip_test_deps: i64 = 0
+    var cur_alias = ""
+    var cur_body = StringBuilder.with_capacity(128)
+    var in_entry = false
+    var i: i64 = 0
+    while i < lines.len() {
+        let tr = lines.get(i)
+        if skip_brack > 0 {
+            skip_brack += pkg_delim_delta(tr, 91, 93)
+            if skip_brack < 0 { skip_brack = 0 }
+            i += 1
+            continue
+        }
+        if skip_test_deps > 0 {
+            skip_test_deps += pkg_delim_delta(tr, 123, 125)
+            if skip_test_deps < 0 { skip_test_deps = 0 }
+            i += 1
+            continue
+        }
+        if deps_depth == 0 {
+            if str.starts_with(tr, "grants:") {
+                let d = pkg_delim_delta(tr, 91, 93)
+                if d > 0 { skip_brack = d }
+            } else if str.starts_with(tr, "test_deps:") {
+                let d = pkg_delim_delta(tr, 123, 125)
+                if d > 0 { skip_test_deps = d }
+            } else if str.starts_with(tr, "deps:") && str.find(tr, "{") >= 0 {
+                deps_depth = pkg_delim_delta(tr, 123, 125)
+                if deps_depth < 0 { deps_depth = 0 }
+            }
+            i += 1
+            continue
+        }
+        let d = pkg_delim_delta(tr, 123, 125)
+        if in_entry {
+            cur_body.push_byte(32)
+            cur_body.push_str(tr)
+            deps_depth += d
+            if deps_depth <= 1 {
+                out_aliases.push(cur_alias)
+                out_bodies.push(cur_body.finish())
+                cur_alias = ""
+                cur_body = StringBuilder.with_capacity(128)
+                in_entry = false
+            }
+            if deps_depth < 0 { deps_depth = 0 }
+            i += 1
+            continue
+        }
+        if str.starts_with(tr, "}") {
+            deps_depth += d
+            if deps_depth < 0 { deps_depth = 0 }
+            i += 1
+            continue
+        }
+        if str.starts_with(tr, "\"") {
+            let q2 = str.find_from(tr, "\"", 1)
+            if q2 > 1 {
+                let al = str.slice(tr, 1, q2)
+                let bp = str.find_from(tr, "{", q2)
+                if bp >= 0 {
+                    let body_part = str.slice(tr, bp, str.len(tr))
+                    deps_depth += d
+                    if deps_depth <= 1 {
+                        out_aliases.push(al)
+                        out_bodies.push(body_part)
+                    } else {
+                        cur_alias = al
+                        cur_body = StringBuilder.with_capacity(128)
+                        cur_body.push_str(body_part)
+                        in_entry = true
+                    }
+                    if deps_depth < 0 { deps_depth = 0 }
+                    i += 1
+                    continue
+                }
+            }
+        }
+        deps_depth += d
+        if deps_depth < 0 { deps_depth = 0 }
+        i += 1
+    }
+}
+
+struct FfiGrantSpec {
+    tier: str,
+    libs_csv: str,
+}
+
+fn pkg_parse_ffi_grant_value(rhs_raw: str) -> FfiGrantSpec {
+    let rhs = str.trim(rhs_raw)
+    if str.starts_with(rhs, ".TrustedNative") || str.starts_with(rhs, "FfiGrant.TrustedNative") || str.starts_with(rhs, "TrustedNative") {
+        var flibs = ""
+        let lb = str.find(rhs, "[")
+        let rb = if lb >= 0 { str.find_from(rhs, "]", lb) } else { -1 }
+        if lb >= 0 && rb > lb {
+            let chunk = str.slice(rhs, lb + 1, rb)
+            var pos: i64 = 0
+            while pos < str.len(chunk) {
+                let q1 = str.find_from(chunk, "\"", pos)
+                if q1 < 0 { break }
+                let q2 = str.find_from(chunk, "\"", q1 + 1)
+                if q2 < 0 { break }
+                let lb_nm = str.trim(str.slice(chunk, q1 + 1, q2))
+                if str.len(lb_nm) > 0 {
+                    if str.len(flibs) > 0 { flibs = str.concat(flibs, ",") }
+                    flibs = str.concat(flibs, lb_nm)
+                }
+                pos = q2 + 1
+            }
+        }
+        return FfiGrantSpec { tier: "TrustedNative", libs_csv: flibs }
+    }
+    if str.starts_with(rhs, ".SandboxWasm") || str.starts_with(rhs, "FfiGrant.SandboxWasm") || str.starts_with(rhs, "SandboxWasm") {
+        return FfiGrantSpec { tier: "SandboxWasm", libs_csv: "" }
+    }
+    FfiGrantSpec { tier: "Deny", libs_csv: "" }
+}
+
 /// Reads top-level `ffi: .Deny | .SandboxWasm | .TrustedNative([...])` from `<pkg_root>/package.grace`.
 pub fn pkg_read_ffi_policy(pkg_root: str, mut trusted_libs: StrVec) -> i64 with fs.Read {
     if str.len(pkg_root) == 0 { return FFI_POL_UNSPECIFIED }
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return FFI_POL_UNSPECIFIED }
-    let lines = fs.read_text(mpath).lines()
-    var in_deps = false
-    for ln in lines {
-        var tr = ln.trim()
-        let cpos = str.find(tr, "//")
-        if cpos >= 0 { tr = str.trim(str.slice(tr, 0, cpos)) }
-        if str.len(tr) == 0 { continue }
-        if str.starts_with(tr, "deps:") { in_deps = true; continue }
-        if in_deps {
-            if str.eq(tr, "}") { in_deps = false }
-            continue
-        }
+    let lines = pkg_top_level_lines(fs.read_text(mpath))
+    var i: i64 = 0
+    while i < lines.len() {
+        let tr = lines.get(i)
         if str.starts_with(tr, "ffi:") {
-            if str.contains(tr, "Deny") { return FFI_POL_DENY }
-            if str.contains(tr, "SandboxWasm") { return FFI_POL_SANDBOX_WASM }
-            if str.contains(tr, "TrustedNative") {
-                let lb = str.find(tr, "[")
-                let rb = str.find(tr, "]")
-                if lb >= 0 && rb > lb {
-                    let chunk = str.slice(tr, lb + 1, rb)
-                    var pos: i64 = 0
-                    while pos < str.len(chunk) {
-                        let q1 = str.find_from(chunk, "\"", pos)
-                        if q1 < 0 { break }
-                        let q2 = str.find_from(chunk, "\"", q1 + 1)
-                        if q2 < 0 { break }
-                        let lb_nm = str.slice(chunk, q1 + 1, q2)
+            var rhs = str.trim(str.slice(tr, 4, str.len(tr)))
+            if (str.starts_with(rhs, ".TrustedNative") || str.starts_with(rhs, "FfiGrant.TrustedNative") || str.starts_with(rhs, "TrustedNative")) &&
+               str.find(rhs, "[") >= 0 && str.find(rhs, "]") < 0
+            {
+                var sb = StringBuilder.with_capacity(128)
+                sb.push_str(rhs)
+                var j = i + 1
+                while j < lines.len() {
+                    let nxt = lines.get(j)
+                    sb.push_byte(32)
+                    sb.push_str(nxt)
+                    if str.find(nxt, "]") >= 0 { break }
+                    j += 1
+                }
+                rhs = sb.finish()
+            }
+            if str.starts_with(rhs, ".Deny") || str.starts_with(rhs, "FfiGrant.Deny") || str.starts_with(rhs, "Deny") {
+                return FFI_POL_DENY
+            }
+            if str.starts_with(rhs, ".SandboxWasm") || str.starts_with(rhs, "FfiGrant.SandboxWasm") || str.starts_with(rhs, "SandboxWasm") {
+                return FFI_POL_SANDBOX_WASM
+            }
+            if str.starts_with(rhs, ".TrustedNative") || str.starts_with(rhs, "FfiGrant.TrustedNative") || str.starts_with(rhs, "TrustedNative") {
+                let spec = pkg_parse_ffi_grant_value(rhs)
+                if str.len(spec.libs_csv) > 0 {
+                    let parts = str.split(spec.libs_csv, ",")
+                    var k: i64 = 0
+                    while k < parts.len() {
+                        let lb_nm = str.trim(parts.get(k))
                         if str.len(lb_nm) > 0 { trusted_libs.push(lb_nm) }
-                        pos = q2 + 1
+                        k += 1
                     }
                 }
                 return FFI_POL_TRUSTED_NATIVE
             }
         }
+        i += 1
     }
     FFI_POL_UNSPECIFIED
 }
@@ -134,23 +434,13 @@ pub fn pkg_read_dep_grants(
     if str.len(pkg_root) == 0 { return }
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return }
-    let lines = fs.read_text(mpath).lines()
-    var in_deps = false
-    for ln in lines {
-        let tr = ln.trim()
-        if str.starts_with(tr, "//") || str.len(tr) == 0 { continue }
-        if !in_deps {
-            if str.starts_with(tr, "deps:") && str.find(tr, "{") >= 0 { in_deps = true }
-            continue
-        }
-        if str.starts_with(tr, "}") { in_deps = false; continue }
-        if !str.starts_with(tr, "\"") { continue }
-        let q2 = str.find_from(tr, "\"", 1)
-        if q2 <= 1 { continue }
-        let al = str.slice(tr, 1, q2)
-        let bp = str.find_from(tr, "{", q2)
-        if bp < 0 { continue }
-        let body = str.slice(tr, bp, str.len(tr))
+    var ent_aliases = StrVec.with_capacity(8)
+    var ent_bodies = StrVec.with_capacity(8)
+    pkg_read_dep_entries(fs.read_text(mpath), mut ent_aliases, mut ent_bodies)
+    var ei: i64 = 0
+    while ei < ent_aliases.len() {
+        let al = ent_aliases.get(ei)
+        let body = ent_bodies.get(ei)
         // `*` means `Dep.caps` was not declared (backward compatible: no
         // dep-specific capability restriction); any explicit `caps: [...]`
         // (including `[]`) produces a comma list enforced by the checker.
@@ -177,41 +467,22 @@ pub fn pkg_read_dep_grants(
         var flibs = ""
         let fp = str.find(body, "ffi:")
         if fp >= 0 {
-            let rest = str.slice(body, fp + 4, str.len(body))
-            if str.contains(rest, "TrustedNative") {
-                fstr = "TrustedNative"
-                let lb = str.find(rest, "[")
-                let rb = str.find(rest, "]")
-                if lb >= 0 && rb > lb {
-                    let chunk = str.slice(rest, lb + 1, rb)
-                    var pos: i64 = 0
-                    while pos < str.len(chunk) {
-                        let q1 = str.find_from(chunk, "\"", pos)
-                        if q1 < 0 { break }
-                        let q2 = str.find_from(chunk, "\"", q1 + 1)
-                        if q2 < 0 { break }
-                        let lb_nm = str.trim(str.slice(chunk, q1 + 1, q2))
-                        if str.len(lb_nm) > 0 {
-                            if str.len(flibs) > 0 { flibs = str.concat(flibs, ",") }
-                            flibs = str.concat(flibs, lb_nm)
-                        }
-                        pos = q2 + 1
-                    }
-                }
-            }
-            else if str.contains(rest, "SandboxWasm") { fstr = "SandboxWasm" }
-            else if str.contains(rest, "Deny") { fstr = "Deny" }
+            let spec = pkg_parse_ffi_grant_value(str.slice(body, fp + 4, str.len(body)))
+            fstr = spec.tier
+            flibs = spec.libs_csv
         }
         aliases.push(al)
         caps_csv.push(cstr)
         ffi_tiers.push(fstr)
         ffi_libs_csv.push(flibs)
+        ei += 1
     }
 }
 
 /// Reads structured top-level `grants: [Grant { via: ["a", "b"], caps: [...], ffi: ... }]`.
-/// `via_csv` holds dot-joined dependency paths, `caps_csv` normalized comma-separated
-/// capabilities, `ffi_tiers` the grant tier, and `ffi_libs_csv` TrustedNative libraries.
+/// `via_csv` holds slash-joined dependency paths (`"a/b"`), `caps_csv` normalized
+/// comma-separated capabilities, `ffi_tiers` the grant tier, and `ffi_libs_csv`
+/// TrustedNative libraries.
 pub fn pkg_read_grants(
     pkg_root: str, mut via_csv: StrVec, mut caps_csv: StrVec,
     mut ffi_tiers: StrVec, mut ffi_libs_csv: StrVec,
@@ -219,31 +490,67 @@ pub fn pkg_read_grants(
     if str.len(pkg_root) == 0 { return }
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return }
-    let text = fs.read_text(mpath)
-    let n = str.len(text)
-    var gpos = str.find(text, "grants:")
-    if gpos < 0 { return }
-    // Ensure we matched a top-level `grants:` line, not a comment.
-    var ls: i64 = -1
-    var q: i64 = gpos
-    while q > 0 {
-        q -= 1
-        if str.byte_at(text, q) == 10 { ls = q; break }
+    let lines = pkg_manifest_lines(fs.read_text(mpath))
+    var skip_brace: i64 = 0
+    var in_grants = false
+    var bdepth: i64 = 0
+    var gbuf = StringBuilder.with_capacity(256)
+    var li: i64 = 0
+    while li < lines.len() {
+        let tr = lines.get(li)
+        if skip_brace > 0 {
+            skip_brace += pkg_delim_delta(tr, 123, 125)
+            if skip_brace < 0 { skip_brace = 0 }
+            li += 1
+            continue
+        }
+        if !in_grants {
+            if str.starts_with(tr, "deps:") || str.starts_with(tr, "test_deps:") {
+                let d = pkg_delim_delta(tr, 123, 125)
+                if d > 0 { skip_brace = d }
+                li += 1
+                continue
+            }
+            if str.starts_with(tr, "grants:") {
+                let lb = str.find(tr, "[")
+                if lb >= 0 {
+                    let rest = str.slice(tr, lb, str.len(tr))
+                    gbuf.push_str(rest)
+                    gbuf.push_byte(10)
+                    bdepth = pkg_delim_delta(rest, 91, 93)
+                    if bdepth > 0 { in_grants = true }
+                    else { break }
+                }
+            }
+        } else {
+            gbuf.push_str(tr)
+            gbuf.push_byte(10)
+            bdepth += pkg_delim_delta(tr, 91, 93)
+            if bdepth <= 0 { break }
+        }
+        li += 1
     }
-    let line_start = if ls >= 0 { ls + 1 } else { 0 }
-    if str.starts_with(str.trim(str.slice(text, line_start, gpos)), "//") { return }
-    let lb = str.find_from(text, "[", gpos)
+    let text = gbuf.finish()
+    let n = str.len(text)
+    if n == 0 { return }
+    let lb = str.find(text, "[")
     if lb < 0 { return }
-    // Find the `]` that closes `grants: [`, skipping nested `[...]` in Grant fields.
-    var bdepth: i64 = 1
     var gend: i64 = n
-    var k: i64 = lb + 1
+    var bd: i64 = 0
+    var in_s = false
+    var k: i64 = lb
     while k < n {
         let bc = str.byte_at(text, k)
-        if bc == 91 { bdepth += 1 }
-        else if bc == 93 {
-            bdepth -= 1
-            if bdepth == 0 { gend = k; break }
+        if in_s {
+            if bc == 92 && k + 1 < n { k += 2; continue }
+            if bc == 34 { in_s = false }
+        } else {
+            if bc == 34 { in_s = true }
+            else if bc == 91 { bd += 1 }
+            else if bc == 93 {
+                bd -= 1
+                if bd == 0 { gend = k; break }
+            }
         }
         k += 1
     }
@@ -253,19 +560,8 @@ pub fn pkg_read_grants(
         if gp < 0 || gp >= gend { break }
         let obl = str.find_from(text, "{", gp)
         if obl < 0 || obl > gend { i = gend + 1; continue }
-        var depth: i64 = 0
-        var j: i64 = obl
-        var cbr: i64 = -1
-        while j < gend {
-            let ch = str.byte_at(text, j)
-            if ch == 123 { depth += 1 }
-            else if ch == 125 {
-                depth -= 1
-                if depth == 0 { cbr = j; break }
-            }
-            j += 1
-        }
-        if cbr < 0 { i = gend + 1; continue }
+        let cbr = pkg_find_matching_brace(text, obl)
+        if cbr < 0 || cbr > gend { i = gend + 1; continue }
         let body = str.slice(text, obl + 1, cbr)
 
         var via = ""
@@ -283,7 +579,7 @@ pub fn pkg_read_grants(
                     if q2 < 0 { break }
                     let seg = str.trim(str.slice(vc, q1 + 1, q2))
                     if str.len(seg) > 0 {
-                        if str.len(via) > 0 { via = str.concat(via, ".") }
+                        if str.len(via) > 0 { via = str.concat(via, "/") }
                         via = str.concat(via, seg)
                     }
                     q = q2 + 1
@@ -298,14 +594,14 @@ pub fn pkg_read_grants(
             let crb = if clb >= 0 { str.find_from(body, "]", clb) } else { -1 }
             if clb >= 0 && crb > clb {
                 let parts = str.split(str.slice(body, clb + 1, crb), ",")
-                var k: i64 = 0
-                while k < parts.len() {
-                    let tok = pkg_normalize_cap(parts.get(k))
+                var ck: i64 = 0
+                while ck < parts.len() {
+                    let tok = pkg_normalize_cap(parts.get(ck))
                     if str.len(tok) > 0 {
                         if str.len(cstr) > 0 { cstr = str.concat(cstr, ",") }
                         cstr = str.concat(cstr, tok)
                     }
-                    k += 1
+                    ck += 1
                 }
             }
         }
@@ -314,30 +610,9 @@ pub fn pkg_read_grants(
         var flibs = ""
         let fp = str.find(body, "ffi:")
         if fp >= 0 {
-            let rest = str.slice(body, fp + 4, str.len(body))
-            if str.contains(rest, "TrustedNative") {
-                fstr = "TrustedNative"
-                let flb = str.find(rest, "[")
-                let frb = str.find(rest, "]")
-                if flb >= 0 && frb > flb {
-                    let fchunk = str.slice(rest, flb + 1, frb)
-                    var pos: i64 = 0
-                    while pos < str.len(fchunk) {
-                        let q1 = str.find_from(fchunk, "\"", pos)
-                        if q1 < 0 { break }
-                        let q2 = str.find_from(fchunk, "\"", q1 + 1)
-                        if q2 < 0 { break }
-                        let lb_nm = str.trim(str.slice(fchunk, q1 + 1, q2))
-                        if str.len(lb_nm) > 0 {
-                            if str.len(flibs) > 0 { flibs = str.concat(flibs, ",") }
-                            flibs = str.concat(flibs, lb_nm)
-                        }
-                        pos = q2 + 1
-                    }
-                }
-            }
-            else if str.contains(rest, "SandboxWasm") { fstr = "SandboxWasm" }
-            else if str.contains(rest, "Deny") { fstr = "Deny" }
+            let spec = pkg_parse_ffi_grant_value(str.slice(body, fp + 4, str.len(body)))
+            fstr = spec.tier
+            flibs = spec.libs_csv
         }
 
         if str.len(via) > 0 {
@@ -397,16 +672,12 @@ fn pkg_sanitize_alias(raw: str) -> str {
 pub fn pkg_read_entry(pkg_root: str) -> str with fs.Read {
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return "" }
-    let lines = fs.read_text(mpath).lines()
-    var in_deps = false
-    for ln in lines {
-        let tr = ln.trim()
-        if str.starts_with(tr, "deps:") { in_deps = true }
-        else if in_deps && str.eq(tr, "}") { in_deps = false }
-        else if !in_deps {
-            let e = pkg_extract_quoted_field(tr, "entry")
-            if str.len(e) > 0 { return e }
-        }
+    let lines = pkg_top_level_lines(fs.read_text(mpath))
+    var i: i64 = 0
+    while i < lines.len() {
+        let e = pkg_extract_quoted_field(lines.get(i), "entry")
+        if str.len(e) > 0 { return e }
+        i += 1
     }
     ""
 }
@@ -417,16 +688,11 @@ pub fn pkg_read_libs(pkg_root: str) -> StrVec with fs.Read {
     if str.len(pkg_root) == 0 { return out }
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return out }
-    let lines = fs.read_text(mpath).lines()
-    var in_deps = false
+    let lines = pkg_top_level_lines(fs.read_text(mpath))
     var in_libs = false
-    for ln in lines {
-        let tr = ln.trim()
-        if str.starts_with(tr, "deps:") { in_deps = true; continue }
-        if in_deps {
-            if str.eq(tr, "}") { in_deps = false }
-            continue
-        }
+    var i: i64 = 0
+    while i < lines.len() {
+        let tr = lines.get(i)
         var scan = ""
         if !in_libs && str.starts_with(tr, "libs:") {
             let lb = str.find(tr, "[")
@@ -453,6 +719,7 @@ pub fn pkg_read_libs(pkg_root: str) -> StrVec with fs.Read {
             }
             if rb >= 0 { in_libs = false }
         }
+        i += 1
     }
     out
 }
@@ -491,20 +758,12 @@ pub fn pkg_read_caps(pkg_root: str, mut out_caps: StrVec, mut out_test_caps: Str
     if str.len(pkg_root) == 0 { return false }
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return false }
-    let lines = fs.read_text(mpath).lines()
+    let lines = pkg_top_level_lines(fs.read_text(mpath))
     var has_caps = false
-    var in_deps = false
     var mode: i64 = 0 // 0=none, 1=caps, 2=test_caps
-    for ln in lines {
-        var tr = ln.trim()
-        let cpos = str.find(tr, "//")
-        if cpos >= 0 { tr = str.trim(str.slice(tr, 0, cpos)) }
-        if str.len(tr) == 0 { continue }
-        if str.starts_with(tr, "deps:") { in_deps = true; continue }
-        if in_deps {
-            if str.eq(tr, "}") { in_deps = false }
-            continue
-        }
+    var li: i64 = 0
+    while li < lines.len() {
+        let tr = lines.get(li)
         var scan = ""
         if mode == 0 && str.starts_with(tr, "caps:") {
             let lb = str.find(tr, "[")
@@ -531,6 +790,7 @@ pub fn pkg_read_caps(pkg_root: str, mut out_caps: StrVec, mut out_test_caps: Str
             }
             if rb >= 0 { mode = 0 }
         }
+        li += 1
     }
     has_caps
 }
@@ -563,52 +823,20 @@ pub fn pkg_read_deps(
 ) with fs.Read {
     let mpath = fs.path_join(pkg_root, "package.grace")
     if !fs.is_file(mpath) { return }
-    // Normalize a single-line `deps: { "a": Dep { ... } }` into multi-line
-    // form so the same line scanner handles both compact and expanded manifests.
-    var norm = StringBuilder.with_capacity(512)
-    for ln0 in fs.read_text(mpath).lines() {
-        let tr0 = ln0.trim()
-        let ob = str.find(tr0, "{")
-        if str.starts_with(tr0, "deps:") && ob >= 0 && str.ends_with(tr0, "}") {
-            norm.push_str(str.slice(tr0, 0, ob + 1))
-            norm.push_byte(10)
-            norm.push_str(str.trim(str.slice(tr0, ob + 1, str.len(tr0) - 1)))
-            norm.push_byte(10)
-            norm.push_str("}")
-        } else {
-            norm.push_str(ln0)
-        }
-        norm.push_byte(10)
-    }
-    let lines = norm.finish().lines()
-    var in_deps = false
-    for ln in lines {
-        let tr = ln.trim()
-        if str.starts_with(tr, "//") || str.len(tr) == 0 { continue }
-        if !in_deps {
-            if str.starts_with(tr, "deps:") && str.find(tr, "{") >= 0 {
-                in_deps = true
-            }
-            continue
-        }
-        if str.starts_with(tr, "}") {
-            in_deps = false
-            continue
-        }
-        // Match `"alias": Dep { ... }`
-        if !str.starts_with(tr, "\"") { continue }
-        let q2 = str.find_from(tr, "\"", 1)
-        if q2 <= 1 { continue }
-        let alias = str.slice(tr, 1, q2)
-        let body_pos = str.find_from(tr, "{", q2)
-        if body_pos < 0 { continue }
-        let body = str.slice(tr, body_pos, str.len(tr))
+    var ent_aliases = StrVec.with_capacity(8)
+    var ent_bodies = StrVec.with_capacity(8)
+    pkg_read_dep_entries(fs.read_text(mpath), mut ent_aliases, mut ent_bodies)
+    var ei: i64 = 0
+    while ei < ent_aliases.len() {
+        let alias = ent_aliases.get(ei)
+        let body = ent_bodies.get(ei)
 
         if str.find(body, ".Std") >= 0 {
             aliases.push(alias)
             kinds.push("std")
             specs.push("")
             refs.push("")
+            ei += 1
             continue
         }
         let pval = pkg_extract_quoted_field(body, "path")
@@ -617,6 +845,7 @@ pub fn pkg_read_deps(
             kinds.push("path")
             specs.push(pval)
             refs.push("")
+            ei += 1
             continue
         }
         let gh = pkg_extract_quoted_field(body, "github")
@@ -633,6 +862,7 @@ pub fn pkg_read_deps(
             specs.push(gurl)
             refs.push(gref)
         }
+        ei += 1
     }
 }
 
@@ -684,11 +914,17 @@ fn pkg_dep_dir_ro(pkg_root: str, alias: str, kind: str, spec: str, gref: str, lo
     ""
 }
 
-// Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`.
-// Returns full `.grace` path if resolved, else `""`.
-pub fn pkg_resolve_module_path(use_path: str, from_dir: str) -> str with fs.Read {
+pub struct PkgModRes {
+    pub path: str,
+    pub dep_alias: str,
+    pub pkg_root: str,
+}
+
+// Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`,
+// recording whether it resolved via a declared `deps:` alias (non-empty `dep_alias`).
+pub fn pkg_resolve_module_ex(use_path: str, from_dir: str) -> PkgModRes with fs.Read {
     let pkg_root = pkg_find_root(from_dir)
-    if str.len(pkg_root) == 0 { return "" }
+    if str.len(pkg_root) == 0 { return PkgModRes { path: "", dep_alias: "", pkg_root: "" } }
 
     let dot = str.find(use_path, ".")
     var head: str = use_path
@@ -710,35 +946,37 @@ pub fn pkg_resolve_module_path(use_path: str, from_dir: str) -> str with fs.Read
     while i < aliases.len() {
         if str.eq(aliases.get(i), head) {
             let kind = kinds.get(i)
-            if str.eq(kind, "std") { return "" }
+            if str.eq(kind, "std") { return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root } }
             let dep_dir = pkg_dep_dir_ro(pkg_root, head, kind, specs.get(i), refs.get(i), locked)
-            if str.len(dep_dir) == 0 || !fs.is_dir(dep_dir) { return "" }
+            if str.len(dep_dir) == 0 || !fs.is_dir(dep_dir) {
+                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root }
+            }
             if str.len(tail) == 0 {
                 let dep_entry = pkg_read_entry(dep_dir)
                 if str.len(dep_entry) > 0 {
                     let p0 = fs.path_join(dep_dir, dep_entry)
-                    if fs.is_file(p0) { return p0 }
+                    if fs.is_file(p0) { return PkgModRes { path: p0, dep_alias: head, pkg_root: pkg_root } }
                 }
                 let p1 = fs.path_join(dep_dir, "src/lib.grace")
-                if fs.is_file(p1) { return p1 }
+                if fs.is_file(p1) { return PkgModRes { path: p1, dep_alias: head, pkg_root: pkg_root } }
                 let p2 = fs.path_join(dep_dir, "lib.grace")
-                if fs.is_file(p2) { return p2 }
+                if fs.is_file(p2) { return PkgModRes { path: p2, dep_alias: head, pkg_root: pkg_root } }
                 let p3 = fs.path_join(dep_dir, str.concat("src/", str.concat(head, ".grace")))
-                if fs.is_file(p3) { return p3 }
+                if fs.is_file(p3) { return PkgModRes { path: p3, dep_alias: head, pkg_root: pkg_root } }
                 let p4 = fs.path_join(dep_dir, str.concat(head, ".grace"))
-                if fs.is_file(p4) { return p4 }
-                return ""
+                if fs.is_file(p4) { return PkgModRes { path: p4, dep_alias: head, pkg_root: pkg_root } }
+                return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root }
             }
             let rel_sl = str.replace_all(tail, ".", "/")
             let c1 = fs.path_join(dep_dir, str.concat("src/", str.concat(rel_sl, ".grace")))
-            if fs.is_file(c1) { return c1 }
+            if fs.is_file(c1) { return PkgModRes { path: c1, dep_alias: head, pkg_root: pkg_root } }
             let c2 = fs.path_join(dep_dir, str.concat("src/", fs.path_join(rel_sl, "mod.grace")))
-            if fs.is_file(c2) { return c2 }
+            if fs.is_file(c2) { return PkgModRes { path: c2, dep_alias: head, pkg_root: pkg_root } }
             let c3 = fs.path_join(dep_dir, str.concat(rel_sl, ".grace"))
-            if fs.is_file(c3) { return c3 }
+            if fs.is_file(c3) { return PkgModRes { path: c3, dep_alias: head, pkg_root: pkg_root } }
             let c4 = fs.path_join(dep_dir, fs.path_join(rel_sl, "mod.grace"))
-            if fs.is_file(c4) { return c4 }
-            return ""
+            if fs.is_file(c4) { return PkgModRes { path: c4, dep_alias: head, pkg_root: pkg_root } }
+            return PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root }
         }
         i += 1
     }
@@ -746,14 +984,20 @@ pub fn pkg_resolve_module_path(use_path: str, from_dir: str) -> str with fs.Read
     // 2. Fallback: project-root-relative modules (`<pkg_root>/src/<mod>.grace` or `<pkg_root>/<mod>.grace`)
     let rel = str.replace_all(use_path, ".", "/")
     let s1 = fs.path_join(pkg_root, str.concat("src/", str.concat(rel, ".grace")))
-    if fs.is_file(s1) { return s1 }
+    if fs.is_file(s1) { return PkgModRes { path: s1, dep_alias: "", pkg_root: pkg_root } }
     let s2 = fs.path_join(pkg_root, str.concat("src/", fs.path_join(rel, "mod.grace")))
-    if fs.is_file(s2) { return s2 }
+    if fs.is_file(s2) { return PkgModRes { path: s2, dep_alias: "", pkg_root: pkg_root } }
     let s3 = fs.path_join(pkg_root, str.concat(rel, ".grace"))
-    if fs.is_file(s3) { return s3 }
+    if fs.is_file(s3) { return PkgModRes { path: s3, dep_alias: "", pkg_root: pkg_root } }
     let s4 = fs.path_join(pkg_root, fs.path_join(rel, "mod.grace"))
-    if fs.is_file(s4) { return s4 }
-    ""
+    if fs.is_file(s4) { return PkgModRes { path: s4, dep_alias: "", pkg_root: pkg_root } }
+    PkgModRes { path: "", dep_alias: "", pkg_root: pkg_root }
+}
+
+// Resolves `use <pkg>` or `use <pkg>.<submod>` using the nearest `package.grace` from `from_dir`.
+// Returns full `.grace` path if resolved, else `""`.
+pub fn pkg_resolve_module_path(use_path: str, from_dir: str) -> str with fs.Read {
+    pkg_resolve_module_ex(use_path, from_dir).path
 }
 
 // ---------------------------------------------------------------------------
@@ -1365,9 +1609,15 @@ pub fn cmd_pkg_why(dep_alias: str) -> i64 with fs.Read {
     var i: i64 = 0
     while i < al.len() {
         if str.eq(al.get(i), dep_alias) {
+            let cap_s = caps.get(i)
+            let ffi_s = ffis.get(i)
+            let ffi_fmt = if str.eq(ffi_s, "TrustedNative") {
+                str.concat("TrustedNative([", str.concat(flibs.get(i), "])"))
+            } else { ffi_s }
             println(str.concat(dep_alias, str.concat(" <- direct dependency of ", pkg_root)))
-            println(str.concat("  caps: [", str.concat(caps.get(i), "]")))
-            println(str.concat("  ffi:  ", ffis.get(i)))
+            if str.eq(cap_s, "*") { println("  caps: (unconstrained)") }
+            else { println(str.concat("  caps: [", str.concat(cap_s, "]"))) }
+            println(str.concat("  ffi:  ", ffi_fmt))
             return 0
         }
         i += 1

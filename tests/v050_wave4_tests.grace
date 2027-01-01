@@ -119,7 +119,7 @@ test "wave4: std.ffi NonNullPtr, NonNullMut, CStr, and linear must PinnedBuf" {
     assert restored[0] == 71
 
     // Negative check: dropping PinnedBuf without `.unpin()` fails at compile time!
-    let dir = "/tmp/grace_w4_ffi_neg"
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_ffi_neg_", str.from_i64(sys.pid())))
     let _ = fs.mkdir_all(dir)
     let bad_src = fs.path_join(dir, "leak_pin.grace")
     let _ = fs.write_text(bad_src,
@@ -225,23 +225,32 @@ test "wave4: std.wasm_sandbox SFI execution, memory isolation, and safe traps" {
 }
 
 test "wave4: attenuated non-escalatable capability handlers (env/proc/net)" {
-    let dir = "/tmp/grace_w4_caps"
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_caps_", str.from_i64(sys.pid())))
     let _ = fs.mkdir_all(dir)
     defer { let _ = fs.remove_all(dir) }
 
     // 1. Allowed env key + allowed proc binary succeed!
     let p_ok = fs.path_join(dir, "cap_ok.grace")
+    let proc_snippet = if str.eq(sys.os(), "windows") {
+        "    with proc.allow_bins([\"cmd.exe\"]) {\n" +
+        "        var av = StrVec.new(); av.push(\"cmd.exe\"); av.push(\"/c\"); av.push(\"exit\"); av.push(\"0\")\n" +
+        "        let rc = sys.exec_argv(av)\n" +
+        "        assert rc == 0\n" +
+        "    }\n"
+    } else {
+        "    with proc.allow_bins([\"/bin/true\", \"true\"]) {\n" +
+        "        var av = StrVec.new(); av.push(\"true\")\n" +
+        "        let rc = sys.exec_argv(av)\n" +
+        "        assert rc == 0\n" +
+        "    }\n"
+    }
     let _ = fs.write_text(p_ok,
         "use std.sys\nuse std.str\nfn main() with Env + Process {\n" +
         "    with env.allow_keys([\"PATH\"]) {\n" +
         "        let p = sys.env(\"PATH\")\n" +
         "        assert str.len(p) > 0\n" +
         "    }\n" +
-        "    with proc.allow_bins([\"/bin/true\", \"true\"]) {\n" +
-        "        var av = StrVec.new(); av.push(\"true\")\n" +
-        "        let rc = sys.exec_argv(av)\n" +
-        "        assert rc == 0\n" +
-        "    }\n" +
+        proc_snippet +
         "    println(\"CAPS_OK\")\n}\n")
     let r_ok = run_grace2("run", p_ok)
     assert r_ok.exit_code == 0
@@ -296,7 +305,7 @@ test "wave4: attenuated non-escalatable capability handlers (env/proc/net)" {
 }
 
 test "wave4: two-tier FFI policy, workspaces, and grace audit" {
-    let dir = "/tmp/grace_w4_ffi_pol"
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_ffi_pol_", str.from_i64(sys.pid())))
     let p_deny = fs.path_join(dir, "pkg_deny")
     let p_wasm = fs.path_join(dir, "pkg_wasm")
     let _ = fs.mkdir_all(fs.path_join(p_deny, "src"))
@@ -338,7 +347,7 @@ test "wave4: two-tier FFI policy, workspaces, and grace audit" {
 }
 
 test "wave4: Wasm Component Model (--emit component) with embedded WIT" {
-    let dir = "/tmp/grace_w4_comp"
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_comp_", str.from_i64(sys.pid())))
     let _ = fs.mkdir_all(dir)
     defer { let _ = fs.remove_all(dir) }
     let src = fs.path_join(dir, "greeter.grace")
@@ -448,7 +457,7 @@ test "wave4: definition-level incremental BLAKE3 signature firewall & reaching-t
 }
 
 test "wave4: CLI tooling (new --workspace, test -k/--seed, lint --fix, bench, profile)" {
-    let dir = "/tmp/grace_w4_cli"
+    let dir = fs.path_join(sys.temp_dir(), str.concat("grace_w4_cli_", str.from_i64(sys.pid())))
     let _ = fs.mkdir_all(dir)
     defer { let _ = fs.remove_all(dir) }
 

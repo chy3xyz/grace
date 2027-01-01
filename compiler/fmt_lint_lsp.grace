@@ -6,6 +6,7 @@ use std.fs
 use std.sys
 use std.json
 use std.json.{JsonDoc}
+use std.collections.{Dict}
 use compiler.ast.*
 use compiler.parser.*
 use compiler.derive.{expand_derives_and_comptime, expand_comptime_for_post_mono}
@@ -14,7 +15,28 @@ use compiler.effects_lower.*
 use compiler.checker.*
 use compiler.build_pipe.*
 use compiler.native.*
-use compiler.pkg.{pkg_find_root, pkg_find_workspace_root, pkg_read_caps, pkg_read_ffi_policy, pkg_read_dep_grants}
+use compiler.pkg.{pkg_find_root, pkg_find_workspace_root, pkg_read_caps, pkg_read_ffi_policy, pkg_read_dep_grants, pkg_read_grants}
+
+fn fl_apply_pkg_policy(path: str) with fs.Read {
+    let pkg_root = pkg_find_root(path)
+    var caps = StrVec.new()
+    var tcaps = StrVec.new()
+    chk_set_pkg_caps(pkg_read_caps(pkg_root, mut caps, mut tcaps), caps, tcaps)
+    var flibs = StrVec.new()
+    chk_set_pkg_ffi_policy(pkg_read_ffi_policy(pkg_root, mut flibs), flibs)
+    var dal = StrVec.new()
+    var dcaps = StrVec.new()
+    var dffis = StrVec.new()
+    var dflibs = StrVec.new()
+    pkg_read_dep_grants(pkg_root, mut dal, mut dcaps, mut dffis, mut dflibs)
+    chk_set_pkg_dep_grants(dal, dcaps, dffis, dflibs)
+    var gvias = StrVec.new()
+    var gcaps = StrVec.new()
+    var gffis = StrVec.new()
+    var gflibs = StrVec.new()
+    pkg_read_grants(pkg_root, mut gvias, mut gcaps, mut gffis, mut gflibs)
+    chk_set_pkg_grants(gvias, gcaps, gffis, gflibs)
+}
 
 // ---------------------------------------------------------------------------
 // `grace fmt` — Canonical 4-Space Grace Source Formatter
@@ -104,6 +126,7 @@ pub fn cmd_lint(path: str, fix: bool) -> i64 with fs.Read + fs.Write {
     let _ = mono_module(mod_node)
     expand_comptime_for_post_mono(mod_node)
     effects_lower_module(mod_node)
+    fl_apply_pkg_policy(path)
     let errs = check_module(mod_node)
 
     var warns: i64 = 0
@@ -179,7 +202,16 @@ pub fn cmd_audit(path: str, strict_ffi: bool) -> i64 with fs.Read {
         let fpol = pkg_read_ffi_policy(pkg_root, mut tlibs)
         if fpol == FFI_POL_DENY { println("  [MANIFEST] ffi: .Deny") }
         else if fpol == FFI_POL_SANDBOX_WASM { println("  [MANIFEST] ffi: .SandboxWasm") }
-        else if fpol == FFI_POL_TRUSTED_NATIVE { println("  [MANIFEST] ffi: .TrustedNative") }
+        else if fpol == FFI_POL_TRUSTED_NATIVE {
+            var lsb = StringBuilder.with_capacity(64)
+            var li: i64 = 0
+            while li < tlibs.len() {
+                if li > 0 { lsb.push_str(", ") }
+                lsb.push_str(tlibs.get(li))
+                li += 1
+            }
+            println(str.concat("  [MANIFEST] ffi: .TrustedNative([", str.concat(lsb.finish(), "])")))
+        }
         var dal = StrVec.new()
         var dcaps = StrVec.new()
         var dffis = StrVec.new()
@@ -187,8 +219,28 @@ pub fn cmd_audit(path: str, strict_ffi: bool) -> i64 with fs.Read {
         pkg_read_dep_grants(pkg_root, mut dal, mut dcaps, mut dffis, mut dflibs)
         var di: i64 = 0
         while di < dal.len() {
-            println(str.concat("  [DEP] ", str.concat(dal.get(di), str.concat(" caps=[", str.concat(dcaps.get(di), str.concat("] ffi=", dffis.get(di)))))))
+            let cap_s = dcaps.get(di)
+            let cap_fmt = if str.eq(cap_s, "*") { "(unconstrained)" } else { str.concat("[", str.concat(cap_s, "]")) }
+            let ffi_s = dffis.get(di)
+            let ffi_fmt = if str.eq(ffi_s, "TrustedNative") {
+                str.concat("TrustedNative([", str.concat(dflibs.get(di), "])"))
+            } else { ffi_s }
+            println(str.concat("  [DEP] ", str.concat(dal.get(di), str.concat(" caps=", str.concat(cap_fmt, str.concat(" ffi=", ffi_fmt))))))
             di += 1
+        }
+        var gvias = StrVec.new()
+        var gcaps = StrVec.new()
+        var gffis = StrVec.new()
+        var gflibs = StrVec.new()
+        pkg_read_grants(pkg_root, mut gvias, mut gcaps, mut gffis, mut gflibs)
+        var gi: i64 = 0
+        while gi < gvias.len() {
+            let gf = gffis.get(gi)
+            let gf_fmt = if str.eq(gf, "TrustedNative") {
+                str.concat("TrustedNative([", str.concat(gflibs.get(gi), "])"))
+            } else { gf }
+            println(str.concat("  [GRANT] via=", str.concat(gvias.get(gi), str.concat(" caps=[", str.concat(gcaps.get(gi), str.concat("] ffi=", gf_fmt))))))
+            gi += 1
         }
     }
     let n = ast_clen(mod_node)
@@ -332,24 +384,104 @@ fn lsp_json_escape(s: str) -> str {
     sb.finish()
 }
 
-static mut g_lsp_uri: str = ""
-static mut g_lsp_text: str = ""
+static mut g_lsp_docs_init: i64 = 0
+static mut g_lsp_docs: Dict = 0
+
+fn lsp_docs_ensure() {
+    if g_lsp_docs_init == 0 {
+        g_lsp_docs = Dict.with_capacity(16)
+        g_lsp_docs_init = 1
+    }
+}
+
+fn lsp_doc_set(uri: str, text: str) {
+    lsp_docs_ensure()
+    g_lsp_docs.set(uri, text)
+}
+
+fn lsp_doc_remove(uri: str) {
+    lsp_docs_ensure()
+    let _ = g_lsp_docs.remove(uri)
+}
+
+fn lsp_doc_get(uri: str) -> (bool, str) with fs.Read {
+    lsp_docs_ensure()
+    if g_lsp_docs.contains(uri) {
+        return (true, g_lsp_docs.get(uri))
+    }
+    let path = lsp_uri_to_path(uri)
+    if str.len(path) > 0 && fs.is_file(path) {
+        return (true, fs.read_text(path))
+    }
+    (false, "")
+}
+
+fn lsp_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}
+
+fn lsp_percent_decode(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c == 37 && i + 2 < n {
+            let h1 = lsp_hex_val(str.byte_at(s, i + 1))
+            let h2 = lsp_hex_val(str.byte_at(s, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                sb.push_byte((h1 << 4) | h2)
+                i += 3
+                continue
+            }
+        }
+        sb.push_byte(c)
+        i += 1
+    }
+    sb.finish()
+}
 
 fn lsp_uri_to_path(uri: str) -> str {
     if str.starts_with(uri, "file://") {
-        var p = str.slice(uri, 7, str.len(uri))
+        var p = lsp_percent_decode(str.slice(uri, 7, str.len(uri)))
+        p = str.replace_all(p, "\\", "/")
         if str.starts_with(p, "/") && str.len(p) >= 3 && str.byte_at(p, 2) == 58 {
             p = str.slice(p, 1, str.len(p)) // file:///C:/...
         }
-        return str.concat(p, "")
+        return p
     }
-    str.concat(uri, "")
+    str.replace_all(uri, "\\", "/")
 }
 
 fn lsp_path_to_uri(path: str) -> str {
     if str.starts_with(path, "file://") { return str.concat(path, "") }
-    if str.starts_with(path, "/") { return str.concat("file://", path) }
-    str.concat("file:///", path)
+    let norm = str.replace_all(str.replace_all(path, "\\", "/"), " ", "%20")
+    if str.starts_with(norm, "/") { return str.concat("file://", norm) }
+    str.concat("file:///", norm)
+}
+
+fn lsp_unescape_json_str(raw: str) -> str {
+    let n = str.len(raw)
+    var sb = StringBuilder.with_capacity(n)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(raw, i)
+        if c == 92 && i + 1 < n {
+            let nx = str.byte_at(raw, i + 1)
+            if nx == 110 { sb.push_byte(10); i += 2; continue }      // \n
+            if nx == 114 { sb.push_byte(13); i += 2; continue }      // \r
+            if nx == 116 { sb.push_byte(9); i += 2; continue }       // \t
+            if nx == 34 { sb.push_byte(34); i += 2; continue }       // \"
+            if nx == 92 { sb.push_byte(92); i += 2; continue }       // \\
+            if nx == 47 { sb.push_byte(47); i += 2; continue }       // \/
+        }
+        sb.push_byte(c)
+        i += 1
+    }
+    sb.finish()
 }
 
 fn lsp_is_ident_char(c: i64) -> bool {
@@ -388,29 +520,118 @@ fn lsp_word_at(src: str, line_no: i64, col: i64) -> str {
     str.slice(src, st, en)
 }
 
-/// Strips leading visibility/extern modifiers and returns the declaration keyword.
-fn lsp_decl_kw(raw_line: str) -> str {
-    var s = str.trim(raw_line)
-    if str.starts_with(s, "//") { return "" }
+fn lsp_skip_ws(s: str, start: i64) -> i64 {
+    let n = str.len(s)
+    var p = start
+    while p < n && (str.byte_at(s, p) == 32 || str.byte_at(s, p) == 9) { p += 1 }
+    p
+}
+
+fn lsp_starts_word(s: str, pos: i64, word: str) -> bool {
+    let wl = str.len(word)
+    let n = str.len(s)
+    if pos + wl > n { return false }
+    if !str.eq(str.slice(s, pos, pos + wl), word) { return false }
+    if pos + wl == n { return true }
+    !lsp_is_ident_char(str.byte_at(s, pos + wl))
+}
+
+struct LspDecl {
+    kw: str,
+    name: str,
+    col: i64,
+}
+
+/// Parses a declaration header on an untrimmed line, preserving the exact 0-based
+/// column of the declared identifier. Handles `pub`, `pub(...)`, `copy`/`must`/
+/// `value`/`packed`, `extern "C" fn ...`, `extern (trusted: native) "lib" { fn ... }`,
+/// and `static mut NAME`.
+fn lsp_parse_decl_line(raw_line: str) -> LspDecl {
+    let n = str.len(raw_line)
+    var p = lsp_skip_ws(raw_line, 0)
+    if p >= n { return LspDecl { kw: "", name: "", col: 0 } }
+    if p + 1 < n && str.byte_at(raw_line, p) == 47 &&
+       (str.byte_at(raw_line, p + 1) == 47 || str.byte_at(raw_line, p + 1) == 42)
+    {
+        return LspDecl { kw: "", name: "", col: 0 }
+    }
     var changed = true
-    while changed {
+    while changed && p < n {
         changed = false
-        if str.starts_with(s, "pub ") { s = str.trim(str.slice(s, 4, str.len(s))); changed = true }
-        else if str.starts_with(s, "pub(") {
-            let cp = str.find(s, ")")
-            if cp > 0 { s = str.trim(str.slice(s, cp + 1, str.len(s))); changed = true }
-        } else if str.starts_with(s, "extern ") {
-            let ob = str.find(s, "{")
-            if ob > 0 { s = str.trim(str.slice(s, ob + 1, str.len(s))); changed = true }
+        if lsp_starts_word(raw_line, p, "pub") {
+            p += 3
+            if p < n && str.byte_at(raw_line, p) == 40 {
+                let cp = str.find_from(raw_line, ")", p)
+                if cp < 0 { return LspDecl { kw: "", name: "", col: 0 } }
+                p = cp + 1
+            }
+            p = lsp_skip_ws(raw_line, p)
+            changed = true
+        } else if lsp_starts_word(raw_line, p, "copy") {
+            p = lsp_skip_ws(raw_line, p + 4); changed = true
+        } else if lsp_starts_word(raw_line, p, "must") {
+            p = lsp_skip_ws(raw_line, p + 4); changed = true
+        } else if lsp_starts_word(raw_line, p, "value") {
+            p = lsp_skip_ws(raw_line, p + 5); changed = true
+        } else if lsp_starts_word(raw_line, p, "packed") {
+            p = lsp_skip_ws(raw_line, p + 6); changed = true
+        } else if lsp_starts_word(raw_line, p, "extern") {
+            p = lsp_skip_ws(raw_line, p + 6)
+            if p < n && str.byte_at(raw_line, p) == 40 {
+                let cp = str.find_from(raw_line, ")", p)
+                if cp < 0 { return LspDecl { kw: "", name: "", col: 0 } }
+                p = lsp_skip_ws(raw_line, cp + 1)
+            }
+            if p < n && str.byte_at(raw_line, p) == 91 {
+                let cb = str.find_from(raw_line, "]", p)
+                if cb < 0 { return LspDecl { kw: "", name: "", col: 0 } }
+                p = lsp_skip_ws(raw_line, cb + 1)
+            }
+            if p < n && str.byte_at(raw_line, p) == 34 {
+                var q = p + 1
+                while q < n {
+                    let qc = str.byte_at(raw_line, q)
+                    if qc == 92 { q += 2; continue }
+                    if qc == 34 { q += 1; break }
+                    q += 1
+                }
+                p = lsp_skip_ws(raw_line, q)
+            }
+            // Single-line `extern "C" { fn foo(...) }` block only: do NOT skip `{`
+            // if a declaration keyword like `fn` already appears before `{`.
+            if p < n && str.byte_at(raw_line, p) == 123 {
+                p = lsp_skip_ws(raw_line, p + 1)
+            }
+            changed = true
         }
     }
-    let kws = ["fn ", "struct ", "enum ", "trait ", "const ", "static ", "impl "]
+    let kws = ["fn", "struct", "enum", "trait", "const", "static", "impl", "type", "effect"]
+    var kw = ""
     var i: i64 = 0
     while i < kws.len() {
-        if str.starts_with(s, kws.get(i)) { return str.trim(kws.get(i)) }
+        let cand = kws.get(i)
+        if lsp_starts_word(raw_line, p, cand) {
+            let after = p + str.len(cand)
+            if after < n && (str.byte_at(raw_line, after) == 32 || str.byte_at(raw_line, after) == 9) {
+                kw = cand
+                p = lsp_skip_ws(raw_line, after)
+                break
+            }
+        }
         i += 1
     }
-    ""
+    if str.len(kw) == 0 { return LspDecl { kw: "", name: "", col: 0 } }
+    if str.eq(kw, "static") && lsp_starts_word(raw_line, p, "mut") {
+        let after_mut = p + 3
+        if after_mut < n && (str.byte_at(raw_line, after_mut) == 32 || str.byte_at(raw_line, after_mut) == 9) {
+            p = lsp_skip_ws(raw_line, after_mut)
+        }
+    }
+    let col = p
+    var en = p
+    while en < n && lsp_is_ident_char(str.byte_at(raw_line, en)) { en += 1 }
+    if en <= col { return LspDecl { kw: "", name: "", col: 0 } }
+    LspDecl { kw: kw, name: str.slice(raw_line, col, en), col: col }
 }
 
 fn lsp_sym_kind(kw: str) -> i64 {
@@ -419,18 +640,103 @@ fn lsp_sym_kind(kw: str) -> i64 {
     if str.eq(kw, "enum") { return 10 }
     if str.eq(kw, "trait") { return 11 }
     if str.eq(kw, "impl") { return 5 }
-    21
+    if str.eq(kw, "type") { return 26 }
+    if str.eq(kw, "effect") { return 11 }
+    if str.eq(kw, "const") { return 14 }
+    13
 }
 
-fn lsp_ident_after(raw_line: str, kw: str) -> str {
-    let s = str.trim(raw_line)
-    let pos = str.find(s, kw)
-    if pos < 0 { return "" }
-    var p = pos + str.len(kw)
-    while p < str.len(s) && (s.byte_at(p) == 32 || s.byte_at(p) == 9) { p += 1 }
-    var en = p
-    while en < str.len(s) && lsp_is_ident_char(s.byte_at(en)) { en += 1 }
-    str.slice(s, p, en)
+struct LspScanState {
+    brace_depth: i64,
+    comment_depth: i64,
+    in_str: bool,
+    in_triple_str: bool,
+    in_extern_block: bool,
+}
+
+fn lsp_scan_state_new() -> LspScanState {
+    LspScanState {
+        brace_depth: 0,
+        comment_depth: 0,
+        in_str: false,
+        in_triple_str: false,
+        in_extern_block: false,
+    }
+}
+
+fn lsp_line_opens_extern_block(raw_line: str) -> bool {
+    var p = lsp_skip_ws(raw_line, 0)
+    if lsp_starts_word(raw_line, p, "pub") {
+        p += 3
+        if p < str.len(raw_line) && str.byte_at(raw_line, p) == 40 {
+            let cp = str.find_from(raw_line, ")", p)
+            if cp >= 0 { p = cp + 1 }
+        }
+        p = lsp_skip_ws(raw_line, p)
+    }
+    if !lsp_starts_word(raw_line, p, "extern") { return false }
+    // `extern "C" fn ... {` is a function body, not an extern declaration block.
+    let d = lsp_parse_decl_line(raw_line)
+    str.len(d.kw) == 0
+}
+
+fn lsp_scan_advance_line(mut st: LspScanState, ln: str) {
+    let n = str.len(ln)
+    let may_extern = st.brace_depth == 0 && st.comment_depth == 0 && !st.in_str && !st.in_triple_str && lsp_line_opens_extern_block(ln)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(ln, i)
+        if st.comment_depth > 0 {
+            if c == 47 && i + 1 < n && str.byte_at(ln, i + 1) == 42 {
+                st.comment_depth += 1; i += 2; continue
+            }
+            if c == 42 && i + 1 < n && str.byte_at(ln, i + 1) == 47 {
+                st.comment_depth -= 1; i += 2; continue
+            }
+            i += 1
+            continue
+        }
+        if st.in_triple_str {
+            if c == 34 && i + 2 < n && str.byte_at(ln, i + 1) == 34 && str.byte_at(ln, i + 2) == 34 {
+                st.in_triple_str = false; i += 3; continue
+            }
+            i += 1
+            continue
+        }
+        if st.in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { st.in_str = false }
+            i += 1
+            continue
+        }
+        if c == 47 && i + 1 < n {
+            let nx = str.byte_at(ln, i + 1)
+            if nx == 47 { break }
+            if nx == 42 { st.comment_depth += 1; i += 2; continue }
+        }
+        if c == 34 {
+            if i + 2 < n && str.byte_at(ln, i + 1) == 34 && str.byte_at(ln, i + 2) == 34 {
+                st.in_triple_str = true; i += 3; continue
+            }
+            st.in_str = true; i += 1; continue
+        }
+        if c == 39 {
+            // Skip character literal ('a' or '\n') so '{' / '}' don't shift brace_depth.
+            if i + 1 < n && str.byte_at(ln, i + 1) == 92 {
+                if i + 3 < n && str.byte_at(ln, i + 3) == 39 { i += 4; continue }
+            } else if i + 2 < n && str.byte_at(ln, i + 2) == 39 {
+                i += 3; continue
+            }
+        }
+        if c == 123 {
+            if st.brace_depth == 0 && may_extern { st.in_extern_block = true }
+            st.brace_depth += 1
+        } else if c == 125 {
+            if st.brace_depth > 0 { st.brace_depth -= 1 }
+            if st.brace_depth == 0 { st.in_extern_block = false }
+        }
+        i += 1
+    }
 }
 
 struct LspHit {
@@ -442,31 +748,46 @@ struct LspHit {
 
 fn lsp_find_decl_in(src: str, uri: str, name: str) -> LspHit {
     var hit = LspHit { uri: "", line: -1, col: 0, text: "" }
+    var st = lsp_scan_state_new()
     var line: i64 = 0
     for ln in src.lines() {
-        let kw = lsp_decl_kw(ln)
-        if str.len(kw) > 0 && str.eq(lsp_ident_after(ln, kw), name) {
-            let tr = str.trim(ln)
-            let rel = str.find(tr, name)
-            hit = LspHit { uri: str.concat(uri, ""), line: line, col: if rel >= 0 { rel } else { 0 }, text: tr }
-            return hit
+        let can_decl = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
+                       (st.brace_depth == 0 || (st.in_extern_block && st.brace_depth == 1))
+        if can_decl {
+            let d = lsp_parse_decl_line(ln)
+            if str.len(d.kw) > 0 && str.eq(d.name, name) {
+                hit = LspHit { uri: str.concat(uri, ""), line: line, col: d.col, text: str.trim(ln) }
+                return hit
+            }
         }
+        lsp_scan_advance_line(mut st, ln)
         line += 1
     }
     hit
 }
 
+fn lsp_should_skip_path(f: str) -> bool {
+    let nf = str.replace_all(f, "\\", "/")
+    str.contains(nf, "/build/") || str.starts_with(nf, "build/") ||
+    str.contains(nf, "/.git/") || str.starts_with(nf, ".git/") ||
+    str.contains(nf, "/.grace_deps/") || str.starts_with(nf, ".grace_deps/")
+}
+
 fn lsp_find_decl(uri: str, src: str, name: str) -> LspHit with fs.Read {
     let local = lsp_find_decl_in(src, uri, name)
     if local.line >= 0 { return local }
-    let root = pkg_find_root(lsp_uri_to_path(uri))
+    let self_path = lsp_uri_to_path(uri)
+    let root = pkg_find_root(self_path)
     if str.len(root) == 0 { return local }
     var files = fs.walk_dir(root)
     var i: i64 = 0
-    let max_files = if files.len() < 400 { files.len() } else { 400 }
-    while i < max_files {
+    var scanned: i64 = 0
+    while i < files.len() && scanned < 400 {
         let f = files.get(i)
-        if str.ends_with(f, ".grace") && !str.eq(lsp_uri_to_path(uri), f) {
+        if str.ends_with(f, ".grace") && !lsp_should_skip_path(f) &&
+           !str.eq(self_path, str.replace_all(f, "\\", "/"))
+        {
+            scanned += 1
             let text = fs.read_text(f)
             let hit = lsp_find_decl_in(text, lsp_path_to_uri(f), name)
             if hit.line >= 0 { return hit }
@@ -476,24 +797,28 @@ fn lsp_find_decl(uri: str, src: str, name: str) -> LspHit with fs.Read {
     local
 }
 
-fn lsp_document_symbols(id: i64, uri: str, src: str) {
+fn lsp_document_symbols(id: i64, uri: str) with fs.Read {
+    let doc_res = lsp_doc_get(uri)
+    let src = if doc_res.0 { doc_res.1 } else { "" }
     var sb = StringBuilder.with_capacity(512)
     sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     sb.push_i64(id)
     sb.push_str(",\"result\":[")
+    var st = lsp_scan_state_new()
     var line: i64 = 0
     var count: i64 = 0
     for ln in src.lines() {
-        let kw = lsp_decl_kw(ln)
-        if str.len(kw) > 0 {
-            let name = lsp_ident_after(ln, kw)
-            if str.len(name) > 0 {
+        let can_decl = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
+                       (st.brace_depth == 0 || (st.in_extern_block && st.brace_depth == 1))
+        if can_decl {
+            let d = lsp_parse_decl_line(ln)
+            if str.len(d.kw) > 0 && str.len(d.name) > 0 {
                 if count > 0 { sb.push_byte(44) }
                 let endc = str.len(ln)
                 sb.push_str("{\"name\":\"")
-                sb.push_str(lsp_json_escape(name))
+                sb.push_str(lsp_json_escape(d.name))
                 sb.push_str("\",\"kind\":")
-                sb.push_i64(lsp_sym_kind(kw))
+                sb.push_i64(lsp_sym_kind(d.kw))
                 sb.push_str(",\"range\":{\"start\":{\"line\":")
                 sb.push_i64(line)
                 sb.push_str(",\"character\":0},\"end\":{\"line\":")
@@ -502,14 +827,17 @@ fn lsp_document_symbols(id: i64, uri: str, src: str) {
                 sb.push_i64(endc)
                 sb.push_str("}},\"selectionRange\":{\"start\":{\"line\":")
                 sb.push_i64(line)
-                sb.push_str(",\"character\":0},\"end\":{\"line\":")
+                sb.push_str(",\"character\":")
+                sb.push_i64(d.col)
+                sb.push_str("},\"end\":{\"line\":")
                 sb.push_i64(line)
                 sb.push_str(",\"character\":")
-                sb.push_i64(endc)
+                sb.push_i64(d.col + str.len(d.name))
                 sb.push_str("}}}")
                 count += 1
             }
         }
+        lsp_scan_advance_line(mut st, ln)
         line += 1
     }
     sb.push_str("]}")
@@ -517,19 +845,32 @@ fn lsp_document_symbols(id: i64, uri: str, src: str) {
 }
 
 fn lsp_formatting(id: i64, uri: str) with fs.Read {
-    let path = lsp_uri_to_path(uri)
+    let doc_res = lsp_doc_get(uri)
     var result = "null"
-    if fs.is_file(path) {
-        let src = fs.read_text(path)
+    if doc_res.0 {
+        let src = doc_res.1
         let formatted = format_grace_source(src)
-        let lines = formatted.lines()
-        let last_line = if lines.len() > 0 { lines.len() - 1 } else { 0 }
-        let last_ch = if lines.len() > 0 { str.len(lines.get(last_line)) } else { 0 }
+        // Compute replacement range end from the ORIGINAL buffer so shorter
+        // formatted outputs replace the entire document without duplicating tail lines.
+        var end_line: i64 = 0
+        var end_col: i64 = 0
+        var p: i64 = 0
+        let slen = str.len(src)
+        while p < slen {
+            let ch = str.byte_at(src, p)
+            if ch == 10 {
+                end_line += 1
+                end_col = 0
+            } else if ch != 13 {
+                end_col += 1
+            }
+            p += 1
+        }
         var sb = StringBuilder.with_capacity(str.len(formatted) + 128)
         sb.push_str("[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":")
-        sb.push_i64(last_line)
+        sb.push_i64(end_line)
         sb.push_str(",\"character\":")
-        sb.push_i64(last_ch)
+        sb.push_i64(end_col)
         sb.push_str("}},\"newText\":\"")
         sb.push_str(lsp_json_escape(formatted))
         sb.push_str("\"}]")
@@ -550,7 +891,7 @@ fn lsp_symbol_result(method: str, id: i64, uri: str, src: str, line: i64, col: i
         var null_resp = StringBuilder.with_capacity(64)
         null_resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
         null_resp.push_i64(id)
-        null_resp.push_str(",\"result\":null")
+        null_resp.push_str(",\"result\":null}")
         lsp_send(null_resp.finish())
         return
     }
@@ -583,11 +924,13 @@ fn lsp_symbol_result(method: str, id: i64, uri: str, src: str, line: i64, col: i
 }
 
 fn lsp_publish_diags(uri: str, src: str) with fs.Read {
-    let m = parse_program(uri, src)
+    let path = lsp_uri_to_path(uri)
+    let m = parse_program(path, src)
     expand_derives_and_comptime(m)
     let _ = mono_module(m)
     expand_comptime_for_post_mono(m)
     effects_lower_module(m)
+    fl_apply_pkg_policy(path)
     let _ = check_module(m)
     var sb = StringBuilder.with_capacity(256)
     sb.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
@@ -681,21 +1024,22 @@ pub fn cmd_lsp() -> i64 with fs.Read {
                         t_en += 1
                     }
                     let raw_src = str.slice(body, t_st, t_en)
-                    let unesc = str.replace_all(str.replace_all(raw_src, "\\n", "\n"), "\\\"", "\"")
-                    g_lsp_uri = uri
-                    g_lsp_text = unesc
+                    let unesc = lsp_unescape_json_str(raw_src)
+                    lsp_doc_set(uri, unesc)
                     lsp_publish_diags(uri, unesc)
                 }
             }
+        } else if str.eq(method, "textDocument/didClose") {
+            let uri = doc.get_path("params.textDocument.uri")
+            if str.len(uri) > 0 { lsp_doc_remove(uri) }
         } else if str.eq(method, "textDocument/documentSymbol") {
-            lsp_document_symbols(doc.get_i64("id"), doc.get_path("params.textDocument.uri"), g_lsp_text)
+            lsp_document_symbols(doc.get_i64("id"), doc.get_path("params.textDocument.uri"))
         } else if str.eq(method, "textDocument/formatting") {
             lsp_formatting(doc.get_i64("id"), doc.get_path("params.textDocument.uri"))
         } else if str.eq(method, "textDocument/definition") || str.eq(method, "textDocument/hover") {
             let uri = doc.get_path("params.textDocument.uri")
-            let src = if str.len(g_lsp_uri) > 0 && str.eq(uri, g_lsp_uri) { g_lsp_text }
-                      else if fs.is_file(lsp_uri_to_path(uri)) { fs.read_text(lsp_uri_to_path(uri)) }
-                      else { g_lsp_text }
+            let doc_res = lsp_doc_get(uri)
+            let src = if doc_res.0 { doc_res.1 } else { "" }
             lsp_symbol_result(method, doc.get_i64("id"), uri, src,
                 doc.get_path_i64("params.position.line"),
                 doc.get_path_i64("params.position.character"))
