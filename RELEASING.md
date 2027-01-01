@@ -124,13 +124,18 @@ done
 # Generate SHA256SUMS.txt, SPDX 2.3 SBOM, and PROVENANCE.json attestation.
 # Signing is explicit: pass --sign-cmd (and --require-signature for release gating).
 # SHA256SUMS.txt.sig is a detached signature over SHA256SUMS.txt (all archive digests).
+# Template variables: {file} = target, {sig} = signature path, {digest} = SHA-256 of {file}.
+# --verify-cmd performs an immediate cryptographic self-check of every signature produced.
 python3 tools/release_attest.py generate --dist "${DIST_DIR}" --version "${TAG}" \
   --require-signature \
-  --sign-cmd "gpg --detach-sign --armor --batch --yes --local-user ${SIGNING_KEY_ID} --output {file}.sig {file}"
+  --sign-cmd "gpg --detach-sign --armor --batch --yes --local-user ${SIGNING_KEY_ID} --output {sig} {file}" \
+  --verify-cmd "gpg --verify {sig} {file}"
 cat "${DIST_DIR}/SHA256SUMS.txt"
 python3 tools/release_attest.py verify --dist "${DIST_DIR}" --require-signature \
   --verify-cmd "gpg --verify {sig} {file}"
 ```
+
+If platform code signing or notarization is enabled, it **must complete before this step** so that the attested digests cover the final signed artifacts (see below).
 
 Verify the native host binary prints the expected version:
 
@@ -161,7 +166,94 @@ Verify the published release and assets:
 gh release view "${TAG}"
 ```
 
-If no signing key is configured, omit `--sign-cmd` and `--require-signature`; `PROVENANCE.json` then records `"signature": null` and the release is explicitly unsigned. Never claim a signature that was not produced. `SHA256SUMS.txt.sig` cryptographically covers `SHA256SUMS.txt` (all release archive digests); `PROVENANCE.json` and `sbom.spdx.json` are cross-checked for consistency against `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` by `release_attest.py verify` (they are not separately signed). Consumers can verify any release with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "gpg --verify {sig} {file}"`.
+If no signing key is configured, omit `--sign-cmd` and `--require-signature`; `PROVENANCE.json` then records `"signature": null` and the release is explicitly unsigned. This is a deliberate decision, never a silent fallback: `--require-signature` fails closed when `--sign-cmd`, the signature file, or `--verify-cmd` is missing, or when the signature is tampered/stale. Never claim a signature that was not produced. `SHA256SUMS.txt.sig` cryptographically covers `SHA256SUMS.txt` (all release archive digests); `PROVENANCE.json` and `sbom.spdx.json` are cross-checked for consistency against `SHA256SUMS.txt` and the signature record by `release_attest.py verify` (they are not separately signed). Consumers can verify any release with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "gpg --verify {sig} {file}"`.
+
+## Explicit Code Signing & Notarization (Opt-In)
+
+Platform code signing and notarization are **not enabled by default**: they require maintainer-controlled keys/certificates and external services (Apple notary, RFC 3161 timestamp, Sigstore), which would add hidden cost and failure modes in violation of "Zero Silent Cost, Zero Silent Danger". Enable them only with an explicit release decision, and run them **before** `release_attest.py generate` so that final signed bytes are what `SHA256SUMS.txt` hashes. If any post-attestation step modifies an artifact, rebuild the archive and re-run `generate` + `verify`.
+
+### Key custody and CI injection
+
+- **Maintainer keys only:** GPG private key (`SIGNING_KEY_ID`), Apple Developer ID certificate + App Store Connect credentials, Windows Authenticode PFX/HSM, and Sigstore OIDC identity live only on maintainer machines or in protected CI secrets. Never commit keys, certificates, `.p12`/`.pfx`, or passphrases, and never embed passphrases in `--sign-cmd` templates (command lines can appear in process lists and CI logs).
+- **CI secret injection:** configure secrets only on a protected tag-release workflow (e.g. `refs/tags/v*`) with required reviewers and an environment scoped to the release repo; never expose them to pull requests or forks. Typical secret names: `GPG_PRIVATE_KEY` + `GPG_PASSPHRASE`, `MACOS_CERT_P12` + `MACOS_CERT_PASSWORD` + `MACOS_NOTARY_KEY_ID` + `MACOS_NOTARY_ISSUER_ID` + `MACOS_NOTARY_PRIVATE_KEY`, `WINDOWS_PFX` + `WINDOWS_PFX_PASSWORD`. Import them into a temporary keychain / cert store / GPG agent at job start and remove them afterwards. **Do not add `|| true` or fall back to an unsigned build** when a secret is missing: the job must fail closed.
+- **Attestation gate:** keep `--require-signature` plus `--verify-cmd` on `generate` and `verify`. `verify --require-signature` refuses to pass without `--verify-cmd`, so a recorded-but-unverified signature is never reported as verified.
+
+### macOS: `codesign` + `notarytool`
+
+Requires a Developer ID Application certificate in the maintainer's Keychain (or imported from `MACOS_CERT_P12` on a macOS runner). Sign each macOS binary **before** packaging:
+
+```sh
+IDENTITY="Developer ID Application: <Name> (<TEAM_ID>)"
+for target in x86_64-apple-darwin aarch64-apple-darwin; do
+  bin="${STAGE_DIR}/${target}/grace"
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$bin"
+  codesign --verify --strict --verbose=2 "$bin"
+  spctl --assess --type execute --verbose=2 "$bin"
+done
+```
+
+Notarization requires network access to Apple and App Store Connect credentials (`xcrun notarytool store-credentials`, or `--apple-id`/`--team-id`/`--app-password` from CI secrets). `notarytool` accepts `.zip`/`.dmg`/`.pkg`, **not** `.tar.gz`; use a temporary ZIP of the signed binary and require `status: Accepted`:
+
+```sh
+xcrun notarytool store-credentials "grace-notary" \
+  --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_SPECIFIC_PASSWORD"
+TMP_ZIP="$(mktemp -d)/grace-notarize.zip"
+(cd "${STAGE_DIR}/x86_64-apple-darwin" && ditto -c -k --keepParent grace "$TMP_ZIP")
+xcrun notarytool submit "$TMP_ZIP" --keychain-profile "grace-notary" --wait
+xcrun notarytool history --keychain-profile "grace-notary"
+# On Invalid: xcrun notarytool log <submission-id> --keychain-profile "grace-notary"
+# Repeat the submit for aarch64-apple-darwin; require status: Accepted for both.
+```
+
+Standalone CLI binaries cannot be stapled; Gatekeeper checks the online notarization ticket. Package the notarized binary into the final `.tar.gz` (or ship the notarized `.zip`) and only then run `release_attest.py generate`. Verification on a downloaded copy: `codesign --verify --strict --verbose=2 ./grace` and `spctl --assess --type execute --verbose=2 ./grace`.
+
+### Windows: `signtool` (Authenticode)
+
+Requires a code-signing certificate + private key in the Windows certificate store or HSM (import `WINDOWS_PFX` into a temporary store in CI). Sign both `grace.exe` binaries before zipping, with RFC 3161 timestamping:
+
+```powershell
+$StageDir = $env:STAGE_DIR
+signtool sign /a /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "$StageDir\x86_64-pc-windows-gnu\grace.exe"
+signtool verify /pa /v "$StageDir\x86_64-pc-windows-gnu\grace.exe"
+Get-AuthenticodeSignature "$StageDir\x86_64-pc-windows-gnu\grace.exe" | Format-List Status,StatusMessage,SignerCertificate
+```
+
+Repeat for `aarch64-pc-windows-gnu`. `signtool` returns `0` on success, `1` on failure, and `2` on completion with warnings: treat `2` as a release failure unless a maintainer explicitly reviews the warning. Then zip and attest.
+
+### Linux: GPG detached signature and optional Sigstore
+
+Linux has no OS code-signing mandate. The maintainer's GPG key signs `SHA256SUMS.txt` through `release_attest.py generate` (see step 5); the public key should be published out-of-band (keyserver / project site) so consumers can verify it. Alternatively (or additionally), use Sigstore keyless signing from OIDC in a protected release workflow:
+
+```sh
+cosign sign-blob --yes --bundle "${DIST_DIR}/SHA256SUMS.txt.cosign.bundle" "${DIST_DIR}/SHA256SUMS.txt"
+cosign verify-blob --bundle "${DIST_DIR}/SHA256SUMS.txt.cosign.bundle" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github.com/egoist/grace/\.github/workflows/release\.yml@refs/tags/v[0-9].*$' \
+  "${DIST_DIR}/SHA256SUMS.txt"
+```
+
+Pin the exact OIDC identity; never loosen identity matching to make verification pass. Do not confuse Sigstore verification of `SHA256SUMS.txt` with Apple/Windows platform code signing.
+
+### Optional per-archive detached signatures (batch coverage)
+
+To sign every release archive individually in addition to `SHA256SUMS.txt`, use `--sign-targets all` (requires `{sig}` in `--sign-cmd`; signatures go to `signatures/` so they cannot pollute the artifact set):
+
+```sh
+python3 tools/release_attest.py generate --dist "${DIST_DIR}" --version "${TAG}" \
+  --require-signature --sign-targets all \
+  --sign-cmd "gpg --detach-sign --armor --batch --yes --local-user ${SIGNING_KEY_ID} --output {sig} {file}" \
+  --verify-cmd "gpg --verify {sig} {file}"
+python3 tools/release_attest.py verify --dist "${DIST_DIR}" --require-signature \
+  --verify-cmd "gpg --verify {sig} {file}"
+# gh release create/upload does not recurse into directories; publish the .sig files explicitly:
+gh release create "${TAG}" "${DIST_DIR}"/*.tar.gz "${DIST_DIR}"/*.zip \
+  "${DIST_DIR}"/SHA256SUMS.txt "${DIST_DIR}"/SHA256SUMS.txt.sig \
+  "${DIST_DIR}"/sbom.spdx.json "${DIST_DIR}"/PROVENANCE.json \
+  "${DIST_DIR}"/signatures/*.sig \
+  --title "Grace ${TAG}" --generate-notes
+```
+
+`verify` then checks that every artifact in `SHA256SUMS.txt` plus `SHA256SUMS.txt` itself has a signature, that each signature's recorded digest matches the current target file and signature file, that no stray `.sig` files exist, and that `--verify-cmd` succeeds for every target — rejecting missing, tampered, stale, or partial-coverage signatures.
 
 ## Release Asset Naming
 
@@ -179,3 +271,4 @@ If no signing key is configured, omit `--sign-cmd` and `--require-signature`; `P
 | SBOM | `sbom.spdx.json` | SPDX 2.3 JSON bill of materials |
 | Provenance | `PROVENANCE.json` | Git commit, SBOM/checksum digests, signature record and reproducible build method |
 | Detached signature | `SHA256SUMS.txt.sig` | Optional explicit signature over `SHA256SUMS.txt` |
+| Per-archive signatures (optional) | `signatures/<archive>.sig` | Detached signatures over individual archives when `--sign-targets all` is used |
