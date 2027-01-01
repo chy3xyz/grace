@@ -2663,12 +2663,19 @@ fn http_h1_error_wire_fd(fd: i64, status: i64, body: str) {
         if left <= 0 || os_net_poll(fd, NET_WRITABLE, left) <= 0 { break }
     }
     // Winsock `closesocket` sends an abortive RST if unread request bytes are
-    // still queued on the socket, which can discard an already sent 503 before
-    // the client reads it. Drain received input briefly, then half-close the
-    // write side so the response is followed by a graceful FIN before close.
+    // queued on the socket (or arrive right after close), which can erase an
+    // already transmitted 503 before the client reads it. On Windows `accept`
+    // can return before the peer's request data reaches our receive queue, so
+    // a single nonblocking `recv` is not enough: wait for readability within
+    // the bounded budget, then drain until no unread bytes remain before
+    // half-closing the write side with a graceful FIN.
     let drain_start = os_monotonic_ns()
     let sink = __mem.stack_alloc(256)
-    while (os_monotonic_ns() - drain_start) / 1000000 < HTTP_REJECT_DRAIN_BUDGET_MS {
+    while true {
+        let left = HTTP_REJECT_DRAIN_BUDGET_MS - (os_monotonic_ns() - drain_start) / 1000000
+        if left <= 0 { break }
+        let ready = os_net_poll(fd, NET_READABLE, left)
+        if ready <= 0 || (ready & NET_ERROR) != 0 { break }
         let n = os_net_recv(fd, sink, 256, 0, 0)
         if n <= 0 { break }
     }
