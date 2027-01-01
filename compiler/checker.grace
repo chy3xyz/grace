@@ -9954,6 +9954,34 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if g_n_kind[p0] == NK_PARAM && g_n_i2[p0] != 0 { chk_fn_skip_self = 1 }
             }
         }
+        // Body-less declarations (e.g. std runtime handle methods) have no body node
+        // (`g_n_i2 < 0`), so `chk_fn_node` stays -1. Their `NK_PARAM` type signatures
+        // are still authoritative: use a separate signature node for parameter type
+        // checking so an `i64` cannot be passed where a `str` pointer is expected.
+        var sig_fn_node: i64 = chk_fn_node
+        var sig_skip_self: i64 = chk_fn_skip_self
+        if sig_fn_node < 0 && static_impl_fn >= 0 {
+            sig_fn_node = static_impl_fn
+        } else if sig_fn_node < 0 && impl_fn_node >= 0 && !is_ui_handle && r_tnode >= 1 {
+            sig_fn_node = impl_fn_node
+            if ast_clen(impl_fn_node) > 0 {
+                let p0 = ast_child(impl_fn_node, 0)
+                if g_n_kind[p0] == NK_PARAM && g_n_i2[p0] != 0 { sig_skip_self = 1 }
+            }
+        }
+        var sfcl: i64 = if sig_fn_node >= 0 { ast_clen(sig_fn_node) } else { 0 }
+        // `Response.html/text/json` accept a 1-arg form `(body: str)` defaulting
+        // status to 200; mir_lower inserts the status argument. Their body-less
+        // declaration lists the 2-arg form `(status: i64, body: str)`.
+        var sig_param_shift: i64 = 0
+        if sig_fn_node >= 0 && chk_fn_node < 0 && static_impl_fn >= 0 && nargs == 1 &&
+            str.eq(g_mod_key.get(g_n_mod[static_impl_fn]), "std.http")
+        {
+            let rms = c_sym_str(c, msym)
+            if str.eq(rms, "html") || str.eq(rms, "text") || str.eq(rms, "json") {
+                sig_param_shift = 1
+            }
+        }
         var mfcl: i64 = if chk_fn_node >= 0 { ast_clen(chk_fn_node) } else { 0 }
         chk_rp_method(mut c, e, recv_ty, r_tn, r_tnode, is_mod_call, is_ui_handle, chk_fn_node, impl_fn_node, static_impl_fn)
         if msym == SYM_CLONE && nargs == 0 && chk_fn_node < 0 && static_impl_fn < 0 && !is_mod_call && !is_ui_handle && (recv_ty != TY_ANY || r_tn > 0) {
@@ -9988,14 +10016,14 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             var amode: i64 = g_n_i1[arg]
             var param_node: i64 = -1
             var param_ty_node: i64 = -1
-            if chk_fn_node >= 0 {
-                let want_idx = i + chk_fn_skip_self
-                while mp_cursor < mfcl {
-                    let ch = ast_child(chk_fn_node, mp_cursor)
+            if sig_fn_node >= 0 {
+                let want_idx = i + sig_skip_self + sig_param_shift
+                while mp_cursor < sfcl {
+                    let ch = ast_child(sig_fn_node, mp_cursor)
                     mp_cursor += 1
                     if g_n_kind[ch] == NK_PARAM {
                         if mp_idx == want_idx {
-                            if g_n_i0[ch] != PM_READ { amode = g_n_i0[ch] }
+                            if chk_fn_node >= 0 && g_n_i0[ch] != PM_READ { amode = g_n_i0[ch] }
                             param_node = ch
                             param_ty_node = g_n_i1[ch]
                             mp_idx += 1
@@ -10079,13 +10107,19 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let ptk: i64 = g_n_kind[param_ty_node]
                 let pty_m = chk_ty_from_type_node(mut c, param_ty_node)
                 let p_may_alias = g_chk_has_alias != 0 && ptk == NK_TY_PATH && (sym_flags(g_n_sym1[param_ty_node]) & SYMF_PRIM_ANY) == 0
-                if !(!p_may_alias && ptk == NK_TY_PATH && pty_m == aty && pty_m != TY_NAMED && (pty_m != TY_INT || chk_ity_from_sym(g_n_sym1[param_ty_node]) == ITY_NONE)) {
+                // Body-less std UI declarations deliberately allow i64 <-> f64
+                // numeric conversion (ml_to_f64_numeric / ml_to_i64_numeric).
+                // Only pointer/string/non-numeric mismatches are memory-unsafe.
+                let allow_num_coerce = chk_fn_node < 0 &&
+                    (pty_m == TY_INT || pty_m == TY_FLOAT) &&
+                    (aty == TY_INT || aty == TY_FLOAT)
+                if !allow_num_coerce && !(!p_may_alias && ptk == NK_TY_PATH && pty_m == aty && pty_m != TY_NAMED && (pty_m != TY_INT || chk_ity_from_sym(g_n_sym1[param_ty_node]) == ITY_NONE)) {
                     let saved_osym = c.cur_owner_sym
                     let saved_otn = c.cur_owner_tnode
-                    if chk_fn_node == impl_fn_node && r_tnode >= 1 {
+                    if chk_fn_node >= 0 && chk_fn_node == impl_fn_node && r_tnode >= 1 {
                         c.cur_owner_sym = g_n_sym0[r_tnode - 1]
                         c.cur_owner_tnode = r_tnode
-                    } else if chk_fn_node == static_impl_fn {
+                    } else if chk_fn_node >= 0 && chk_fn_node == static_impl_fn {
                         let osym = g_n_sym1[static_impl_fn]
                         if osym > 0 {
                             c.cur_owner_sym = osym
@@ -10110,6 +10144,21 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if !is_mod_call && msym == SYM_PUSH && amode != PM_TAKE && !into_vec { chk_stored(mut c, aval, aty, atn, atnode, atup) }
             let declared_ety = if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC { chk_elem_ty_node(mut c, if recv_is_path { loc_find_sym(mut c, recv_sym) } else { -1 }, r_fty) } else { -1 }
             chk_check_elem(mut c, declared_ety, aty, atnode, atup, aity, aval, arg, "argument type mismatch for `Vec.push`: ")
+            // StrVec is a builtin runtime handle with str-valued arguments; passing
+            // an integer makes grace_str_dup dereference it as a string pointer.
+            if !is_mod_call && r_tn == SYM_STRVEC && aty != TY_ANY && aty != TY_STR {
+                let sv_m = c_sym_str(c, msym)
+                let sv_needs_str = (str.eq(sv_m, "push") && i == 0) ||
+                    (str.eq(sv_m, "set") && i == 1) ||
+                    (str.eq(sv_m, "join") && i == 0)
+                if sv_needs_str {
+                    c_diag_error(mut c, "type_mismatch",
+                        str.concat("argument type mismatch for `StrVec.",
+                            str.concat(sv_m, str.concat("`: expected `str`, found `",
+                                str.concat(chk_type_label_full(mut c, aty, atnode, atup), "`")))),
+                        g_n_start[aval], g_n_end[aval], "")
+                }
+            }
             if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC {
                 if recv_is_path {
                     let rli = loc_find_sym(mut c, recv_sym)
