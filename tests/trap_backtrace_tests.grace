@@ -1,6 +1,8 @@
-// tests/trap_backtrace_tests.grace — Explicit opt-in trap backtrace diagnostics.
-// Default traps must remain byte-for-byte identical; GRACE_BACKTRACE=1 appends
-// a bounded, validated frame-pointer return-address chain (no fabricated names).
+// tests/trap_backtrace_tests.grace — Compile-time opt-in trap backtrace diagnostics.
+// `backtrace: .None` (default) links zero backtrace code/strings, so even
+// GRACE_BACKTRACE=1 cannot emit frames. `backtrace: .OnTrap` links the bounded
+// frame-pointer chain, activated at runtime by GRACE_BACKTRACE=1 (gated by
+// env.allow_keys / grace_cap_env_check).
 
 use std.fs
 use std.str
@@ -15,9 +17,12 @@ struct RunRes {
     stderr: str,
 }
 
-fn run_src(gbin: str, dir: str, name: str, code: str, bt: str) -> RunRes with fs.Read + fs.Write {
+fn run_src(gbin: str, dir: str, name: str, code: str, bt: str, manifest: str) -> RunRes with fs.Read + fs.Write {
     let path = fs.path_join(dir, name)
     let _ = fs.write_text(path, code)
+    if str.len(manifest) > 0 {
+        let _ = fs.write_text(fs.path_join(dir, "package.grace"), manifest)
+    }
     var argv = StrVec.new()
     argv.push(gbin)
     argv.push("run")
@@ -83,32 +88,51 @@ fn trap_src() -> str {
     "}\n"
 }
 
-test "trap backtrace is opt-in and keeps default output unchanged" {
-    let dir = fs.path_join(sys.temp_dir(), "grace_bt_" + str.from_i64(sys.pid()))
-    defer { let _ = fs.remove_all(dir) }
+fn fresh_dir(tag: str) -> str with fs.Write {
+    let dir = fs.path_join(sys.temp_dir(), "grace_bt_" + tag + "_" + str.from_i64(sys.pid()))
     let _ = fs.mkdir_all(dir)
+    dir
+}
+
+test "default manifest links no backtrace support even with GRACE_BACKTRACE=1" {
+    let dir = fresh_dir("default")
+    defer { let _ = fs.remove_all(dir) }
     let gbin = grace_bin()
     let code = trap_src()
+    let default_manifest = "Package {\n    name: \"bt_default\"\n    backtrace: .None\n}\n"
 
-    let def = run_src(gbin, dir, "div.grace", code, "")
+    let def = run_src(gbin, dir, "div.grace", code, "", default_manifest)
     assert def.exit_code == 101, def.stderr
     assert str.eq(def.stderr, "grace trap [div_by_zero]: division by zero (at " +
         fs.path_join(dir, "div.grace") + ":2 | 10 / x)\n"), def.stderr
     assert !str.contains(def.stderr, "grace backtrace"), def.stderr
 
-    let off = run_src(gbin, dir, "div.grace", code, "0")
-    assert off.exit_code == 101, off.stderr
-    assert !str.contains(off.stderr, "grace backtrace"), off.stderr
-    assert str.eq(off.stderr, def.stderr), off.stderr
+    let on_env = run_src(gbin, dir, "div.grace", code, "1", default_manifest)
+    assert on_env.exit_code == 101, on_env.stderr
+    assert str.eq(on_env.stderr, def.stderr), on_env.stderr
+
+    // An absent `backtrace` field defaults to `.None`.
+    let _ = fs.remove(fs.path_join(dir, "package.grace"))
+    let absent = run_src(gbin, dir, "div.grace", code, "1", "")
+    assert absent.exit_code == 101, absent.stderr
+    assert str.eq(absent.stderr, def.stderr), absent.stderr
 }
 
-test "GRACE_BACKTRACE=1 prints validated return-address frames" {
-    let dir = fs.path_join(sys.temp_dir(), "grace_bt_on_" + str.from_i64(sys.pid()))
+test "backtrace: .OnTrap with GRACE_BACKTRACE=1 prints validated return-address frames" {
+    let dir = fresh_dir("on")
     defer { let _ = fs.remove_all(dir) }
-    let _ = fs.mkdir_all(dir)
     let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_on\"\n    backtrace: .OnTrap\n}\n"
 
-    let on = run_src(gbin, dir, "div.grace", trap_src(), "1")
+    // .OnTrap alone is not enough: runtime activation still requires GRACE_BACKTRACE=1.
+    let off = run_src(gbin, dir, "div.grace", trap_src(), "", manifest)
+    assert off.exit_code == 101, off.stderr
+    assert !str.contains(off.stderr, "grace backtrace"), off.stderr
+    let off0 = run_src(gbin, dir, "div.grace", trap_src(), "0", manifest)
+    assert off0.exit_code == 101, off0.stderr
+    assert str.eq(off0.stderr, off.stderr), off0.stderr
+
+    let on = run_src(gbin, dir, "div.grace", trap_src(), "1", manifest)
     assert on.exit_code == 101, on.stderr
     assert str.contains(on.stderr, "grace trap [div_by_zero]"), on.stderr
     assert str.contains(on.stderr, "grace backtrace (GRACE_BACKTRACE=1"), on.stderr
@@ -127,10 +151,10 @@ test "GRACE_BACKTRACE=1 prints validated return-address frames" {
 }
 
 test "deep recursion truncates the frame chain without a secondary crash" {
-    let dir = fs.path_join(sys.temp_dir(), "grace_bt_deep_" + str.from_i64(sys.pid()))
+    let dir = fresh_dir("deep")
     defer { let _ = fs.remove_all(dir) }
-    let _ = fs.mkdir_all(dir)
     let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_deep\"\n    backtrace: .OnTrap\n}\n"
 
     let deep = "fn rec(n: i64) -> i64 {\n" +
         "    if n <= 0 { return 10 / 0 }\n" +
@@ -140,7 +164,7 @@ test "deep recursion truncates the frame chain without a secondary crash" {
         "    println(rec(64))\n" +
         "    0\n" +
         "}\n"
-    let on = run_src(gbin, dir, "deep.grace", deep, "1")
+    let on = run_src(gbin, dir, "deep.grace", deep, "1", manifest)
     assert on.exit_code == 101, on.stderr
     assert str.contains(on.stderr, "grace trap [div_by_zero]"), on.stderr
     assert str.contains(on.stderr, "truncated at 32 frames"), on.stderr
@@ -156,10 +180,10 @@ test "deep recursion truncates the frame chain without a secondary crash" {
 }
 
 test "env.allow_keys attenuation gates GRACE_BACKTRACE" {
-    let dir = fs.path_join(sys.temp_dir(), "grace_bt_cap_" + str.from_i64(sys.pid()))
+    let dir = fresh_dir("cap")
     defer { let _ = fs.remove_all(dir) }
-    let _ = fs.mkdir_all(dir)
     let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_cap\"\n    backtrace: .OnTrap\n}\n"
 
     let code = "use std.sys\n" +
         "fn inner(x: i64) -> i64 {\n" +
@@ -171,8 +195,18 @@ test "env.allow_keys attenuation gates GRACE_BACKTRACE" {
         "    }\n" +
         "    0\n" +
         "}\n"
-    let blocked = run_src(gbin, dir, "cap.grace", code, "1")
+    let blocked = run_src(gbin, dir, "cap.grace", code, "1", manifest)
     assert blocked.exit_code == 101, blocked.stderr
     assert str.contains(blocked.stderr, "grace trap [div_by_zero]"), blocked.stderr
     assert !str.contains(blocked.stderr, "grace backtrace"), blocked.stderr
+}
+
+test "invalid backtrace manifest policy fails closed" {
+    let dir = fresh_dir("invalid")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_bad\"\n    backtrace: .Always\n}\n"
+    let bad = run_src(gbin, dir, "div.grace", trap_src(), "1", manifest)
+    assert bad.exit_code != 101, bad.stderr
+    assert str.contains(bad.stderr, "manifest_parse"), bad.stderr
 }

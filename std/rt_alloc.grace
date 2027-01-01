@@ -52,8 +52,49 @@ pub fn grace_rt_init(argc: i64, argv: i64, envp: i64, tls: i64) {
 // 2. Zero-Allocation Fatal Trap & Assertion Failure
 // ===========================================================================
 
-// Opt-in trap diagnostics: GRACE_BACKTRACE=1 (gated by grace_cap_env_check).
-// Default traps never read the environment or the frame pointer.
+/// Prints `"grace trap [kind]: msg\n"` to stderr (fd 2) via os_write_all
+/// and terminates the process group with exit code 101. Never allocates heap
+/// memory and never reads the environment or frame pointers.
+pub fn grace_trap(kind_ptr: i64, msg_ptr: i64) {
+    grace_trap_at(kind_ptr, msg_ptr, 0)
+}
+
+/// Trap with an optional `file:line` source location emitted by the compiler.
+pub fn grace_trap_at(kind_ptr: i64, msg_ptr: i64, loc_ptr: i64) {
+    let pfx = __mem.ptr_of("grace trap [")
+    let _ = os_write_all(2, pfx, 12)
+    var kp: i64 = kind_ptr
+    if kp == 0 { kp = __mem.ptr_of("trap") }
+    let klen = rt_cstr_len(kp)
+    if klen > 0 {
+        let _ = os_write_all(2, kp, klen)
+    }
+    let mid = __mem.ptr_of("]: ")
+    let _ = os_write_all(2, mid, 3)
+    if msg_ptr != 0 {
+        let mlen = rt_cstr_len(msg_ptr)
+        if mlen > 0 {
+            let _ = os_write_all(2, msg_ptr, mlen)
+        }
+    }
+    if loc_ptr != 0 {
+        let llen = rt_cstr_len(loc_ptr)
+        if llen > 0 {
+            let _ = os_write_all(2, __mem.ptr_of(" (at "), 5)
+            let _ = os_write_all(2, loc_ptr, llen)
+            let _ = os_write_all(2, __mem.ptr_of(")"), 1)
+        }
+    }
+    let nl = __mem.ptr_of("\n")
+    let _ = os_write_all(2, nl, 1)
+    os_exit(101)
+}
+
+// Compile-time opt-in trap diagnostics (`backtrace: .OnTrap` in package.grace).
+// Only these entry points reference the backtrace helpers and strings, so
+// default builds (`.None`) link zero backtrace code or string data. At runtime,
+// the chain is emitted only when `GRACE_BACKTRACE=1` and allowed by
+// `env.allow_keys` / `grace_cap_env_check`.
 // Best-effort frame-pointer chain: AAPCS64 keeps x29/lr on every framed call;
 // x64 regalloc may omit RBP in push/pop frames, so chains there can stop early.
 // wasm32 has no frame pointer and prints no frames.
@@ -154,15 +195,11 @@ fn rt_write_backtrace() {
     }
 }
 
-/// Prints `"grace trap [kind]: msg\n"` to stderr (fd 2) via os_write_all
-/// and terminates the process group with exit code 101. Never allocates heap
-/// memory; with `GRACE_BACKTRACE=1` it appends bounded stack-only diagnostics.
-pub fn grace_trap(kind_ptr: i64, msg_ptr: i64) {
-    grace_trap_at(kind_ptr, msg_ptr, 0)
+pub fn grace_trap_bt(kind_ptr: i64, msg_ptr: i64) {
+    grace_trap_bt_at(kind_ptr, msg_ptr, 0)
 }
 
-/// Trap with an optional `file:line` source location emitted by the compiler.
-pub fn grace_trap_at(kind_ptr: i64, msg_ptr: i64, loc_ptr: i64) {
+pub fn grace_trap_bt_at(kind_ptr: i64, msg_ptr: i64, loc_ptr: i64) {
     let pfx = __mem.ptr_of("grace trap [")
     let _ = os_write_all(2, pfx, 12)
     var kp: i64 = kind_ptr

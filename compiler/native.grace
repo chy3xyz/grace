@@ -34,7 +34,8 @@ use compiler.native_cache.*
 use compiler.pkg.{
     PkgAst, pkg_find_root, pkg_ast_load, pkg_ast_format_error,
     pkg_ast_read_libs, pkg_ast_read_caps, pkg_ast_read_ffi_policy,
-    pkg_ast_read_dep_grants, pkg_ast_read_grants, pkg_ast_read_hash_policy
+    pkg_ast_read_dep_grants, pkg_ast_read_grants, pkg_ast_read_hash_policy,
+    pkg_ast_read_backtrace_policy, PKG_BACKTRACE_ON_TRAP
 }
 
 static mut g_native_link_libs: StrVec = 0
@@ -283,9 +284,13 @@ fn compile_program(
         io.eprintln(pkg_ast_format_error(pkg_root_c, pkg_ast))
         return false
     }
+    let bt_policy = pkg_ast_read_backtrace_policy(pkg_ast)
+    ml_set_backtrace_policy(bt_policy)
     let extra_libs = native_collect_link_libs(path, pkg_ast)
     native_cache_set_link_libs(native_libs_cache_key(path, extra_libs, target, triple))
-    let cache_triple = if emit_shared { triple + "-shared" } else if str.len(component) > 0 { triple + "-component-" + component } else { triple + "" }
+    let bt_cache_tag = if bt_policy == PKG_BACKTRACE_ON_TRAP { "-bt1" } else { "" }
+    var cache_triple = if emit_shared { triple + "-shared" } else if str.len(component) > 0 { triple + "-component-" + component } else { triple + "" }
+    cache_triple = cache_triple + bt_cache_tag
     if !emit_mir && !supercompile && !str.eq(path, "<repl>") {
         var fast_hit = NativeFastHit { srv_fns: 0 }
         if native_cache_fast_restore(path, src, out, level, checked, tests, target, cache_triple, mut fast_hit) {
