@@ -52,7 +52,7 @@ Package {
 
 > When `caps` is present, ambient host calls outside a `with` handler must be granted by `caps` (or `test_caps` in tests). Pure local handlers like `with MemFs.new()` and `with task.deterministic(seed)` still pass under `caps: []`, while `with fs.scoped_dir(root, read_only)` requires the caller's existing `fs.Read` (or `fs.Read + fs.Write`) capability so it can only attenuate, never escalate.
 
-### Least-privilege dependency grants (v0.5.3)
+### Least-privilege dependency grants (v0.5.5)
 
 A dependency can only restrict, never escalate, the root manifest's permissions:
 

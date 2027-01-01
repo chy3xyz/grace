@@ -609,7 +609,7 @@ Package {
     }
 }
 ```
-Workspaces use `workspace.grace` (`workspace { members: ["crates/core", "crates/app"] }`, scaffolded via `grace new --workspace`). Pinned commits and BLAKE3 lock entries are stored in `grace.lock` (`grace pkg lock|update|why`; see [docs/guide-packages.md](docs/guide-packages.md)). When a manifest declares `caps: [...]`, ambient host capabilities used in `main` or `test` blocks outside an enclosing `with` handler are statically checked (`error[undeclared_capability]`); when `ffi:` is set, `extern` blocks are checked against the policy (`error[ffi_policy_denied]`).
+Workspaces use `workspace.grace` (`workspace { members: ["crates/core", "crates/app"] }`, scaffolded via `grace new --workspace`). Pinned commits and BLAKE3 lock entries are stored in `grace.lock` (`grace pkg lock|update|why`; see [docs/guide-packages.md](docs/guide-packages.md)). When a manifest declares `caps: [...]`, ambient host capabilities used in `main` or `test` blocks outside an enclosing `with` handler are statically checked (`error[undeclared_capability]`); when `ffi:` is set, `extern` blocks are checked against the policy (`error[ffi_policy_denied]`). Per-dependency `Dep.ffi` / `Dep.caps` restrictions and structured `grants: [Grant { via, caps, ffi }]` for transitive dependencies are also enforced and intersected with the root policy (transitive aliases must appear in a root `Grant.via`; full manifest AST parsing remains post-v0.5).
 
 **Extended schema (full structured `Grant` records — partially enforced in v0.5.5):**
 ```grace
@@ -951,10 +951,10 @@ Grace avoids untyped token-stream proc-macros (slow, opaque, cache-hostile) whil
    - `v.pop()` / `m.remove(k)` -> `Option[T]`.
    - `v.iter()` / `m.iter()` -> lazy zero-alloc `Iter[ref T]` with `.filter`, `.map`, `.enumerate`, `.zip`, `.fold`, `.collect`.
    - Deep duplication occurs **only** via explicit `.clone()` / `.cloned()` / `.to_owned()`.
-2. **HashDoS Safety (v0.5.3: opt-in):** `SecureMap` uses keyed SipHash-1-3 seeded from `Random` (automatically deterministic under `task.deterministic(seed)` and `comptime`); the default `HashMap` / `Map[K, V]` / `Set[T]` use fast unkeyed hashing for trusted data. **Network-facing code with attacker-controlled keys must use `SecureMap`** (see §12 v0.5.3 Status note).
+2. **HashDoS Safety (v0.5.5: opt-in):** `SecureMap` uses keyed SipHash-1-3 seeded from `Random` (automatically deterministic under `task.deterministic(seed)` and `comptime`); the default `HashMap` / `Map[K, V]` / `Set[T]` use fast unkeyed hashing for trusted data. **Network-facing code with attacker-controlled keys must use `SecureMap`** (see §12 v0.5.5 Status note).
 3. **Numerics & Conversions:**
    - Pointer-sized `usize` / `isize` for lengths, indices, and spans.
-   - Bounds and division-by-zero are always checked (unless DBM-proved); signed integer overflow traps are **opt-in in v0.5.3** via `--checked-arith` or `@overflow(trap)`, and the verifier elides provably safe checks. Explicit `.wrapping_*`, `.saturating_*`, `.checked_*`, and scoped `@overflow(wrap)` blocks are available. **Production builds handling untrusted numeric input should pass `--checked-arith`** (see §12 v0.5.3 Status note).
+   - Bounds and division-by-zero are always checked (unless DBM-proved); signed integer overflow traps are **opt-in in v0.5.5** via `--checked-arith` or `@overflow(trap)`, and the verifier elides provably safe checks. Explicit `.wrapping_*`, `.saturating_*`, `.checked_*`, and scoped `@overflow(wrap)` blocks are available. **Production builds handling untrusted numeric input should pass `--checked-arith`** (see §12 v0.5.5 Status note).
    - Honest conversions: lossless `u64.from(x)`, fallible `u8.try_from(x)`, explicit lossy `x.truncate[u8]()`, `x.saturate[i32]()`, `x.bitcast[u32]()`.
    - Full `std.ops` operator traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Bit*`, `Index`, `Eq`, `Ord`, `Hash`).
 4. **Guaranteed Tail Calls (`become`):** Explicit tail calls in MIR for interpreters, state machines, and recursive pipelines.

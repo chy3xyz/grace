@@ -2,7 +2,7 @@
 
 All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURITY.md](SECURITY.md) for supported versions and [RELEASING.md](RELEASING.md) for the release process.
 
-## Unreleased (post-v0.5.3 hardening, working tree)
+## Unreleased (post-v0.5.5 hardening)
 
 ### Fixed
 - **TTY/ANSI detection (P0):** `cli.is_tty()`, `cli.color_enabled()` and `cli_ansi_wrap` now use fd-level native `isatty` equivalents (stdin fd 0 / stdout fd 1) instead of `TERM` heuristics. Piped input under `TERM=xterm-256color` is no longer misclassified as interactive, so `bootstrap/build.sh --verify` passes on common terminals. Added `grace_term_color_enabled` for Linux, macOS, Windows and web runtimes and a real Windows `grace_term_is_tty`.
@@ -12,7 +12,7 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 ### Security
 - **Per-dependency FFI enforcement (P0):** `Dep.ffi` `.Deny` / `.SandboxWasm` / `.TrustedNative([...])` is now enforced against `extern` declarations in that dependency's modules and intersected with the root `ffi:` policy.
 - **Dependency capability and transitive grants (P0):** `Dep.caps` restricts ambient effects of a direct dependency; structured `grants: [Grant { via: [...], caps: [...], ffi: ... }]` restricts transitive dependencies, intersected with root `caps`/`ffi`, failing closed when a transitive alias has no matching grant. Transitive aliases must be declared in a root `Grant.via` with the current module-key scheme.
-- **Specification alignment:** `GRACE.md` and `DESIGN.md` now consistently document `SecureMap`/`--checked-arith` as opt-in in v0.5.3; `docs/guide-build.md` adds a production hardening checklist.
+- **Specification alignment:** `GRACE.md` and `DESIGN.md` now consistently document `SecureMap`/`--checked-arith` as opt-in in v0.5.5; `docs/guide-build.md` adds a production hardening checklist.
 
 ### Tooling & CI
 - **`grace lsp` v0.2.0:** added `textDocument/formatting`, `documentSymbol`, `definition` and `hover` alongside existing diagnostics; covered by `tools/lsp_smoke.py`, now part of `tools/ci_check.sh`.

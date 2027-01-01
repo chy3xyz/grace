@@ -140,11 +140,11 @@ grace build main.grace --supercompile -o build/precomputed
 
 When the whole-program analysis accepts a closed program, Grace evaluates it once and can emit a small ELF that writes the captured standard output and returns the captured exit status. Programs that read arguments or depend on external state generally keep the optimized native executable. Grace also keeps that executable if evaluation writes to standard error or returns an unsupported status. You cannot combine this mode with MIR dumps or test runners.
 
-## Production hardening (v0.5.3)
+## Production hardening (v0.5.5)
 
-Grace v0.5.3 prioritizes raw speed in its defaults; enable the following for services that accept untrusted input. These defaults are intentional and documented in [DESIGN.md](../DESIGN.md) and [GRACE.md](../GRACE.md).
+Grace v0.5.5 prioritizes raw speed in its defaults; enable the following for services that accept untrusted input. These defaults are intentional and documented in [DESIGN.md](../DESIGN.md) and [GRACE.md](../GRACE.md).
 
-1. **Trap on integer overflow:** pass `--checked-arith` to `grace build` / `grace run` / `grace test` (or annotate critical scopes with `@overflow(trap)`). Bounds and division-by-zero are already checked unless the DBM verifier proves them safe; signed overflow is opt-in in v0.5.3.
+1. **Trap on integer overflow:** pass `--checked-arith` to `grace build` / `grace run` / `grace test` (or annotate critical scopes with `@overflow(trap)`). Bounds and division-by-zero are already checked unless the DBM verifier proves them safe; signed overflow is opt-in in v0.5.5.
 2. **Use `SecureMap` for attacker-controlled keys:** `Map[K, V]`, `HashMap`, and `Set[T]` use fast unkeyed hashes. `std.collections.SecureMap` uses keyed SipHash-1-3 with a random key (deterministic under `with task.deterministic(seed)`).
 3. **Declare an explicit capability allowlist in `package.grace`:** set `caps: [...]` and `test_caps: [...]`, plus `ffi: .Deny` or `ffi: .SandboxWasm` (only use `ffi: .TrustedNative([...])` for audited symbols). Restrict each dependency with `Dep { ..., caps: [...], ffi: ... }` and declare transitive aliases in `grants: [Grant { via: [...], caps: [...], ffi: ... }]` (see [guide-packages.md](guide-packages.md)). Without `caps:` the root manifest does not constrain ambient effects; audit with `grace audit <file> --strict-ffi` and verify deps with `grace pkg verify`.
 4. **Attenuate ambient handlers:** prefer `with fs.scoped_dir(root, read_only)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])`, and `with net.allow_hosts([...])`; nested frames intersect rather than escalate permissions.
