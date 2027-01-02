@@ -129,3 +129,49 @@ test "qualified Type.fields(mod.Struct) resolves through module alias" {
         "}\n")
     assert xr_run(gbin, app) == 0
 }
+
+test "qualified generic type args in cross-module Vec[Box[mod.Struct]].new() resolve and drop" {
+    let gbin = xr_bin()
+    if str.len(gbin) == 0 { return }
+    let dir = fs.make_temp_dir("grace-xmod-vecdrop-")
+    assert str.len(dir) > 0
+    defer { let _ = fs.remove_all(dir) }
+
+    let _ = xr_write(dir, "package.grace", "Package {\n    name: \"xmodvecdrop\"\n}\n")
+    let _ = xr_write(dir, "models.grace",
+        "pub static mut DROPS: i64 = 0\n" +
+        "pub struct Item { pub id: i64, pub label: str }\n" +
+        "impl Item {\n" +
+        "    pub fn __drop(mut self) { DROPS += 1 }\n" +
+        "}\n" +
+        "pub fn make(id: i64) -> Item { Item { id: id, label: \"hi\" } }\n")
+    let _ = xr_write(dir, "box.grace",
+        "pub struct Box[T] { pub val: T }\n")
+    let app = xr_write(dir, "main.grace",
+        "use models\n" +
+        "use box\n" +
+        "fn main() -> i64 {\n" +
+        "    for i in 0..5 {\n" +
+        "        var xs = Vec[box.Box[models.Item]].new()\n" +
+        "        xs.push(box.Box[models.Item] { val: models.make(i) })\n" +
+        "        assert xs[0].val.id == i\n" +
+        "    }\n" +
+        "    assert models.DROPS == 5\n" +
+        "    0\n" +
+        "}\n")
+    assert xr_run(gbin, app) == 0
+
+    // Fail closed when the alias is not imported in either module.
+    let bad = xr_write(dir, "bad.grace",
+        "use box\n" +
+        "fn main() -> i64 {\n" +
+        "    var xs = Vec[box.Box[models.Item]].new()\n" +
+        "    0\n" +
+        "}\n")
+    var argv = StrVec.with_capacity(3)
+    argv.push(gbin)
+    argv.push("check")
+    argv.push(bad)
+    assert sys.exec_capture(argv) != 0
+    assert str.contains(sys.last_stderr(), "undefined_type")
+}
