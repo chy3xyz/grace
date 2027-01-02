@@ -73,6 +73,13 @@ pub const SIGPIPE: i64 = 13
 pub const SIGTERM: i64 = 15
 pub const SIG_IGN: i64 = 1
 
+// Linux `struct rlimit` resource ids (asm-generic/resource.h) and the
+// 16-byte `{ rlim_cur: u64, rlim_max: u64 }` layout used by getrlimit/setrlimit.
+const RLIMIT_CPU: i64 = 0
+const RLIMIT_NOFILE: i64 = 7
+const RLIMIT_AS: i64 = 9
+const RLIMIT_STRUCT_SIZE: i64 = 16
+
 // `access` mode bits
 pub const F_OK: i64 = 0
 pub const X_OK: i64 = 1
@@ -3571,6 +3578,53 @@ pub fn grace_sys_env_entries() -> StrVec {
 
 pub fn grace_sys_setsid() -> i64 {
     __sys.call0(SYS_SETSID)
+}
+
+// Reads the current `{ rlim_cur, rlim_max }` pair for `resource` into `rl`.
+// Returns `1` on success, `0` on syscall failure.
+fn linux_get_rlimit(resource: i64, rl: i64) -> i64 {
+    __mem.store_i64(rl, 0, 0)
+    __mem.store_i64(rl, 8, 0)
+    if __sys.call2(SYS_GETRLIMIT, resource, rl) != 0 { return 0 }
+    1
+}
+
+// Lowers both soft and hard limits of `resource` to `value` (positive i64).
+// `RLIM_INFINITY` is `~0u64`, which reads back as `-1` in i64, so any positive
+// `value` passes the `value > hard` check. Returns `1` on success, `0` on error.
+fn linux_lower_rlimit(resource: i64, value: i64) -> i64 {
+    let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
+    if linux_get_rlimit(resource, rl) == 0 { return 0 }
+    let hard = __mem.load_i64(rl, 8)
+    if value > hard { return 0 }
+    __mem.store_i64(rl, 0, value)
+    __mem.store_i64(rl, 8, value)
+    if __sys.call2(SYS_SETRLIMIT, resource, rl) != 0 { return 0 }
+    1
+}
+
+/// Applies explicit process-level resource quotas on Linux/Android via
+/// `getrlimit` + `setrlimit`. Every requested limit is pre-checked against the
+/// current hard limit before any is lowered; returns `1` only if all requested
+/// limits succeeded, and `0` on any unsupported or failing limit (fail-closed).
+pub fn grace_sys_set_resource_limits(
+    max_rss_bytes: i64,
+    max_cpu_seconds: i64,
+    max_open_files: i64,
+) -> i64 {
+    if max_rss_bytes < 0 || max_cpu_seconds < 0 || max_open_files < 0 { return 0 }
+    if max_rss_bytes == 0 && max_cpu_seconds == 0 && max_open_files == 0 { return 1 }
+    let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
+    if max_rss_bytes > 0 &&
+        (linux_get_rlimit(RLIMIT_AS, rl) == 0 || max_rss_bytes > __mem.load_i64(rl, 8)) { return 0 }
+    if max_cpu_seconds > 0 &&
+        (linux_get_rlimit(RLIMIT_CPU, rl) == 0 || max_cpu_seconds > __mem.load_i64(rl, 8)) { return 0 }
+    if max_open_files > 0 &&
+        (linux_get_rlimit(RLIMIT_NOFILE, rl) == 0 || max_open_files > __mem.load_i64(rl, 8)) { return 0 }
+    if max_rss_bytes > 0 && linux_lower_rlimit(RLIMIT_AS, max_rss_bytes) == 0 { return 0 }
+    if max_cpu_seconds > 0 && linux_lower_rlimit(RLIMIT_CPU, max_cpu_seconds) == 0 { return 0 }
+    if max_open_files > 0 && linux_lower_rlimit(RLIMIT_NOFILE, max_open_files) == 0 { return 0 }
+    1
 }
 
 pub fn grace_sys_ignore_sigpipe() {

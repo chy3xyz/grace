@@ -78,6 +78,8 @@ extern "C" {
     fn posix_spawnattr_init(attr: i64) -> i64
     fn posix_spawnattr_destroy(attr: i64) -> i64
     fn posix_spawnattr_setflags(attr: i64, flags: i64) -> i64
+    fn getrlimit(resource: i64, rlim: i64) -> i64
+    fn setrlimit(resource: i64, rlim: i64) -> i64
 }
 
 const AT_FDCWD: i64 = -2
@@ -117,6 +119,14 @@ const POLLOUT: i64 = 4
 const WNOHANG: i64 = 1
 const SC_NPROCESSORS_ONLN: i64 = 58
 const CLOCK_REALTIME: i64 = 0
+
+// Darwin `struct rlimit`: `{ rlim_cur: u64, rlim_max: u64 }` (16 bytes).
+// RLIMIT_AS (5) is an RSS alias that modern macOS rejects when lowering from
+// RLIM_INFINITY, so memory quotas use RLIMIT_DATA and fail closed if refused.
+const RLIMIT_CPU: i64 = 0
+const RLIMIT_DATA: i64 = 2
+const RLIMIT_NOFILE: i64 = 8
+const RLIMIT_STRUCT_SIZE: i64 = 16
 
 // The Mach-O linker selects the $INODE64 entry points on Intel.
 // struct stat (144 bytes) has dev_t i32, mode_t u16 and ino_t u64.
@@ -2027,6 +2037,51 @@ pub fn grace_sys_env_entries() -> StrVec {
 }
 
 pub fn grace_sys_setsid() -> i64 { c_int(setsid()) }
+
+// Reads the current `{ rlim_cur, rlim_max }` pair for `resource` into `rlim`.
+fn darwin_get_rlimit(resource: i64, rlim: i64) -> bool {
+    __mem.store_i64(rlim, 0, 0)
+    __mem.store_i64(rlim, 8, 0)
+    c_int(getrlimit(resource, rlim)) == 0
+}
+
+// Lowers both soft and hard limits of `resource` to `value` (positive i64).
+// `RLIM_INFINITY` is `~0u64`, which reads back as `-1` in i64.
+fn darwin_lower_rlimit(resource: i64, value: i64) -> bool {
+    let rlim = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
+    if !darwin_get_rlimit(resource, rlim) { return false }
+    let hard = __mem.load_i64(rlim, 8)
+    if value > hard { return false }
+    __mem.store_i64(rlim, 0, value)
+    __mem.store_i64(rlim, 8, value)
+    c_int(setrlimit(resource, rlim)) == 0
+}
+
+/// Applies explicit process-level resource quotas on macOS/iOS via libSystem
+/// `getrlimit` + `setrlimit`. Every requested limit is pre-checked against the
+/// current hard limit before any is lowered; returns `1` only if all requested
+/// limits succeeded, and `0` on any unsupported or failing limit (fail-closed).
+/// Modern macOS rejects lowering `RLIMIT_DATA` from `RLIM_INFINITY` with
+/// `EINVAL`, so `max_rss_bytes` fails closed there rather than being ignored.
+pub fn grace_sys_set_resource_limits(
+    max_rss_bytes: i64,
+    max_cpu_seconds: i64,
+    max_open_files: i64,
+) -> i64 {
+    if max_rss_bytes < 0 || max_cpu_seconds < 0 || max_open_files < 0 { return 0 }
+    if max_rss_bytes == 0 && max_cpu_seconds == 0 && max_open_files == 0 { return 1 }
+    let rlim = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
+    if max_rss_bytes > 0 &&
+        (!darwin_get_rlimit(RLIMIT_DATA, rlim) || max_rss_bytes > __mem.load_i64(rlim, 8)) { return 0 }
+    if max_cpu_seconds > 0 &&
+        (!darwin_get_rlimit(RLIMIT_CPU, rlim) || max_cpu_seconds > __mem.load_i64(rlim, 8)) { return 0 }
+    if max_open_files > 0 &&
+        (!darwin_get_rlimit(RLIMIT_NOFILE, rlim) || max_open_files > __mem.load_i64(rlim, 8)) { return 0 }
+    if max_rss_bytes > 0 && !darwin_lower_rlimit(RLIMIT_DATA, max_rss_bytes) { return 0 }
+    if max_cpu_seconds > 0 && !darwin_lower_rlimit(RLIMIT_CPU, max_cpu_seconds) { return 0 }
+    if max_open_files > 0 && !darwin_lower_rlimit(RLIMIT_NOFILE, max_open_files) { return 0 }
+    1
+}
 
 pub fn grace_sys_ignore_sigpipe() {
     let _ = signal(13, 1) // SIGPIPE = 13, SIG_IGN = 1
