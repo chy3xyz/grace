@@ -6,7 +6,7 @@ use std.fs
 use std.sys
 use std.json
 use std.json.{JsonDoc}
-use std.collections.{Dict}
+use std.collections.{Dict, StrMap}
 use compiler.ast.*
 use compiler.parser.*
 use compiler.derive.{expand_derives_and_comptime, expand_comptime_for_post_mono}
@@ -545,17 +545,18 @@ fn lsp_is_ident_char(c: i64) -> bool {
 }
 
 fn lsp_line_bounds(src: str, line_no: i64) -> (i64, i64) {
+    if line_no < 0 { return (-1, -1) }
+    let bsrc = Bytes.from_str(src)
+    let n = bsrc.len()
     var line: i64 = 0
     var ls: i64 = 0
-    var i: i64 = 0
-    let n = str.len(src)
-    while i <= n {
-        if i == n || str.byte_at(src, i) == 10 {
-            if line == line_no { return (ls, i) }
-            line += 1
-            ls = i + 1
-        }
-        i += 1
+    while ls <= n {
+        let nl = if ls < n { bsrc.find_byte(10, ls) } else { -1 }
+        let le = if nl >= 0 { nl } else { n }
+        if line == line_no { return (ls, le) }
+        if nl < 0 { break }
+        line += 1
+        ls = nl + 1
     }
     (-1, -1)
 }
@@ -1808,13 +1809,20 @@ fn lsp_send_empty_locations(id: i64) {
 /// docs, then bounded package files on disk (each URI appears at most once).
 fn lsp_ref_doc_uris(active_uri: str) -> StrVec with fs.Read {
     var uris = StrVec.with_capacity(32)
-    if str.len(active_uri) > 0 { uris.push(active_uri) }
+    var seen = StrMap.with_capacity(256)
+    if str.len(active_uri) > 0 {
+        uris.push(active_uri)
+        seen.insert(active_uri, 1)
+    }
     lsp_docs_ensure()
     let open = g_lsp_docs.keys()
     var i: i64 = 0
     while i < open.len() && uris.len() < 260 {
         let u = open.get(i)
-        if str.ends_with(u, ".grace") && !str.eq(u, active_uri) { uris.push(u) }
+        if str.ends_with(u, ".grace") && !seen.contains(u) {
+            uris.push(u)
+            seen.insert(u, 1)
+        }
         i += 1
     }
     var self_path = if str.len(active_uri) > 0 { lsp_uri_to_path(active_uri) } else { "" }
@@ -1831,15 +1839,10 @@ fn lsp_ref_doc_uris(active_uri: str) -> StrVec with fs.Read {
             let norm = str.replace_all(f, "\\", "/")
             if str.ends_with(norm, ".grace") && !lsp_should_skip_path(norm) {
                 let furi = lsp_path_to_uri(f)
-                var dup = false
-                var j: i64 = 0
-                while j < uris.len() {
-                    if str.eq(uris.get(j), furi) { dup = true; break }
-                    j += 1
-                }
-                if !dup {
+                if !seen.contains(furi) {
                     scanned += 1
                     uris.push(furi)
+                    seen.insert(furi, 1)
                 }
             }
             fi += 1
@@ -2015,8 +2018,10 @@ fn lsp_workspace_symbols(id: i64, query: str) with fs.Read {
 
 static mut g_sem_syms: StrVec = 0
 static mut g_sem_imports: StrVec = 0
-static mut g_sem_files: StrVec = 0    // uri \t module
+static mut g_sem_files: StrVec = 0     // uri \t module
 static mut g_sem_canonical: StrVec = 0 // realpath \t uri
+static mut g_sem_file_mod: Dict = 0    // uri -> module
+static mut g_sem_src_cache: Dict = 0   // uri -> indexed source text
 static mut g_sem_init: i64 = 0
 static mut g_sem_active_uri: str = ""
 static mut g_sem_enabled: i64 = 0
@@ -2026,6 +2031,7 @@ static mut g_sem_built_root: str = ""
 struct LspSemCursor {
     in_code: bool,
     shadowed: bool,
+    fail_closed: bool,
     word: str,
     qual: str,
     is_use_alias: bool,
@@ -2039,23 +2045,38 @@ fn lsp_sem_ensure() {
         g_sem_imports = StrVec.with_capacity(64)
         g_sem_files = StrVec.with_capacity(64)
         g_sem_canonical = StrVec.with_capacity(64)
+        g_sem_file_mod = Dict.with_capacity(64)
+        g_sem_src_cache = Dict.with_capacity(64)
         g_sem_init = 1
         g_sem_dirty = 1
     }
 }
 
-fn lsp_sem_module_for_uri(uri: str) -> str with fs.Read {
-    let path = lsp_uri_to_path(uri)
-    if str.len(path) == 0 { return "" }
-    let rp = fs.realpath(path)
-    let norm = str.replace_all(if str.len(rp) > 0 { rp } else { path }, "\\", "/")
+fn lsp_sem_src_get(uri: str) -> (bool, str) with fs.Read {
+    lsp_docs_ensure()
+    if g_lsp_docs.contains(uri) {
+        return (true, g_lsp_docs.get(uri))
+    }
+    lsp_sem_ensure()
+    if g_sem_src_cache.contains(uri) {
+        return (true, g_sem_src_cache.get(uri))
+    }
+    lsp_doc_get(uri)
+}
+
+fn lsp_sem_module_for_norm(norm: str, mut root_cache: Dict) -> str with fs.Read {
+    if str.len(norm) == 0 { return "" }
     let root = pkg_find_root(norm)
     var rel = norm
     if str.len(root) > 0 {
-        let rrp = fs.realpath(root)
-        var rnorm = str.replace_all(if str.len(rrp) > 0 { rrp } else { root }, "\\", "/")
-        while str.len(rnorm) > 1 && str.ends_with(rnorm, "/") {
-            rnorm = str.slice(rnorm, 0, str.len(rnorm) - 1)
+        var rnorm = root_cache.get(root)
+        if str.len(rnorm) == 0 {
+            let rrp = fs.realpath(root)
+            rnorm = str.replace_all(if str.len(rrp) > 0 { rrp } else { root }, "\\", "/")
+            while str.len(rnorm) > 1 && str.ends_with(rnorm, "/") {
+                rnorm = str.slice(rnorm, 0, str.len(rnorm) - 1)
+            }
+            root_cache.set(root, rnorm)
         }
         if str.eq(rnorm, "/") {
             if str.starts_with(norm, "/") {
@@ -2092,6 +2113,11 @@ fn lsp_sem_build(active_uri: str) with fs.Read {
     g_sem_imports.clear()
     g_sem_files.clear()
     g_sem_canonical.clear()
+    g_sem_file_mod.clear()
+    g_sem_src_cache.clear()
+    sem_reset()
+    var seen_real = StrMap.with_capacity(256)
+    var root_cache = Dict.with_capacity(8)
     let uris = lsp_ref_doc_uris(active_uri)
     var ui: i64 = 0
     while ui < uris.len() && ui < 260 && g_sem_syms.len() < 12000 {
@@ -2099,19 +2125,19 @@ fn lsp_sem_build(active_uri: str) with fs.Read {
         let path = lsp_uri_to_path(u)
         let rp = if str.len(path) > 0 { fs.realpath(path) } else { "" }
         let real = if str.len(rp) > 0 { rp } else { u }
-        var dup = false
-        var ci: i64 = 0
-        while ci < g_sem_canonical.len() {
-            if str.eq(lsp_sem_field(g_sem_canonical.get(ci), 0), real) { dup = true; break }
-            ci += 1
-        }
-        if !dup {
+        if !seen_real.contains(real) {
             let dr = lsp_doc_get(u)
             if dr.0 {
-                let module = lsp_sem_module_for_uri(u)
+                let norm = if str.len(path) > 0 {
+                    str.replace_all(if str.len(rp) > 0 { rp } else { path }, "\\", "/")
+                } else { "" }
+                let module = lsp_sem_module_for_norm(norm, mut root_cache)
                 if str.len(module) > 0 {
+                    seen_real.insert(real, 1)
                     g_sem_canonical.push(str.concat(real, str.concat("\t", u)))
                     g_sem_files.push(str.concat(u, str.concat("\t", module)))
+                    g_sem_file_mod.set(u, module)
+                    g_sem_src_cache.set(u, dr.1)
                     sem_index_file(u, module, dr.1, mut g_sem_syms, mut g_sem_imports)
                 }
             }
@@ -2124,26 +2150,42 @@ fn lsp_sem_build(active_uri: str) with fs.Read {
 }
 
 fn lsp_sem_file_module(uri: str) -> str {
+    lsp_sem_ensure()
+    g_sem_file_mod.get(uri)
+}
+
+fn lsp_sem_field(rec: str, idx: i64) -> str {
+    if idx < 0 { return "" }
+    let n = str.len(rec)
+    var cur: i64 = 0
+    var st: i64 = 0
     var i: i64 = 0
-    while i < g_sem_files.len() {
-        let rec = g_sem_files.get(i)
-        let tab = str.find(rec, "\t")
-        let u = str.slice(rec, 0, tab)
-        if str.eq(u, uri) { return str.slice(rec, tab + 1, str.len(rec)) }
+    while i <= n {
+        if i == n || str.byte_at(rec, i) == 9 {
+            if cur == idx { return str.slice(rec, st, i) }
+            cur += 1
+            st = i + 1
+        }
         i += 1
     }
     ""
 }
 
-fn lsp_sem_field(rec: str, idx: i64) -> str {
-    let parts = str.split(rec, "\t")
-    if idx < 0 || idx >= parts.len() { return "" }
-    parts.get(idx)
+/// True when a non-range member/variant dot `.` immediately precedes the
+/// identifier at byte offset `wst` (distinguishing `.Variant`, `get_box().m()`,
+/// and `arr[0].m()` from range operators `0..hi` / `..hi`).
+fn lsp_sem_has_leading_dot(raw: str, wst: i64) -> bool {
+    var p = wst - 1
+    while p >= 0 && (str.byte_at(raw, p) == 32 || str.byte_at(raw, p) == 9) {
+        p -= 1
+    }
+    p >= 0 && str.byte_at(raw, p) == 46 && !(p >= 1 && str.byte_at(raw, p - 1) == 46)
 }
 
 /// Extracts the full dotted qualifier chain immediately preceding `.word`
 /// starting at byte offset `wst` (e.g. `sub2.util` for `sub2.util.foo`,
-/// `lib.Point` for `lib.Point.origin`, `""` for `..foo` or `.Some`).
+/// `lib.Point` for `lib.Point.origin`, `""` for `..foo`, `.Some`,
+/// `get_box().foo`, or chained `get_box().lib.foo`).
 fn lsp_sem_dotted_qual(raw: str, wst: i64) -> str {
     if wst <= 1 || str.byte_at(raw, wst - 1) != 46 { return "" }
     let end_q = wst - 1
@@ -2157,7 +2199,29 @@ fn lsp_sem_dotted_qual(raw: str, wst: i64) -> str {
         }
         break
     }
-    if cur < end_q { str.slice(raw, cur, end_q) } else { "" }
+    if cur < end_q {
+        if lsp_sem_has_leading_dot(raw, cur) { return "" }
+        return str.slice(raw, cur, end_q)
+    }
+    ""
+}
+
+fn lsp_sem_is_decl_kw(w: str) -> bool {
+    str.eq(w, "fn") || str.eq(w, "struct") || str.eq(w, "enum") ||
+    str.eq(w, "trait") || str.eq(w, "const") || str.eq(w, "static") ||
+    str.eq(w, "type") || str.eq(w, "effect") || str.eq(w, "union")
+}
+
+fn lsp_sem_src_has_any_alias(src: str, aliases: str) -> bool {
+    let n = str.len(aliases)
+    var p: i64 = 0
+    while p < n {
+        var e = p
+        while e < n && str.byte_at(aliases, e) != 9 { e += 1 }
+        if e > p && str.contains(src, str.slice(aliases, p, e)) { return true }
+        p = e + 1
+    }
+    false
 }
 
 fn lsp_sem_first_segment(path: str) -> str {
@@ -2167,11 +2231,13 @@ fn lsp_sem_first_segment(path: str) -> str {
 
 /// Scans `src` from line 0 through `target_line` with full lexical comment/
 /// string/char-literal tracking, local binding scope tracking (`fn` params,
-/// `let`, `var`, `for`, block `use`), and `use` import-list context.
+/// `let`, `var`, `for`, block `use`), `enum` body / `impl` header tracking,
+/// and `use` import-list context.
 fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCursor {
     var res = LspSemCursor {
         in_code: false,
         shadowed: false,
+        fail_closed: false,
         word: "",
         qual: "",
         is_use_alias: false,
@@ -2186,6 +2252,17 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
     var fn_param_paren_depth: i64 = 0
     var pending_fn_params = StrVec.with_capacity(8)
     var pending_extern = false
+    var pending_enum = false
+    var enum_body_depth: i64 = -1
+    var enum_paren_depth: i64 = 0
+    var enum_bracket_depth: i64 = 0
+    var enum_after_eq = false
+    var pending_impl = false
+    var pending_impl_target = ""
+    var impl_hdr_bracket: i64 = 0
+    var impl_body_depth: i64 = -1
+    var impl_target = ""
+    var pending_decl_name = false
     var pending_let_name = ""
     var pending_let_depth: i64 = -1
     var pending_let_col: i64 = -1
@@ -2206,12 +2283,18 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
         var cursor_checked = false
         pending_let_col = -1
         pending_for_col = -1
+        pending_decl_name = false
         if !in_use_brace {
             in_use_stmt = false
             use_path_buf = ""
             use_last_mod = ""
             use_last_sym = ""
             use_after_as = false
+        }
+        if enum_body_depth > 0 && st.brace_depth == enum_body_depth &&
+           enum_paren_depth == 0 && enum_bracket_depth == 0
+        {
+            enum_after_eq = false
         }
         let in_code = st.comment_depth == 0 && !st.in_str && !st.in_triple_str
         let any_decl = if in_code && fn_param_paren_depth == 0 && !in_use_brace {
@@ -2228,6 +2311,19 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
             pending_fn_active = false
             pending_fn_seen_lparen = false
             pending_fn_params.clear()
+        }
+        if pending_enum && in_code && fn_param_paren_depth == 0 &&
+           ((str.len(any_decl.kw) > 0 && !str.eq(any_decl.kw, "enum")) || lsp_line_starts_non_decl_item(ln))
+        {
+            pending_enum = false
+        }
+        if pending_impl && in_code && fn_param_paren_depth == 0 &&
+           ((str.len(any_decl.kw) > 0 && !str.eq(any_decl.kw, "impl")) ||
+            (lsp_line_starts_non_decl_item(ln) && !lsp_starts_word(ln, lsp_skip_ws(ln, 0), "impl")))
+        {
+            pending_impl = false
+            pending_impl_target = ""
+            impl_hdr_bracket = 0
         }
         var fn_header_name_end: i64 = -1
         if in_code && fn_param_paren_depth == 0 && str.eq(any_decl.kw, "fn") {
@@ -2326,27 +2422,72 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                 cursor_checked = true
             }
             if c == 40 {
+                pending_decl_name = false
                 if pending_fn_active && i >= fn_header_name_end &&
                    (!pending_fn_seen_lparen || fn_param_paren_depth > 0)
                 {
                     pending_fn_seen_lparen = true
                     fn_param_paren_depth += 1
                 }
+                if enum_body_depth > 0 && st.brace_depth >= enum_body_depth {
+                    enum_paren_depth += 1
+                }
                 i += 1
                 continue
             }
             if c == 41 {
+                pending_decl_name = false
                 if fn_param_paren_depth > 0 { fn_param_paren_depth -= 1 }
+                if enum_body_depth > 0 && enum_paren_depth > 0 { enum_paren_depth -= 1 }
                 i += 1
                 continue
             }
-            if c == 44 && in_use_brace {
-                use_after_as = false
-                use_last_sym = ""
+            if c == 91 {
+                pending_decl_name = false
+                if pending_impl { impl_hdr_bracket += 1 }
+                if enum_body_depth > 0 && st.brace_depth >= enum_body_depth {
+                    enum_bracket_depth += 1
+                }
+                i += 1
+                continue
+            }
+            if c == 93 {
+                pending_decl_name = false
+                if pending_impl && impl_hdr_bracket > 0 { impl_hdr_bracket -= 1 }
+                if enum_body_depth > 0 && enum_bracket_depth > 0 { enum_bracket_depth -= 1 }
+                i += 1
+                continue
+            }
+            if c == 61 {
+                pending_decl_name = false
+                if enum_body_depth > 0 && st.brace_depth == enum_body_depth &&
+                   enum_paren_depth == 0 && enum_bracket_depth == 0
+                {
+                    enum_after_eq = true
+                }
+                i += 1
+                continue
+            }
+            if c == 44 {
+                pending_decl_name = false
+                if in_use_brace {
+                    use_after_as = false
+                    use_last_sym = ""
+                }
+                if enum_body_depth > 0 && st.brace_depth == enum_body_depth &&
+                   enum_paren_depth == 0 && enum_bracket_depth == 0
+                {
+                    enum_after_eq = false
+                }
                 i += 1
                 continue
             }
             if c == 59 {
+                pending_decl_name = false
+                pending_enum = false
+                pending_impl = false
+                pending_impl_target = ""
+                impl_hdr_bracket = 0
                 if pending_fn_active && fn_param_paren_depth == 0 {
                     pending_fn_active = false
                     pending_fn_seen_lparen = false
@@ -2369,7 +2510,6 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                 let wst = i
                 while i < n && lsp_is_ident_char(str.byte_at(ln, i)) { i += 1 }
                 let w = str.slice(ln, wst, i)
-                var qual = lsp_sem_dotted_qual(ln, wst)
                 var is_use_alias = false
                 var use_alias_target = ""
                 if st.brace_depth == 0 && !in_use_stmt && !in_use_brace && str.eq(w, "use") {
@@ -2387,6 +2527,7 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                     continue
                 }
                 if in_use_stmt || in_use_brace {
+                    var qual = lsp_sem_dotted_qual(ln, wst)
                     if str.eq(w, "as") {
                         use_after_as = true
                     } else if in_use_brace {
@@ -2430,6 +2571,37 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                     }
                     continue
                 }
+                var is_inline_decl_name = false
+                if pending_decl_name {
+                    if str.eq(w, "mut") {
+                        // `static mut NAME`: keep pending_decl_name active for NAME.
+                    } else {
+                        is_inline_decl_name = true
+                        pending_decl_name = false
+                    }
+                } else if lsp_sem_is_decl_kw(w) {
+                    let nxt = lsp_skip_ws(ln, i)
+                    if nxt < n && lsp_is_ident_char(str.byte_at(ln, nxt)) {
+                        pending_decl_name = true
+                        if str.eq(w, "enum") && enum_body_depth < 0 {
+                            pending_enum = true
+                        } else if str.eq(w, "fn") && fn_param_paren_depth == 0 {
+                            pending_fn_active = true
+                            pending_fn_seen_lparen = false
+                            pending_fn_params.clear()
+                            fn_header_name_end = nxt
+                        }
+                    }
+                }
+                if st.brace_depth == 0 && str.eq(w, "impl") {
+                    pending_impl = true
+                    pending_impl_target = ""
+                    impl_hdr_bracket = 0
+                } else if pending_impl && impl_hdr_bracket == 0 &&
+                          !str.eq(w, "for") && !str.eq(w, "where") && !str.eq(w, "pub")
+                {
+                    pending_impl_target = w
+                }
                 var is_local_binding_here = false
                 if pending_fn_active && fn_param_paren_depth == 1 {
                     let q = lsp_skip_ws(ln, i)
@@ -2461,22 +2633,46 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                 if wst == pending_let_col || wst == pending_for_col {
                     is_local_binding_here = true
                 }
-                let is_decl_here = str.len(any_decl.kw) > 0 && wst == any_decl.col && str.eq(any_decl.name, w)
-                var shadowed = false
-                if str.len(qual) == 0 {
-                    shadowed = !is_decl_here && (
-                        is_local_binding_here ||
-                        lsp_local_shadowed(locals, w, st.brace_depth) ||
-                        (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, w))
-                    )
-                } else {
-                    let qroot = lsp_sem_first_segment(qual)
-                    shadowed = lsp_local_shadowed(locals, qroot, st.brace_depth) ||
-                        (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, qroot))
-                }
                 if !cursor_checked && line == target_line && wst <= target_bcol && target_bcol <= i {
+                    var qual = lsp_sem_dotted_qual(ln, wst)
+                    let leading_dot = lsp_sem_has_leading_dot(ln, wst)
+                    let is_decl_here = is_inline_decl_name ||
+                        (str.len(any_decl.kw) > 0 && wst == any_decl.col && str.eq(any_decl.name, w))
+                    if is_decl_here && impl_body_depth > 0 && st.brace_depth == impl_body_depth &&
+                       str.len(impl_target) > 0 && str.len(qual) == 0
+                    {
+                        qual = impl_target
+                    }
+                    let in_enum_variant = !is_decl_here && enum_body_depth > 0 &&
+                        st.brace_depth == enum_body_depth &&
+                        enum_paren_depth == 0 && enum_bracket_depth == 0 && !enum_after_eq
+                    var is_field_label = false
+                    if !is_decl_here && str.len(qual) == 0 {
+                        let after_ws = lsp_skip_ws(ln, i)
+                        if after_ws < n && str.byte_at(ln, after_ws) == 58 {
+                            if !(after_ws + 1 < n && str.byte_at(ln, after_ws + 1) == 58) {
+                                is_field_label = true
+                            }
+                        }
+                    }
+                    let fail_closed = (str.len(qual) == 0 && leading_dot) || in_enum_variant || is_field_label
+                    var shadowed = false
+                    if str.len(qual) == 0 {
+                        shadowed = !is_decl_here && (
+                            is_local_binding_here ||
+                            lsp_local_shadowed(locals, w, st.brace_depth) ||
+                            (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, w))
+                        )
+                    } else {
+                        let qroot = lsp_sem_first_segment(qual)
+                        shadowed = !is_decl_here && (
+                            lsp_local_shadowed(locals, qroot, st.brace_depth) ||
+                            (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, qroot))
+                        )
+                    }
                     res.in_code = true
                     res.shadowed = shadowed
+                    res.fail_closed = fail_closed
                     res.word = w
                     res.qual = qual
                     res.byte_col = wst
@@ -2485,6 +2681,7 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                 continue
             }
             if c == 123 {
+                pending_decl_name = false
                 if in_use_stmt && st.brace_depth == 0 {
                     in_use_brace = true
                     use_brace_mod = use_path_buf
@@ -2499,6 +2696,20 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                     pending_extern = false
                 }
                 st.brace_depth += 1
+                if pending_enum {
+                    enum_body_depth = st.brace_depth
+                    enum_paren_depth = 0
+                    enum_bracket_depth = 0
+                    enum_after_eq = false
+                    pending_enum = false
+                }
+                if pending_impl {
+                    impl_body_depth = st.brace_depth
+                    impl_target = pending_impl_target
+                    pending_impl = false
+                    pending_impl_target = ""
+                    impl_hdr_bracket = 0
+                }
                 if pending_fn_active && fn_param_paren_depth == 0 {
                     let fk = lsp_depth_key(st.brace_depth)
                     var pi: i64 = 0
@@ -2520,6 +2731,7 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                 continue
             }
             if c == 125 {
+                pending_decl_name = false
                 if in_use_brace && st.brace_depth == 1 {
                     in_use_brace = false
                     in_use_stmt = false
@@ -2542,10 +2754,21 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
                     lsp_locals_pop_depth(mut locals, st.brace_depth)
                     st.brace_depth -= 1
                 }
+                if enum_body_depth > 0 && st.brace_depth < enum_body_depth {
+                    enum_body_depth = -1
+                    enum_paren_depth = 0
+                    enum_bracket_depth = 0
+                    enum_after_eq = false
+                }
+                if impl_body_depth > 0 && st.brace_depth < impl_body_depth {
+                    impl_body_depth = -1
+                    impl_target = ""
+                }
                 if st.brace_depth == 0 { st.in_extern_block = false }
                 i += 1
                 continue
             }
+            if c != 32 && c != 9 { pending_decl_name = false }
             i += 1
         }
         if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
@@ -2566,7 +2789,7 @@ fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCur
 }
 
 fn lsp_sem_resolve_cursor(uri: str, cur: LspSemCursor) -> str {
-    if !cur.in_code || cur.shadowed { return "" }
+    if !cur.in_code || cur.shadowed || cur.fail_closed { return "" }
     if cur.is_use_alias && str.len(cur.use_alias_target) > 0 {
         if str.len(sem_decl_record(mut g_sem_syms, cur.use_alias_target)) > 0 {
             return str.slice(cur.use_alias_target, 0, str.len(cur.use_alias_target))
@@ -2579,7 +2802,7 @@ fn lsp_sem_resolve_cursor(uri: str, cur: LspSemCursor) -> str {
 }
 
 fn lsp_sem_ambiguous_cursor(uri: str, cur: LspSemCursor) -> bool {
-    if !cur.in_code || cur.shadowed || cur.is_use_alias { return false }
+    if !cur.in_code || cur.shadowed || cur.fail_closed || cur.is_use_alias { return false }
     if str.len(cur.word) == 0 || !lsp_valid_rename_name(cur.word) || lsp_is_keyword(cur.word) { return false }
     let module = lsp_sem_file_module(uri)
     sem_is_ambiguous(uri, module, cur.word, cur.qual, mut g_sem_syms, mut g_sem_imports)
@@ -2603,11 +2826,12 @@ fn lsp_sem_empty_changes(id: i64) {
 
 /// Emits a `Location` JSON object for a canonical semantic symbol key.
 /// Returns true when handled semantically (including fail-closed `null` on
-/// comment/string cursors, shadowed locals, ambiguity, or unresolved qualified
+/// comment/string cursors, shadowed locals, leading-dot member/variant
+/// accesses, enum variants, field labels, ambiguity, or unresolved qualified
 /// references like `bogus.foo`).
 fn lsp_sem_definition(id: i64, uri: str, src: str, line: i64, col: i64) -> bool with fs.Read {
     let cur = lsp_sem_cursor_info(src, line, col)
-    if !cur.in_code || cur.shadowed {
+    if !cur.in_code || cur.shadowed || cur.fail_closed {
         lsp_sem_null_result(id)
         return true
     }
@@ -2647,12 +2871,52 @@ fn lsp_sem_definition(id: i64, uri: str, src: str, line: i64, col: i64) -> bool 
     true
 }
 
+/// Emits a `Hover` JSON object for a canonical semantic symbol key.
+/// Fails closed (`null`) on comment/string cursors, shadowed locals,
+/// leading-dot member/variant accesses, enum variants, field labels,
+/// ambiguity, or unresolved qualifiers.
+fn lsp_sem_hover(id: i64, uri: str, src: str, line: i64, col: i64) -> bool with fs.Read {
+    let cur = lsp_sem_cursor_info(src, line, col)
+    if !cur.in_code || cur.shadowed || cur.fail_closed {
+        lsp_sem_null_result(id)
+        return true
+    }
+    if lsp_sem_ambiguous_cursor(uri, cur) {
+        lsp_sem_null_result(id)
+        return true
+    }
+    let key = lsp_sem_resolve_cursor(uri, cur)
+    if str.len(key) == 0 {
+        if str.len(cur.qual) > 0 {
+            lsp_sem_null_result(id)
+            return true
+        }
+        return false
+    }
+    let rec = sem_decl_record(mut g_sem_syms, key)
+    if str.len(rec) == 0 { return false }
+    let duri = lsp_sem_field(rec, 0)
+    let dline = str.parse_i64_or(lsp_sem_field(rec, 5), 0)
+    let dr = lsp_sem_src_get(duri)
+    var text = if dr.0 { str.trim(lsp_line_slice(dr.1, dline)) } else { "" }
+    if str.len(text) == 0 { text = key }
+    var sb = StringBuilder.with_capacity(256)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":{\"contents\":{\"kind\":\"plaintext\",\"value\":\"")
+    sb.push_str(lsp_json_escape(text))
+    sb.push_str("\"}}}")
+    lsp_send(sb.finish())
+    true
+}
+
 /// Collects all scope-aware canonical references to `key` across the semantic
 /// index. Respects local bindings (`let`/`var`/`for`/params), skips comments/
-/// strings/char literals, requires strict scoped resolution (imports/qualifier/
-/// same-module/unambiguous glob), and preserves explicit `as` aliases when
-/// `for_rename` is true. Returns `line\tutf16_col\turi\tword_len` records;
-/// bounded to 500 hits.
+/// strings/char literals, leading-dot member/variant accesses, enum variant
+/// declarations, and struct field labels, requires strict scoped resolution
+/// (imports/qualifier/same-module/unambiguous glob), and preserves explicit
+/// `as` aliases when `for_rename` is true. Returns `line\tutf16_col\turi\tword_len`
+/// records; bounded to 500 hits.
 fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVec with fs.Read {
     var hits = StrVec.with_capacity(32)
     let drec = sem_decl_record(mut g_sem_syms, key)
@@ -2666,8 +2930,15 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
         let tab = str.find(frec, "\t")
         let u = str.slice(frec, 0, tab)
         let module = str.slice(frec, tab + 1, str.len(frec))
-        let dr = lsp_doc_get(u)
+        let file_aliases = if for_rename { "" } else { sem_file_aliases_for_key(mut g_sem_imports, u, key) }
+        let dr = lsp_sem_src_get(u)
         if dr.0 {
+            let has_candidate = str.contains(dr.1, target_sym) ||
+                (!for_rename && str.len(file_aliases) > 0 && lsp_sem_src_has_any_alias(dr.1, file_aliases))
+            if !has_candidate {
+                fi += 1
+                continue
+            }
             var locals = StrVec.with_capacity(32)
             var st = lsp_scan_state_new()
             var pending_fn_active = false
@@ -2675,6 +2946,12 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
             var fn_param_paren_depth: i64 = 0
             var pending_fn_params = StrVec.with_capacity(8)
             var pending_extern = false
+            var pending_enum = false
+            var enum_body_depth: i64 = -1
+            var enum_paren_depth: i64 = 0
+            var enum_bracket_depth: i64 = 0
+            var enum_after_eq = false
+            var pending_decl_name = false
             var pending_let_name = ""
             var pending_let_depth: i64 = -1
             var pending_let_col: i64 = -1
@@ -2693,12 +2970,18 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                 let n = str.len(raw)
                 pending_let_col = -1
                 pending_for_col = -1
+                pending_decl_name = false
                 if !in_use_brace {
                     in_use_stmt = false
                     use_path_buf = ""
                     use_last_mod = ""
                     use_last_sym = ""
                     use_after_as = false
+                }
+                if enum_body_depth > 0 && st.brace_depth == enum_body_depth &&
+                   enum_paren_depth == 0 && enum_bracket_depth == 0
+                {
+                    enum_after_eq = false
                 }
                 let in_code = st.comment_depth == 0 && !st.in_str && !st.in_triple_str
                 let any_decl = if in_code && fn_param_paren_depth == 0 && !in_use_brace {
@@ -2715,6 +2998,11 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                     pending_fn_active = false
                     pending_fn_seen_lparen = false
                     pending_fn_params.clear()
+                }
+                if pending_enum && in_code && fn_param_paren_depth == 0 &&
+                   ((str.len(any_decl.kw) > 0 && !str.eq(any_decl.kw, "enum")) || lsp_line_starts_non_decl_item(raw))
+                {
+                    pending_enum = false
                 }
                 var fn_header_name_end: i64 = -1
                 if in_code && fn_param_paren_depth == 0 && str.eq(any_decl.kw, "fn") {
@@ -2764,24 +3052,61 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                         }
                     }
                     if c == 40 {
+                        pending_decl_name = false
                         if pending_fn_active && i >= fn_header_name_end &&
                            (!pending_fn_seen_lparen || fn_param_paren_depth > 0)
                         {
                             pending_fn_seen_lparen = true
                             fn_param_paren_depth += 1
                         }
+                        if enum_body_depth > 0 && st.brace_depth >= enum_body_depth {
+                            enum_paren_depth += 1
+                        }
                         i += 1; continue
                     }
                     if c == 41 {
+                        pending_decl_name = false
                         if fn_param_paren_depth > 0 { fn_param_paren_depth -= 1 }
+                        if enum_body_depth > 0 && enum_paren_depth > 0 { enum_paren_depth -= 1 }
                         i += 1; continue
                     }
-                    if c == 44 && in_use_brace {
-                        use_after_as = false
-                        use_last_sym = ""
+                    if c == 91 {
+                        pending_decl_name = false
+                        if enum_body_depth > 0 && st.brace_depth >= enum_body_depth {
+                            enum_bracket_depth += 1
+                        }
+                        i += 1; continue
+                    }
+                    if c == 93 {
+                        pending_decl_name = false
+                        if enum_body_depth > 0 && enum_bracket_depth > 0 { enum_bracket_depth -= 1 }
+                        i += 1; continue
+                    }
+                    if c == 61 {
+                        pending_decl_name = false
+                        if enum_body_depth > 0 && st.brace_depth == enum_body_depth &&
+                           enum_paren_depth == 0 && enum_bracket_depth == 0
+                        {
+                            enum_after_eq = true
+                        }
+                        i += 1; continue
+                    }
+                    if c == 44 {
+                        pending_decl_name = false
+                        if in_use_brace {
+                            use_after_as = false
+                            use_last_sym = ""
+                        }
+                        if enum_body_depth > 0 && st.brace_depth == enum_body_depth &&
+                           enum_paren_depth == 0 && enum_bracket_depth == 0
+                        {
+                            enum_after_eq = false
+                        }
                         i += 1; continue
                     }
                     if c == 59 {
+                        pending_decl_name = false
+                        pending_enum = false
                         if pending_fn_active && fn_param_paren_depth == 0 {
                             pending_fn_active = false
                             pending_fn_seen_lparen = false
@@ -2803,8 +3128,6 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                         let wst = i
                         while i < n && lsp_is_ident_char(str.byte_at(raw, i)) { i += 1 }
                         let word = str.slice(raw, wst, i)
-                        let col = lsp_byte_to_utf16_col(raw, wst)
-                        var qual = lsp_sem_dotted_qual(raw, wst)
                         if st.brace_depth == 0 && !in_use_stmt && !in_use_brace && str.eq(word, "use") {
                             in_use_stmt = true
                             use_path_buf = ""
@@ -2823,17 +3146,21 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                                     } else { "" }
                                     use_after_as = false
                                     if !for_rename && str.eq(alias_tgt, key) {
+                                        let col = lsp_byte_to_utf16_col(raw, wst)
                                         let wlen = str.len(word)
                                         hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
                                             str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
                                     }
                                 } else {
                                     use_last_sym = word
-                                    let resolved = sem_resolve_scoped(u, module, word, use_brace_mod, mut g_sem_syms, mut g_sem_imports)
-                                    if str.eq(resolved, key) {
-                                        let wlen = str.len(word)
-                                        hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
-                                            str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                                    if str.eq(word, target_sym) {
+                                        let resolved = sem_resolve_scoped(u, module, word, use_brace_mod, mut g_sem_syms, mut g_sem_imports)
+                                        if str.eq(resolved, key) {
+                                            let col = lsp_byte_to_utf16_col(raw, wst)
+                                            let wlen = str.len(word)
+                                            hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                                str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                                        }
                                     }
                                 }
                             } else {
@@ -2843,20 +3170,25 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                                     } else { "" }
                                     use_after_as = false
                                     if !for_rename && str.eq(alias_tgt, key) {
+                                        let col = lsp_byte_to_utf16_col(raw, wst)
                                         let wlen = str.len(word)
                                         hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
                                             str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
                                     }
                                 } else {
-                                    if str.len(qual) > 0 {
-                                        use_path_buf = str.concat(qual, str.concat(".", word))
-                                        use_last_mod = qual
+                                    let uqual = lsp_sem_dotted_qual(raw, wst)
+                                    if str.len(uqual) > 0 {
+                                        use_path_buf = str.concat(uqual, str.concat(".", word))
+                                        use_last_mod = uqual
                                         use_last_sym = word
-                                        let resolved = sem_resolve_scoped(u, module, word, qual, mut g_sem_syms, mut g_sem_imports)
-                                        if str.eq(resolved, key) {
-                                            let wlen = str.len(word)
-                                            hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
-                                                str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                                        if str.eq(word, target_sym) {
+                                            let resolved = sem_resolve_scoped(u, module, word, uqual, mut g_sem_syms, mut g_sem_imports)
+                                            if str.eq(resolved, key) {
+                                                let col = lsp_byte_to_utf16_col(raw, wst)
+                                                let wlen = str.len(word)
+                                                hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                                    str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                                            }
                                         }
                                     } else {
                                         use_path_buf = word
@@ -2866,6 +3198,28 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                                 }
                             }
                             continue
+                        }
+                        var is_inline_decl_name = false
+                        if pending_decl_name {
+                            if str.eq(word, "mut") {
+                                // `static mut NAME`: keep pending_decl_name active for NAME.
+                            } else {
+                                is_inline_decl_name = true
+                                pending_decl_name = false
+                            }
+                        } else if lsp_sem_is_decl_kw(word) {
+                            let nxt = lsp_skip_ws(raw, i)
+                            if nxt < n && lsp_is_ident_char(str.byte_at(raw, nxt)) {
+                                pending_decl_name = true
+                                if str.eq(word, "enum") && enum_body_depth < 0 {
+                                    pending_enum = true
+                                } else if str.eq(word, "fn") && fn_param_paren_depth == 0 {
+                                    pending_fn_active = true
+                                    pending_fn_seen_lparen = false
+                                    pending_fn_params.clear()
+                                    fn_header_name_end = nxt
+                                }
+                            }
                         }
                         var is_local_binding_here = false
                         if pending_fn_active && fn_param_paren_depth == 1 {
@@ -2898,7 +3252,14 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                         if wst == pending_let_col || wst == pending_for_col {
                             is_local_binding_here = true
                         }
-                        let is_decl = str.eq(duri, u) && li == dline && col == dcol && str.eq(word, target_sym)
+                        let is_target_word = str.eq(word, target_sym)
+                        let is_target_alias = !is_target_word && !for_rename &&
+                            str.len(file_aliases) > 0 && sem_tab_list_has(file_aliases, word)
+                        if !is_target_word && !is_target_alias {
+                            continue
+                        }
+                        let col = lsp_byte_to_utf16_col(raw, wst)
+                        let is_decl = str.eq(duri, u) && li == dline && col == dcol && is_target_word
                         if is_decl {
                             if include_decl {
                                 let wlen = str.len(word)
@@ -2907,10 +3268,19 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                             }
                             continue
                         }
-                        // Skip other declaration headers (e.g. unrelated `fn`/`struct` with same name)
-                        if str.len(any_decl.kw) > 0 && wst == any_decl.col && str.eq(any_decl.name, word) {
+                        // Skip other declaration headers (including single-line `impl Boxed { pub fn shared_fn(...) }`)
+                        if is_inline_decl_name ||
+                           (str.len(any_decl.kw) > 0 && wst == any_decl.col && str.eq(any_decl.name, word))
+                        {
                             continue
                         }
+                        // Skip enum variant declarations inside `enum Name { ... }` bodies.
+                        if enum_body_depth > 0 && st.brace_depth == enum_body_depth &&
+                           enum_paren_depth == 0 && enum_bracket_depth == 0 && !enum_after_eq
+                        {
+                            continue
+                        }
+                        let qual = lsp_sem_dotted_qual(raw, wst)
                         if str.len(qual) > 0 {
                             let qroot = lsp_sem_first_segment(qual)
                             if lsp_local_shadowed(locals, qroot, st.brace_depth) ||
@@ -2925,6 +3295,8 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                                     str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
                             }
                         } else {
+                            // Fail closed on chained `.method()` / leading-dot `.Variant`.
+                            if lsp_sem_has_leading_dot(raw, wst) { continue }
                             let shadowed = is_local_binding_here ||
                                 lsp_local_shadowed(locals, word, st.brace_depth) ||
                                 (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, word))
@@ -2953,6 +3325,7 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                         continue
                     }
                     if c == 123 {
+                        pending_decl_name = false
                         if in_use_stmt && st.brace_depth == 0 {
                             in_use_brace = true
                             use_brace_mod = use_path_buf
@@ -2966,6 +3339,13 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                             pending_extern = false
                         }
                         st.brace_depth += 1
+                        if pending_enum {
+                            enum_body_depth = st.brace_depth
+                            enum_paren_depth = 0
+                            enum_bracket_depth = 0
+                            enum_after_eq = false
+                            pending_enum = false
+                        }
                         if pending_fn_active && fn_param_paren_depth == 0 {
                             let fk = lsp_depth_key(st.brace_depth)
                             var pi: i64 = 0
@@ -2986,6 +3366,7 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                         i += 1; continue
                     }
                     if c == 125 {
+                        pending_decl_name = false
                         if in_use_brace && st.brace_depth == 1 {
                             in_use_brace = false
                             in_use_stmt = false
@@ -3007,9 +3388,16 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
                             lsp_locals_pop_depth(mut locals, st.brace_depth)
                             st.brace_depth -= 1
                         }
+                        if enum_body_depth > 0 && st.brace_depth < enum_body_depth {
+                            enum_body_depth = -1
+                            enum_paren_depth = 0
+                            enum_bracket_depth = 0
+                            enum_after_eq = false
+                        }
                         if st.brace_depth == 0 { st.in_extern_block = false }
                         i += 1; continue
                     }
+                    if c != 32 && c != 9 { pending_decl_name = false }
                     i += 1
                 }
                 if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
@@ -3028,11 +3416,12 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVe
 
 /// Semantic `textDocument/references`: resolves the canonical cross-package
 /// symbol key instead of matching bare words. Fails closed (`[]`) on comment/
-/// string cursors, shadowed locals, ambiguity, or unresolved qualified names.
+/// string cursors, shadowed locals, leading-dot member/variant accesses, enum
+/// variants, field labels, ambiguity, or unresolved qualified names.
 fn lsp_sem_references(id: i64, uri: str, src: str, line: i64, col: i64,
                       include_decl: bool) -> bool with fs.Read {
     let cur = lsp_sem_cursor_info(src, line, col)
-    if !cur.in_code || cur.shadowed {
+    if !cur.in_code || cur.shadowed || cur.fail_closed {
         lsp_send_empty_locations(id)
         return true
     }
@@ -3056,11 +3445,11 @@ fn lsp_sem_references(id: i64, uri: str, src: str, line: i64, col: i64,
     var i: i64 = 0
     while i < hits.len() {
         if i > 0 { sb.push_byte(44) }
-        let h = str.split(hits.get(i), "\t")
-        let hline = h.get(0)
-        let hcol = h.get(1)
-        let huri = h.get(2)
-        let hend = str.from_i64(str.parse_i64_or(h.get(1), 0) + str.parse_i64_or(h.get(3), 0))
+        let rec = hits.get(i)
+        let hline = lsp_sem_field(rec, 0)
+        let hcol = lsp_sem_field(rec, 1)
+        let huri = lsp_sem_field(rec, 2)
+        let hend = str.from_i64(str.parse_i64_or(hcol, 0) + str.parse_i64_or(lsp_sem_field(rec, 3), 0))
         sb.push_str("{\"uri\":\"")
         sb.push_str(lsp_json_escape(huri))
         sb.push_str("\",\"range\":{\"start\":{\"line\":")
@@ -3082,7 +3471,8 @@ fn lsp_sem_references(id: i64, uri: str, src: str, line: i64, col: i64,
 /// Semantic `textDocument/rename`: rewrites every scope-aware canonical
 /// reference across indexed open and package files, preserves explicit `as`
 /// aliases, rejects comments/strings with `-32602`, and never fabricates edits
-/// on ambiguity or shadowed locals.
+/// on ambiguity, leading-dot accesses, enum variants, field labels, or
+/// shadowed locals.
 fn lsp_sem_rename(id: i64, uri: str, src: str, line: i64, col: i64,
                   new_name: str) -> bool with fs.Read {
     let cur = lsp_sem_cursor_info(src, line, col)
@@ -3095,7 +3485,7 @@ fn lsp_sem_rename(id: i64, uri: str, src: str, line: i64, col: i64,
         return true
     }
     if !lsp_valid_rename_name(new_name) || lsp_is_keyword(new_name) { return false }
-    if cur.shadowed {
+    if cur.shadowed || cur.fail_closed {
         lsp_sem_empty_changes(id)
         return true
     }
@@ -3129,8 +3519,8 @@ fn lsp_sem_rename(id: i64, uri: str, src: str, line: i64, col: i64,
         var edits = StrVec.with_capacity(16)
         var hi: i64 = 0
         while hi < hits.len() {
-            let h = str.split(hits.get(hi), "\t")
-            if str.eq(h.get(2), u) { edits.push(hits.get(hi)) }
+            let hrec = hits.get(hi)
+            if str.eq(lsp_sem_field(hrec, 2), u) { edits.push(hrec) }
             hi += 1
         }
         if edits.len() > 0 {
@@ -3141,14 +3531,16 @@ fn lsp_sem_rename(id: i64, uri: str, src: str, line: i64, col: i64,
             var ei: i64 = 0
             while ei < edits.len() {
                 if ei > 0 { sb.push_byte(44) }
-                let h = str.split(edits.get(ei), "\t")
-                let hend = str.from_i64(str.parse_i64_or(h.get(1), 0) + str.parse_i64_or(h.get(3), 0))
+                let hrec = edits.get(ei)
+                let hline = lsp_sem_field(hrec, 0)
+                let hcol = lsp_sem_field(hrec, 1)
+                let hend = str.from_i64(str.parse_i64_or(hcol, 0) + str.parse_i64_or(lsp_sem_field(hrec, 3), 0))
                 sb.push_str("{\"range\":{\"start\":{\"line\":")
-                sb.push_str(h.get(0))
+                sb.push_str(hline)
                 sb.push_str(",\"character\":")
-                sb.push_str(h.get(1))
+                sb.push_str(hcol)
                 sb.push_str("},\"end\":{\"line\":")
-                sb.push_str(h.get(0))
+                sb.push_str(hline)
                 sb.push_str(",\"character\":")
                 sb.push_str(hend)
                 sb.push_str("}},\"newText\":\"")
@@ -3174,7 +3566,7 @@ fn lsp_sem_workspace_symbols(id: i64, query: str) -> bool {
     sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     sb.push_i64(id)
     sb.push_str(",\"result\":[")
-    var seen = StrVec.with_capacity(128)
+    var seen = StrMap.with_capacity(128)
     var count: i64 = 0
     var i: i64 = 0
     while i < g_sem_syms.len() && count < 120 {
@@ -3182,19 +3574,13 @@ fn lsp_sem_workspace_symbols(id: i64, query: str) -> bool {
         let key = lsp_sem_field(rec, 1)
         let module = lsp_sem_field(rec, 2)
         let name = lsp_sem_field(rec, 3)
-        let kind = lsp_sem_field(rec, 4)
-        let tier = lsp_sem_field(rec, 7)
-        let dep = str.eq(lsp_sem_field(rec, 8), "1")
         if lsp_ws_symbol_match(module, query) || lsp_ws_symbol_match(name, query) ||
            lsp_ws_symbol_match(key, query) {
-            var dup = false
-            var j: i64 = 0
-            while j < seen.len() {
-                if str.eq(seen.get(j), key) { dup = true; break }
-                j += 1
-            }
-            if !dup {
-                seen.push(key)
+            if !seen.contains(key) {
+                seen.insert(key, 1)
+                let kind = lsp_sem_field(rec, 4)
+                let tier = lsp_sem_field(rec, 7)
+                let dep = str.eq(lsp_sem_field(rec, 8), "1")
                 let col_i = str.parse_i64_or(lsp_sem_field(rec, 6), 0)
                 let end_col = col_i + str.len(sem_last_segment(name))
                 if count > 0 { sb.push_byte(44) }
@@ -3328,9 +3714,13 @@ pub fn cmd_lsp(argc: i64) -> i64 with fs.Read {
             let line = doc.get_path_i64("params.position.line")
             let col = doc.get_path_i64("params.position.character")
             var done = false
-            if str.eq(method, "textDocument/definition") && g_sem_enabled == 1 {
+            if g_sem_enabled == 1 {
                 lsp_sem_build(uri)
-                done = lsp_sem_definition(doc.get_i64("id"), uri, src, line, col)
+                if str.eq(method, "textDocument/definition") {
+                    done = lsp_sem_definition(doc.get_i64("id"), uri, src, line, col)
+                } else {
+                    done = lsp_sem_hover(doc.get_i64("id"), uri, src, line, col)
+                }
             }
             if !done {
                 lsp_symbol_result(method, doc.get_i64("id"), uri, src, line, col)

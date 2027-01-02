@@ -19,7 +19,7 @@ Versions follow `0.minor.patch` (plus `-rc.N` pre-releases). See [RELEASING.md](
 
 ## 2. API tiers
 
-Every public surface belongs to one of three tiers. Tiers are declared in prose and documentation comments, not by a compiler attribute today.
+Every public surface belongs to one of three tiers, declared on `pub` items via the compiler-enforced `@stable`, `@experimental`, and `@internal` attributes (with untagged `pub` declarations defaulting to Stable) and mirrored in specification prose and documentation comments.
 
 | Tier | Marker | What it covers | Compatibility |
 | --- | --- | --- | --- |

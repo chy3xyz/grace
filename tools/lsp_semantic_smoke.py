@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -136,6 +137,11 @@ def main():
 
         def definition(rid, uri, pos):
             send({"jsonrpc": "2.0", "id": rid, "method": "textDocument/definition",
+                  "params": {"textDocument": {"uri": uri}, "position": pos}})
+            return next_response(rid).get("result")
+
+        def hover(rid, uri, pos):
+            send({"jsonrpc": "2.0", "id": rid, "method": "textDocument/hover",
                   "params": {"textDocument": {"uri": uri}, "position": pos}})
             return next_response(rid).get("result")
 
@@ -441,6 +447,117 @@ def main():
         ws_after_close = ws_symbols(44, "shared_helper")
         assert len(ws_after_close) >= 1, ws_after_close
         print("ok: C2 block-comment/char-literal/let-for-shadowing & M16 CLI/didClose/didSave")
+
+        # --- Chained .method(), leading-dot .Variant, enum variant, and struct field guards ---
+        dotlib = pkg / "dotlib.grace"
+        dotlib_src = (
+            "pub fn shared_fn() -> i64 { 1 }\n"
+            "pub struct Boxed { pub v: i64 }\n"
+            "impl Boxed { pub fn shared_fn(self) -> i64 { self.v } }\n"
+        )
+        dotlib.write_text(dotlib_src)
+        dotapp = pkg / "dotapp.grace"
+        dotapp_src = (
+            "use dotlib.shared_fn\n"
+            "use dotlib.Boxed\n"
+            "pub enum Kind { shared_fn, Carry(Boxed) }\n"
+            "pub struct Holder { pub shared_fn: i64 }\n"
+            "fn get_box() -> Boxed { Boxed { v: 1 } }\n"
+            "fn run_dots(arr: Vec[Boxed]) -> i64 {\n"
+            "    let a = get_box().shared_fn()\n"
+            "    let b = arr[0].shared_fn()\n"
+            "    let k: Kind = .shared_fn\n"
+            "    let h = Holder { shared_fn: shared_fn() }\n"
+            "    var s: i64 = 0\n"
+            "    for i in 0..shared_fn() { s += i }\n"
+            "    a + b + h.shared_fn + s\n"
+            "}\n"
+        )
+        dotapp.write_text(dotapp_src)
+        dotlib_uri = dotlib.as_uri()
+        dotapp_uri = dotapp.as_uri()
+        for u, txt in ((dotlib_uri, dotlib_src), (dotapp_uri, dotapp_src)):
+            send({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": u, "languageId": "grace", "version": 1, "text": txt}},
+            })
+            for msg in messages:
+                if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == u:
+                    break
+        # Chained `.method()`, leading-dot `.Variant`, enum variant, and field label must fail closed.
+        assert definition(45, dotapp_uri, {"line": 6, "character": 24}) is None, "get_box().shared_fn() def must be null"
+        assert definition(46, dotapp_uri, {"line": 7, "character": 21}) is None, "arr[0].shared_fn() def must be null"
+        assert definition(47, dotapp_uri, {"line": 8, "character": 21}) is None, ".shared_fn def must be null"
+        assert definition(48, dotapp_uri, {"line": 2, "character": 19}) is None, "enum variant shared_fn def must be null"
+        assert definition(49, dotapp_uri, {"line": 3, "character": 26}) is None, "struct field decl shared_fn def must be null"
+        assert definition(50, dotapp_uri, {"line": 9, "character": 23}) is None, "struct literal key shared_fn def must be null"
+        # Hover must also fail closed on chained/leading-dot/enum-variant sites, and resolve real calls.
+        assert hover(51, dotapp_uri, {"line": 6, "character": 24}) is None, "get_box().shared_fn() hover must be null"
+        assert hover(52, dotapp_uri, {"line": 8, "character": 21}) is None, ".shared_fn hover must be null"
+        assert hover(53, dotapp_uri, {"line": 2, "character": 19}) is None, "enum variant hover must be null"
+        hv_real = hover(54, dotapp_uri, {"line": 9, "character": 35})
+        assert hv_real and "pub fn shared_fn()" in hv_real.get("contents", {}).get("value", ""), hv_real
+        # References / rename from chained/leading-dot/enum-variant cursors fail closed.
+        assert references(55, dotapp_uri, {"line": 6, "character": 24}, True) == []
+        assert references(56, dotapp_uri, {"line": 8, "character": 21}, True) == []
+        assert references(57, dotapp_uri, {"line": 2, "character": 19}, True) == []
+        assert rename(58, dotapp_uri, {"line": 6, "character": 24}, "bad_v2") == {"changes": {}}
+        assert rename(59, dotapp_uri, {"line": 8, "character": 21}, "bad_v2") == {"changes": {}}
+        # Enum payload type `Boxed` in `Carry(Boxed)` and range bound `0..shared_fn()` still resolve!
+        d_payload = definition(60, dotapp_uri, {"line": 2, "character": 35})
+        assert d_payload and norm_uri(d_payload["uri"]) == norm_uri(dotlib_uri) and d_payload["range"]["start"]["line"] == 1, d_payload
+        d_range = definition(61, dotapp_uri, {"line": 11, "character": 18})
+        assert d_range and norm_uri(d_range["uri"]) == norm_uri(dotlib_uri) and d_range["range"]["start"]["line"] == 0, d_range
+        # Renaming dotlib.shared_fn must ONLY touch dotlib def, `use dotlib.shared_fn`,
+        # the value call in `Holder { shared_fn: shared_fn() }`, and `0..shared_fn()`.
+        ren_dot = rename(62, dotlib_uri, {"line": 0, "character": 9}, "shared_v2")
+        dot_changes = {norm_uri(k): v for k, v in (ren_dot.get("changes", {}) if ren_dot else {}).items()}
+        assert set(dot_changes) == {norm_uri(dotlib_uri), norm_uri(dotapp_uri)}, dot_changes
+        dotlib_pos = sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in dot_changes[norm_uri(dotlib_uri)])
+        dotapp_pos = sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in dot_changes[norm_uri(dotapp_uri)])
+        assert dotlib_pos == [(0, 7)], f"impl Boxed method shared_fn must not be renamed: {dotlib_pos}"
+        assert dotapp_pos == [(0, 11), (9, 32), (11, 16)], f"chained/leading-dot/enum/field sites must not be renamed: {dotapp_pos}"
+        print("ok: chained .method(), leading-dot .Variant, enum variants, and struct fields protected")
+
+    # --- Multi-file / glob-heavy performance sanity check ---
+    with tempfile.TemporaryDirectory(prefix="grace_lsp_perf_") as ptd:
+        ppkg = Path(ptd)
+        (ppkg / "package.grace").write_text('Package {\n    name: "perftest"\n}\n')
+        n_mods = 40
+        for mi in range(n_mods):
+            lines = [f"pub fn m{mi}_fn{fi}(x: i64) -> i64 {{ x + {fi} }}" for fi in range(25)]
+            (ppkg / f"m{mi}.grace").write_text("\n".join(lines) + "\n")
+        glob_uses = "\n".join(f"use m{mi}.*" for mi in range(25))
+        for ci in range(10):
+            body = "\n".join(f"    let v{k} = m0_fn0({k}) + m1_fn1({k})" for k in range(20))
+            (ppkg / f"c{ci}.grace").write_text(f"{glob_uses}\nfn call_{ci}() -> i64 {{\n{body}\n    v0\n}}\n")
+        c0_uri = (ppkg / "c0.grace").as_uri()
+        c0_src = (ppkg / "c0.grace").read_text()
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": c0_uri, "languageId": "grace", "version": 1, "text": c0_src}},
+        })
+        for msg in messages:
+            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == c0_uri:
+                break
+        # First definition triggers cold semantic build across 50 files / 1000+ symbols.
+        t0 = time.monotonic()
+        pdef1 = definition(70, c0_uri, {"line": 26, "character": 15})
+        cold_ms = (time.monotonic() - t0) * 1000.0
+        assert pdef1 and norm_uri(pdef1["uri"]) == norm_uri((ppkg / "m0.grace").as_uri()), pdef1
+        # Cached definition must be fast (<200ms even on slow CI runners).
+        t1 = time.monotonic()
+        pdef2 = definition(71, c0_uri, {"line": 26, "character": 15})
+        cached_ms = (time.monotonic() - t1) * 1000.0
+        assert pdef2 == pdef1, pdef2
+        assert cached_ms < 200.0, f"cached definition too slow: {cached_ms:.1f}ms"
+        # Cross-file references across 50 glob-heavy files must finish well under 1s.
+        t2 = time.monotonic()
+        prefs = references(72, c0_uri, {"line": 26, "character": 15}, True)
+        refs_ms = (time.monotonic() - t2) * 1000.0
+        assert len(prefs) == 1 + 10 * 20, f"expected 201 refs, got {len(prefs)}"
+        assert refs_ms < 1000.0, f"glob-heavy references too slow: {refs_ms:.1f}ms"
+        print(f"ok: glob-heavy perf sanity (cold={cold_ms:.1f}ms, cached_def={cached_ms:.1f}ms, refs={refs_ms:.1f}ms)")
 
     send({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
     assert next_response(2).get("result") is None
