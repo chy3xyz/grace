@@ -22,6 +22,7 @@ use compiler.mir_lower.*
 use compiler.mir_own.*
 use compiler.mir_opt.*
 use compiler.x64_regalloc.{x64_set_preserve_fp}
+use compiler.elf_linker.{elf_set_bt_fn_names}
 use compiler.x64_isel.*
 use compiler.elf_obj.{elf_is_static_path}
 
@@ -516,6 +517,9 @@ fn compile_program(
     var ok = false
     var t_ver2_0: i64 = 0
     var t_cg0: i64 = 0
+    // Publish MIR function names for the `.OnTrap` ELF x64 symbol table; the
+    // linker only emits the table when the runtime anchor is live in rodata.
+    elf_set_bt_fn_names(m.fn_names)
     var used_direct_shards = false
     if !emit_mir && supports_sharded {
         let rc = if lowered_sharded {

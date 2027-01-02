@@ -87,6 +87,25 @@ pub struct ElfLinkInput {
     pub static_lens: Vec[i64],
 }
 
+// Function names from the MIR module, published by compiler/native.grace for
+// the `.OnTrap` symbol table. Only read when the trap anchor is live in rodata.
+static mut g_elf_bt_fn_names: StrVec = 0
+static mut g_elf_bt_names_init: i64 = 0
+
+pub fn elf_set_bt_fn_names(names: StrVec) {
+    if g_elf_bt_names_init == 0 {
+        g_elf_bt_fn_names = StrVec.new()
+        g_elf_bt_names_init = 1
+    } else {
+        g_elf_bt_fn_names.clear()
+    }
+    var i = 0
+    while i < names.len() {
+        g_elf_bt_fn_names.push(names.get(i))
+        i += 1
+    }
+}
+
 fn elf_take_asm(take a: X64Asm) -> X64Asm { a }
 fn elf_take_bytes(take b: Bytes) -> Bytes { b }
 fn elf_take_strings(take v: StrVec) -> StrVec { v }
@@ -502,6 +521,14 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
         return Bytes.new()
     }
 
+    // Compact read-only trap symbol table: only emitted when the `.OnTrap`
+    // anchor string is live in rodata (default `.None` builds pay zero bytes).
+    let bt_anchor_off = bt_find_anchor(inp.rodata)
+    var rodata = inp.rodata
+    if bt_anchor_off >= 0 && !inp.shared {
+        rodata = bt_build_rodata(inp.rodata, inp.asm.fn_offs, g_elf_bt_fn_names, 0, 0)
+    }
+
     // 2. Collect live Grace external calls (DCE can leave dead names in ext_syms)
     var grace_ext_used = Bytes.zeroed(if inp.ext_syms.len() > 0 { inp.ext_syms.len() } else { 1 })
     var grace_ext_order = Vec[i64].new()
@@ -847,7 +874,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
 
     // 7. Determine active segments and program header count
     let base_vaddr = if inp.shared { 0 } else { ELF_BASE_VADDR }
-    let pack_ro_in_rx = !is_dyn && ro_used && (inp.rodata.len() > 0 || obj_has_ro)
+    let pack_ro_in_rx = !is_dyn && ro_used && (rodata.len() > 0 || obj_has_ro)
     let has_ro = is_dyn
     let has_rw = is_dyn || total_got > 0 || data_sz > 0 || bss_sz > 0 || obj_has_rw || has_so_init
     var phnum: i64 = 2 // PT_LOAD(RX) + PT_GNU_STACK
@@ -876,7 +903,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     // immediately before `.text` (same startup folio as `_start` + `main`) and cold
     // `.rodata` (trap strings + large embedded blobs) immediately after `.text`,
     // followed by static `.o` RX/RO (e.g. cold C archives like libquickjs.a).
-    let split_ro = pack_ro_in_rx && inp.ro_cold_split > 0 && inp.ro_cold_split < inp.rodata.len()
+    let split_ro = pack_ro_in_rx && inp.ro_cold_split > 0 && inp.ro_cold_split < rodata.len()
     var rodata_off: i64 = 0
     var rodata_vaddr: i64 = 0
     var rodata_cold_off: i64 = 0
@@ -895,11 +922,11 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     if split_ro {
         rodata_cold_off = align_up(rx_cur, 32)
         rodata_cold_vaddr = base_vaddr + rodata_cold_off
-        rx_cur = rodata_cold_off + (inp.rodata.len() - inp.ro_cold_split)
+        rx_cur = rodata_cold_off + (rodata.len() - inp.ro_cold_split)
     } else if pack_ro_in_rx {
         rodata_off = align_up(rx_cur, 32)
         rodata_vaddr = base_vaddr + rodata_off
-        rx_cur = rodata_off + inp.rodata.len()
+        rx_cur = rodata_off + rodata.len()
     }
 
     // Assign static `.o` RX section offsets & vaddrs
@@ -1011,13 +1038,13 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
                 cur += rela_plt_sz
             }
         }
-        if inp.rodata.len() > 0 || obj_has_ro {
+        if rodata.len() > 0 || obj_has_ro {
             // 32-byte alignment guarantees AVX2 aligned loads from `.rodata`
             cur = align_up(cur, 32)
         }
         rodata_off = cur
         rodata_vaddr = base_vaddr + rodata_off + seg2_vdelta
-        cur += inp.rodata.len()
+        cur += rodata.len()
         ssi = 0
         while ssi < st.sec_seg.len() {
             if st.sec_seg[ssi] == OBJ_SEG_RO {
@@ -1030,6 +1057,10 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
         }
         rodata_end = cur
         seg2_sz = cur - seg2_off
+    }
+
+    if bt_anchor_off >= 0 && !inp.shared {
+        bt_patch_symtab(mut rodata, bt_anchor_off, text_vaddr, rodata_vaddr + bt_anchor_off)
     }
 
     // Count exact `.dynamic` tag count
@@ -1272,17 +1303,17 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
     // 14. Emit [hot Grace `.rodata`], Grace `.text`, [cold Grace `.rodata`], static `.o` RX, `.plt`, and packed `.o` RO
     if split_ro {
         pad_to(mut elf, rodata_off)
-        elf.push_bytes_slice(inp.rodata, 0, inp.ro_cold_split)
+        elf.push_bytes_slice(rodata, 0, inp.ro_cold_split)
         pad_to(mut elf, text_off)
         elf.push_bytes(inp.asm.code)
         pad_to(mut elf, rodata_cold_off)
-        elf.push_bytes_slice(inp.rodata, inp.ro_cold_split, inp.rodata.len() - inp.ro_cold_split)
+        elf.push_bytes_slice(rodata, inp.ro_cold_split, rodata.len() - inp.ro_cold_split)
     } else {
         pad_to(mut elf, text_off)
         elf.push_bytes(inp.asm.code)
         if pack_ro_in_rx {
             pad_to(mut elf, rodata_off)
-            elf.push_bytes(inp.rodata)
+            elf.push_bytes(rodata)
         }
     }
     ssi = 0
@@ -1413,7 +1444,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
 
         // Grace `.rodata` + static `.o` RO sections
         pad_to(mut elf, rodata_off)
-        elf.push_bytes(inp.rodata)
+        elf.push_bytes(rodata)
         ssi = 0
         while ssi < st.sec_seg.len() {
             if st.sec_seg[ssi] == OBJ_SEG_RO {
@@ -1570,7 +1601,7 @@ pub fn elf_link_bytes(inp: ElfLinkInput, use_ret_as_exit: bool) -> Bytes {
             base = text_vaddr + inp.asm.fn_offs[sym]
         } else if kind == REL_PC32_RO || kind == REL_ABS64_RO {
             if sym < 0 || sym >= inp.ro_offs.len() || inp.ro_offs[sym] < 0 ||
-               inp.ro_offs[sym] >= inp.rodata.len()
+               inp.ro_offs[sym] >= rodata.len()
             {
                 return Bytes.new()
             }

@@ -97,12 +97,12 @@ fn frame_lines(err: str) -> i64 {
     n
 }
 
-fn is_hex_addr_line(line: str) -> bool {
+fn is_hex_prefix(line: str) -> bool {
     if !str.starts_with(line, "  #") { return false }
     let pos = str.find(line, " 0x")
     if pos < 0 { return false }
     let hex = str.slice(line, pos + 3, str.len(line))
-    if str.len(hex) != 16 { return false }
+    if str.len(hex) < 16 { return false }
     var i: i64 = 0
     while i < 16 {
         let c = str.byte_at(hex, i)
@@ -111,6 +111,46 @@ fn is_hex_addr_line(line: str) -> bool {
         i += 1
     }
     true
+}
+
+fn is_hex_addr_line(line: str) -> bool {
+    if !is_hex_prefix(line) { return false }
+    let pos = str.find(line, " 0x")
+    str.len(line) == pos + 3 + 16
+}
+
+fn is_symbolized_line(line: str) -> bool {
+    if !is_hex_prefix(line) { return false }
+    if !str.contains(line, " (+0x") || !str.ends_with(line, ")") { return false }
+    let pos = str.find(line, " 0x")
+    let after = str.slice(line, pos + 20, str.len(line))
+    let sp = str.find(after, " (+0x")
+    if sp <= 0 { return false }
+    let name = str.slice(after, 0, sp)
+    if !str.contains(name, ".") || str.contains(name, " ") { return false }
+    let delta = str.slice(after, sp + 5, str.len(after) - 1)
+    str.len(delta) >= 1
+}
+
+fn supports_symbol_bt() -> bool {
+    let os = sys.os()
+    let arch = sys.arch()
+    str.eq(os, "macos") || str.eq(os, "ios") ||
+        (str.eq(os, "linux") && str.eq(arch, "x86_64"))
+}
+
+fn binary_has_symtab(dir: str) -> bool with fs.Read {
+    let bin = fs.path_join(dir, if fs.is_file(fs.path_join(dir, "prog_dev.exe")) {
+        "prog_dev.exe"
+    } else { "prog_dev" })
+    let data = fs.read_bytes(bin)
+    let magic = 0x3154424543415247 // "GRACEBT1" little-endian
+    var off = data.find_byte(71, 0)
+    while off >= 0 && off + 8 <= data.len() {
+        if data.read_u64_le(off) == magic { return true }
+        off = data.find_byte(71, off + 1)
+    }
+    false
 }
 
 fn trap_src() -> str {
@@ -144,6 +184,8 @@ test "default manifest links no backtrace support even with GRACE_BACKTRACE=1" {
     assert str.eq(def.stderr, "grace trap [div_by_zero]: division by zero (at " +
         fs.path_join(dir, "div.grace") + ":2 | 10 / x)\n"), def.stderr
     assert !str.contains(def.stderr, "grace backtrace"), def.stderr
+    // Zero Silent Cost: no symbol table, anchor, or backtrace strings in `.None`.
+    assert !binary_has_symtab(dir), "default build linked a symbol table"
 
     let on_env = run_src(gbin, dir, "div.grace", code, "1", default_manifest)
     assert on_env.exit_code == 101, on_env.stderr
@@ -156,7 +198,7 @@ test "default manifest links no backtrace support even with GRACE_BACKTRACE=1" {
     assert str.eq(absent.stderr, def.stderr), absent.stderr
 }
 
-test "backtrace: .OnTrap with GRACE_BACKTRACE=1 prints validated return-address frames" {
+test "backtrace: .OnTrap with GRACE_BACKTRACE=1 prints validated symbolized frames" {
     let dir = fresh_dir("on")
     defer { let _ = fs.remove_all(dir) }
     let gbin = grace_bin()
@@ -183,16 +225,28 @@ test "backtrace: .OnTrap with GRACE_BACKTRACE=1 prints validated return-address 
     assert str.contains(on.stderr, "grace backtrace (GRACE_BACKTRACE=1"), on.stderr
     let lines = str.split(on.stderr, "\n")
     assert frame_lines(on.stderr) >= 3, on.stderr
+    var sym_frames: i64 = 0
     var i: i64 = 0
     while i < lines.len() {
         if str.starts_with(lines.get(i), "  #") {
-            assert is_hex_addr_line(lines.get(i)), lines.get(i)
+            assert is_hex_addr_line(lines.get(i)) || is_symbolized_line(lines.get(i)), lines.get(i)
+            if is_symbolized_line(lines.get(i)) { sym_frames += 1 }
         }
         i += 1
     }
-    // No fabricated Grace symbol names; only raw return addresses.
-    assert !str.contains(on.stderr, "inner("), on.stderr
-    assert !str.contains(on.stderr, "middle("), on.stderr
+    if supports_symbol_bt() {
+        assert binary_has_symtab(dir), "expected compact symbol table in .OnTrap image"
+        assert str.contains(on.stderr, "symbolized)"), on.stderr
+        assert sym_frames >= 3, on.stderr
+        assert str.contains(on.stderr, "main.inner (+0x"), on.stderr
+        assert str.contains(on.stderr, "main.middle (+0x"), on.stderr
+        assert str.contains(on.stderr, "main.main (+0x"), on.stderr
+        assert str.contains(on.stderr, "std.rt_alloc.grace_trap_bt_at (+0x"), on.stderr
+    } else {
+        assert !binary_has_symtab(dir), "unexpected symbol table on this target"
+        assert str.contains(on.stderr, "unsymbolized return addresses"), on.stderr
+        assert sym_frames == 0, on.stderr
+    }
 }
 
 test "deep recursion truncates the frame chain without a secondary crash" {
@@ -215,13 +269,16 @@ test "deep recursion truncates the frame chain without a secondary crash" {
     assert str.contains(on.stderr, "truncated at 32 frames"), on.stderr
     assert frame_lines(on.stderr) == 32, on.stderr
     let lines = str.split(on.stderr, "\n")
+    var rec_frames: i64 = 0
     var i: i64 = 0
     while i < lines.len() {
         if str.starts_with(lines.get(i), "  #") {
-            assert is_hex_addr_line(lines.get(i)), lines.get(i)
+            assert is_hex_addr_line(lines.get(i)) || is_symbolized_line(lines.get(i)), lines.get(i)
+            if str.contains(lines.get(i), "main.rec (+0x") { rec_frames += 1 }
         }
         i += 1
     }
+    if supports_symbol_bt() { assert rec_frames >= 10, on.stderr }
 }
 
 test "env.allow_keys attenuation gates GRACE_BACKTRACE" {
@@ -284,6 +341,46 @@ test "release 6-arg GPR-pressure caller with backtrace: .OnTrap never SIGSEGVs" 
     assert str.contains(res.stderr, "grace trap [div_by_zero]"), res.stderr
     assert str.contains(res.stderr, "grace backtrace (GRACE_BACKTRACE=1"), res.stderr
     assert frame_lines(res.stderr) >= 2, res.stderr
+}
+
+test "return addresses outside the image stay plain hex with no fabricated names" {
+    let dir = fresh_dir("unmatched")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_unmatched\"\n    backtrace: .OnTrap\n}\n"
+    let code = "use __mem\n" +
+        "extern \"C\" {\n" +
+        "    fn qsort(base: i64, nmemb: i64, size: i64, cmp: extern \"C\" fn(i64, i64) -> i64)\n" +
+        "}\n" +
+        "extern \"C\" fn bad_cmp(a: i64, b: i64) -> i64 {\n" +
+        "    10 / 0\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let arr = __mem.stack_alloc(16)\n" +
+        "    qsort(arr, 2, 8, bad_cmp)\n" +
+        "    0\n" +
+        "}\n"
+    let res = run_src(gbin, dir, "qsort.grace", code, "1", manifest)
+    assert res.exit_code == 101, res.stderr
+    assert str.contains(res.stderr, "grace trap [div_by_zero]"), res.stderr
+    let lines = str.split(res.stderr, "\n")
+    var hex_frames: i64 = 0
+    var sym_frames: i64 = 0
+    var i: i64 = 0
+    while i < lines.len() {
+        if str.starts_with(lines.get(i), "  #") {
+            assert is_hex_addr_line(lines.get(i)) || is_symbolized_line(lines.get(i)), lines.get(i)
+            if is_hex_addr_line(lines.get(i)) { hex_frames += 1 }
+            if is_symbolized_line(lines.get(i)) { sym_frames += 1 }
+        }
+        i += 1
+    }
+    if supports_symbol_bt() {
+        assert str.contains(res.stderr, "main.bad_cmp (+0x"), res.stderr
+        assert sym_frames >= 2, res.stderr
+        // The return address inside libSystem's qsort is not in our symbol table.
+        assert hex_frames >= 1, res.stderr
+    }
 }
 
 test "trap inside 64 KiB fiber stack unwinds safely without faulting" {

@@ -13,7 +13,8 @@ use compiler.arm64_enc.*
 use compiler.arm64_isel.*
 use compiler.x64_enc.*
 use compiler.x64_isel.{x64_codegen_to_asm_darwin}
-use compiler.elf_obj.{OBJ_SEG_NONE, OBJ_SEG_RX, OBJ_SEG_RO, OBJ_SEG_RW, OBJ_SEG_BSS, elf_is_static_path}
+use compiler.elf_obj.{OBJ_SEG_NONE, OBJ_SEG_RX, OBJ_SEG_RO, OBJ_SEG_RW, OBJ_SEG_BSS, elf_is_static_path,
+    bt_find_anchor, bt_build_rodata}
 use compiler.macho_obj.*
 
 const MACH_BASE: i64 = 0x100000000
@@ -1071,7 +1072,13 @@ fn mach_link(
     let stubs = if a.x64 { text_cur } else { mach_align(text_cur, 4) }
     let got = mach_align(stubs + stub_size * num_stubs, page_size)
     let ro = mach_align(got + total_got * 8, 32)
-    var ro_cur = ro + m.rodata.len()
+    // Compact read-only trap symbol table: only when the `.OnTrap` anchor is
+    // live in rodata (default `.None` builds keep zero additional bytes).
+    let bt_anchor_off = bt_find_anchor(m.rodata)
+    let bt_rodata = if bt_anchor_off >= 0 {
+        bt_build_rodata(m.rodata, a.fn_offs, m.fn_names, MACH_BASE + body, MACH_BASE + ro + bt_anchor_off)
+    } else { m.rodata }
+    var ro_cur = ro + bt_rodata.len()
     ssi = 0
     while ssi < st.sec_seg.len() {
         if st.sec_seg[ssi] == OBJ_SEG_RO {
@@ -1179,7 +1186,7 @@ fn mach_link(
     if !mach_stubs(mut image, got, num_stubs, a.x64) { return mach_error(mut a, "GOT out of range") }
     if has_data_const {
         mach_pad(mut image, ro)
-        image.push_bytes(m.rodata)
+        image.push_bytes(bt_rodata)
         ssi = 0
         while ssi < st.sec_seg.len() {
             if st.sec_seg[ssi] == OBJ_SEG_RO {
