@@ -608,6 +608,71 @@ test "multi-file error diagnostics report exact imported filename and line" {
     assert(err.contains("bad_mod.grace:3:"))
 }
 
+test "grace check --message-format=json emits grace-diagnostic-v1 JSON Lines on stderr" {
+    let base = fs.path_join(sys.temp_dir(), "grace_json_diag_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    assert(fs.mkdir_all(base))
+    let bad_f = fs.path_join(base, "bad.grace")
+    let warn_f = fs.path_join(base, "warn.grace")
+    let grace_bin = sys.env("GRACE_TEST_BIN") ?? "./build/grace"
+
+    // 1. Type error: exit 1, stdout stays clean, stderr carries one JSON record with
+    //    exact 1-based line/col, exclusive end_col, UTF-8 byte offsets and snippet.
+    assert(fs.write_text(bad_f, "fn main() {\n    let x: str = 1\n    println(x)\n}\n"))
+    var a1 = StrVec.new()
+    a1.push(grace_bin); a1.push("check"); a1.push(bad_f); a1.push("--message-format=json")
+    assert(sys.exec_capture(a1) == 1)
+    let ok_out = sys.last_stdout()
+    assert(str.len(ok_out) == 0)
+    let err1 = sys.last_stderr()
+    assert(json.validate(err1))
+    assert(err1.contains("\"schema\":\"grace-diagnostic-v1\",\"severity\":\"error\",\"code\":\"type_mismatch\""))
+    assert(err1.contains("\"message\":\"type mismatch: expected `str`, found `i64`\""))
+    assert(err1.contains("\"line\":2,\"col\":5,\"end_line\":2,\"end_col\":19,\"byte_start\":16,\"byte_end\":30"))
+    assert(err1.contains("\"snippet\":\"    let x: str = 1\",\"help\":\"\""))
+    assert(str.ends_with(err1, "}\n"))
+
+    // 2. Warning without error: exit 0, the `ok:` summary stays on stdout, and the
+    //    JSON record carries the `help` text.
+    assert(fs.write_text(warn_f, "@deprecated(\"use new_fn instead\")\nfn old_fn() -> i64 { 1 }\n\nfn main() {\n    println(old_fn())\n}\n"))
+    var a2 = StrVec.new()
+    a2.push(grace_bin); a2.push("check"); a2.push(warn_f); a2.push("--message-format"); a2.push("json")
+    assert(sys.exec_capture(a2) == 0)
+    assert(sys.last_stdout().contains("ok: "))
+    let err2 = sys.last_stderr()
+    assert(err2.contains("\"severity\":\"warning\",\"code\":\"deprecated\",\"message\":\"old_fn is deprecated\""))
+    assert(err2.contains("\"help\":\"use new_fn instead\""))
+
+    // 3. Multi-line span: end_line/end_col point past the final brace.
+    let ml_f = fs.path_join(base, "ml.grace")
+    assert(fs.write_text(ml_f, "fn main() {\n    let y: str = {\n        let a = 1\n        a\n    }\n    println(y)\n}\n"))
+    var a3 = StrVec.new()
+    a3.push(grace_bin); a3.push("check"); a3.push(ml_f); a3.push("--message-format=json")
+    assert(sys.exec_capture(a3) == 1)
+    assert(sys.last_stderr().contains("\"line\":2,\"col\":5,\"end_line\":5,\"end_col\":6,\"byte_start\":16,\"byte_end\":64"))
+
+    // 4. `grace lint` and `grace build` honour the flag too.
+    var a4 = StrVec.new()
+    a4.push(grace_bin); a4.push("lint"); a4.push(warn_f); a4.push("--message-format=json")
+    assert(sys.exec_capture(a4) == 0)
+    assert(sys.last_stderr().contains("\"code\":\"deprecated\""))
+    var a5 = StrVec.new()
+    a5.push(grace_bin); a5.push("build"); a5.push(bad_f); a5.push("--message-format=json")
+    assert(sys.exec_capture(a5) == 1)
+    assert(sys.last_stderr().contains("\"schema\":\"grace-diagnostic-v1\""))
+
+    // 5. Invalid values fail closed; the default stays human-readable.
+    var a6 = StrVec.new()
+    a6.push(grace_bin); a6.push("check"); a6.push(bad_f); a6.push("--message-format=yaml")
+    assert(sys.exec_capture(a6) == 1)
+    assert(sys.last_stderr().contains("error: unknown message format `yaml` (expected `human` or `json`)"))
+    var a7 = StrVec.new()
+    a7.push(grace_bin); a7.push("check"); a7.push(bad_f); a7.push("--message-format=human")
+    assert(sys.exec_capture(a7) == 1)
+    assert(sys.last_stderr().contains("error[type_mismatch]: type mismatch"))
+    assert(!sys.last_stderr().contains("grace-diagnostic-v1"))
+}
+
 struct Author {
     pub name: str,
     pub score: i64,

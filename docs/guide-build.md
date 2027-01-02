@@ -58,6 +58,29 @@ Every native build parses the reachable sources and runs semantic checks. The co
 
 The executable key also includes the target triple, optimization level, checked arithmetic, proof verification and test mode. Editing a private function body or replacing an `include_str` file with different text of the same length invalidates both kinds of entry. Changing only `-o` allows executable reuse.
 
+### Machine-readable diagnostics (`--message-format=json`)
+
+Pass `--message-format=json` (or `--message-format json`) to `grace check`, `build`, `run`, `test`, `lint` or `opt-check` to print diagnostics as JSON Lines on stderr. `stdout` and exit codes keep their usual meaning, so programs and test runners are unaffected. Each stderr line is one self-contained record:
+
+```json
+{"schema":"grace-diagnostic-v1","severity":"error","code":"type_mismatch","message":"type mismatch: expected `str`, found `i64`","file":"err.grace","line":3,"col":5,"end_line":3,"end_col":19,"byte_start":30,"byte_end":44,"snippet":"    let y: str = x","help":""}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | Always `grace-diagnostic-v1` |
+| `severity` | `error` or `warning` |
+| `code` | Diagnostic code from `error[code]` / `warning[code]` |
+| `message` | Diagnostic message without the `error[code]: ` prefix |
+| `file` | Source file of the span (an imported module when the diagnostic points there) |
+| `line`, `col` | 1-based start position; `col` counts UTF-8 bytes, like the `--> file:line:col` header |
+| `end_line`, `end_col` | End position, `end_col` exclusive |
+| `byte_start`, `byte_end` | 0-based byte offsets into `file`, `byte_end` exclusive |
+| `snippet` | The `line` source text with trailing whitespace trimmed and leading indentation kept, capped at 200 bytes on a UTF-8 boundary |
+| `help` | The `= help:` text, or `""` |
+
+Lines on stderr that are not valid JSON are non-diagnostic failures (usage errors, unreadable files, traps). `--message-format=human` (the default) keeps the annotated source output. An unknown value exits `1` with `error: unknown message format`.
+
 | Variable | Use |
 | --- | --- |
 | `GRACE_CACHE_DIR` | Choose a private cache directory. Common defaults are `$XDG_CACHE_HOME/grace` and `$HOME/.cache/grace`. |
