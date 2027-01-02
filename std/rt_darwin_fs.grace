@@ -2045,13 +2045,25 @@ fn darwin_get_rlimit(resource: i64, rlim: i64) -> bool {
     c_int(getrlimit(resource, rlim)) == 0
 }
 
+// Returns `true` if `value` (positive i64) does not exceed the current hard
+// limit of `resource`. macOS/iOS `RLIM_INFINITY` is `0x7FFFFFFFFFFFFFFF`
+// (`i64::MAX`), and guarding `hard >= 0` also handles any unsigned limit with
+// bit 63 set safely.
+fn darwin_rlimit_allows(resource: i64, value: i64) -> bool {
+    let rlim = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
+    if !darwin_get_rlimit(resource, rlim) { return false }
+    let hard = __mem.load_i64(rlim, 8)
+    if hard >= 0 && value > hard { return false }
+    true
+}
+
 // Lowers both soft and hard limits of `resource` to `value` (positive i64).
-// `RLIM_INFINITY` is `~0u64`, which reads back as `-1` in i64.
+// macOS/iOS `RLIM_INFINITY` is `0x7FFFFFFFFFFFFFFF` (`i64::MAX`).
 fn darwin_lower_rlimit(resource: i64, value: i64) -> bool {
     let rlim = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
     if !darwin_get_rlimit(resource, rlim) { return false }
     let hard = __mem.load_i64(rlim, 8)
-    if value > hard { return false }
+    if hard >= 0 && value > hard { return false }
     __mem.store_i64(rlim, 0, value)
     __mem.store_i64(rlim, 8, value)
     c_int(setrlimit(resource, rlim)) == 0
@@ -2070,13 +2082,9 @@ pub fn grace_sys_set_resource_limits(
 ) -> i64 {
     if max_rss_bytes < 0 || max_cpu_seconds < 0 || max_open_files < 0 { return 0 }
     if max_rss_bytes == 0 && max_cpu_seconds == 0 && max_open_files == 0 { return 1 }
-    let rlim = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
-    if max_rss_bytes > 0 &&
-        (!darwin_get_rlimit(RLIMIT_DATA, rlim) || max_rss_bytes > __mem.load_i64(rlim, 8)) { return 0 }
-    if max_cpu_seconds > 0 &&
-        (!darwin_get_rlimit(RLIMIT_CPU, rlim) || max_cpu_seconds > __mem.load_i64(rlim, 8)) { return 0 }
-    if max_open_files > 0 &&
-        (!darwin_get_rlimit(RLIMIT_NOFILE, rlim) || max_open_files > __mem.load_i64(rlim, 8)) { return 0 }
+    if max_rss_bytes > 0 && !darwin_rlimit_allows(RLIMIT_DATA, max_rss_bytes) { return 0 }
+    if max_cpu_seconds > 0 && !darwin_rlimit_allows(RLIMIT_CPU, max_cpu_seconds) { return 0 }
+    if max_open_files > 0 && !darwin_rlimit_allows(RLIMIT_NOFILE, max_open_files) { return 0 }
     if max_rss_bytes > 0 && !darwin_lower_rlimit(RLIMIT_DATA, max_rss_bytes) { return 0 }
     if max_cpu_seconds > 0 && !darwin_lower_rlimit(RLIMIT_CPU, max_cpu_seconds) { return 0 }
     if max_open_files > 0 && !darwin_lower_rlimit(RLIMIT_NOFILE, max_open_files) { return 0 }

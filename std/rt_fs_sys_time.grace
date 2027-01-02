@@ -73,8 +73,8 @@ pub const SIGPIPE: i64 = 13
 pub const SIGTERM: i64 = 15
 pub const SIG_IGN: i64 = 1
 
-// Linux `struct rlimit` resource ids (asm-generic/resource.h) and the
-// 16-byte `{ rlim_cur: u64, rlim_max: u64 }` layout used by getrlimit/setrlimit.
+// Linux `struct rlimit64` resource ids (asm-generic/resource.h) and the
+// 16-byte `{ rlim_cur: u64, rlim_max: u64 }` layout used by `prlimit64`.
 const RLIMIT_CPU: i64 = 0
 const RLIMIT_NOFILE: i64 = 7
 const RLIMIT_AS: i64 = 9
@@ -3580,46 +3580,45 @@ pub fn grace_sys_setsid() -> i64 {
     __sys.call0(SYS_SETSID)
 }
 
-// Reads the current `{ rlim_cur, rlim_max }` pair for `resource` into `rl`.
-// Returns `1` on success, `0` on syscall failure.
+// Reads the current `{ rlim_cur, rlim_max }` pair for `resource` into `rl` via
+// `prlimit64(0, resource, NULL, rl)` (works across Linux x64/arm64 and Android
+// arm64 seccomp filters). Returns `1` on success, `0` on syscall failure.
 fn linux_get_rlimit(resource: i64, rl: i64) -> i64 {
     __mem.store_i64(rl, 0, 0)
     __mem.store_i64(rl, 8, 0)
-    if __sys.call2(SYS_GETRLIMIT, resource, rl) != 0 { return 0 }
+    if __sys.call4(SYS_PRLIMIT64, 0, resource, 0, rl) != 0 { return 0 }
     1
 }
 
-// Returns `1` if positive `value` does not exceed the current hard limit of
-// `resource`, `0` otherwise. Linux `RLIM_INFINITY` is `~0u64`, which reads
-// back as `-1` in i64; any hard limit with the sign bit set exceeds every
-// positive i64 value and may therefore be lowered.
+// Returns `1` if `value` (positive i64) does not exceed the current hard limit
+// of `resource`, `0` otherwise. Unsigned `rlim_max >= 2^63` (including Linux
+// `RLIM_INFINITY = ~0u64`, which reads back as `-1` in signed i64) has
+// `hard < 0`, so any positive finite `value` is strictly below it.
 fn linux_rlimit_allows(resource: i64, value: i64) -> i64 {
     let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
     if linux_get_rlimit(resource, rl) == 0 { return 0 }
     let hard = __mem.load_i64(rl, 8)
-    if hard < 0 { return 1 }
-    if value > hard { return 0 }
+    if hard >= 0 && value > hard { return 0 }
     1
 }
 
-// Lowers both soft and hard limits of `resource` to `value` (positive i64).
-// Re-checks the hard limit before `setrlimit` so `RLIM_INFINITY` and finite
-// caps follow the same rule as the pre-check. Returns `1` on success, `0` on
-// error.
+// Lowers both soft and hard limits of `resource` to `value` (positive i64) via
+// `prlimit64(0, resource, rl, NULL)`. Returns `1` on success, `0` on error.
 fn linux_lower_rlimit(resource: i64, value: i64) -> i64 {
-    if linux_rlimit_allows(resource, value) == 0 { return 0 }
     let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
     if linux_get_rlimit(resource, rl) == 0 { return 0 }
+    let hard = __mem.load_i64(rl, 8)
+    if hard >= 0 && value > hard { return 0 }
     __mem.store_i64(rl, 0, value)
     __mem.store_i64(rl, 8, value)
-    if __sys.call2(SYS_SETRLIMIT, resource, rl) != 0 { return 0 }
+    if __sys.call4(SYS_PRLIMIT64, 0, resource, rl, 0) != 0 { return 0 }
     1
 }
 
 /// Applies explicit process-level resource quotas on Linux/Android via
-/// `getrlimit` + `setrlimit`. Every requested limit is pre-checked against the
-/// current hard limit before any is lowered; returns `1` only if all requested
-/// limits succeeded, and `0` on any unsupported or failing limit (fail-closed).
+/// `prlimit64`. Every requested limit is pre-checked against the current hard
+/// limit before any is lowered; returns `1` only if all requested limits
+/// succeeded, and `0` on any unsupported or failing limit (fail-closed).
 pub fn grace_sys_set_resource_limits(
     max_rss_bytes: i64,
     max_cpu_seconds: i64,

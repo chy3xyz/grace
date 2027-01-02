@@ -247,10 +247,11 @@ impl ResourceLimits {
 /// every requested (non-zero) limit was installed by the OS; returns `false`
 /// on negative values, unsupported platforms, or any syscall error.
 ///
-/// POSIX implementations pre-check the current hard limit via `getrlimit` and
-/// lower both the soft and hard limits to the requested value when permitted;
-/// lowered hard limits cannot be raised again without `CAP_SYS_RESOURCE`.
-/// All-zero limits make no OS calls and return `true` on every platform.
+/// POSIX implementations pre-check the current hard limit (`prlimit64` on
+/// Linux/Android; `getrlimit`/`setrlimit` on macOS/iOS) and lower both the soft
+/// and hard limits to the requested value when permitted; lowered hard limits
+/// cannot be raised again without `CAP_SYS_RESOURCE`. All-zero limits make no
+/// OS calls and return `true` on every platform.
 pub fn set_resource_limits(limits: ResourceLimits) -> bool {
     if limits.max_rss_bytes < 0 || limits.max_cpu_seconds < 0 || limits.max_open_files < 0 {
         return false
