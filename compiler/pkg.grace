@@ -212,7 +212,8 @@ fn pk_ast_field_allowed(struct_name: str, key: str) -> bool {
             str.eq(key, "main") || str.eq(key, "libs") || str.eq(key, "caps") ||
             str.eq(key, "test_caps") || str.eq(key, "capabilities") || str.eq(key, "ffi") ||
             str.eq(key, "deps") || str.eq(key, "test_deps") || str.eq(key, "grants") ||
-            str.eq(key, "arith") || str.eq(key, "hash") || str.eq(key, "backtrace")
+            str.eq(key, "arith") || str.eq(key, "hash") || str.eq(key, "backtrace") ||
+            str.eq(key, "revocation")
     }
     if str.eq(struct_name, "Workspace") || str.eq(struct_name, "workspace") {
         return str.eq(key, "name") || str.eq(key, "members") || str.eq(key, "shared_lock")
@@ -720,6 +721,13 @@ fn pk_ast_validate_package(mut p: PkgAstParser, node: i64) {
                 pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `backtrace` policy `", str.concat(vt, "`; expected `.None` or `.OnTrap`")))
                 return
             }
+        } else if str.eq(key, "revocation") {
+            let vt = p.texts.get(vn)
+            let vs = pkg_ast_enum_short(vt)
+            if p.kinds[vn] != PKG_AST_ENUM || !(str.eq(vs, "None") || str.eq(vs, "OCSPStapling") || str.eq(vs, "OCSPStaplingCRL")) {
+                pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `revocation` policy `", str.concat(vt, "`; expected `.None`, `.OCSPStapling`, or `.OCSPStaplingCRL`")))
+                return
+            }
         } else if str.eq(key, "deps") {
             pk_ast_validate_deps_map(mut p, vn, "deps")
         } else if str.eq(key, "test_deps") {
@@ -1062,6 +1070,24 @@ pub fn pkg_ast_read_backtrace_policy(ast: PkgAst) -> i64 {
     PKG_BACKTRACE_NONE
 }
 
+// Explicit TLS certificate revocation policy (Zero Silent Cost: default `.None`).
+pub const PKG_REVOCATION_NONE: i64             = 0
+pub const PKG_REVOCATION_OCSP_STAPLING: i64    = 1
+pub const PKG_REVOCATION_OCSP_STAPLING_CRL: i64 = 2
+
+pub fn pkg_ast_read_revocation_policy(ast: PkgAst) -> i64 {
+    let root = pkg_ast_root(ast)
+    if root < 0 { return PKG_REVOCATION_NONE }
+    let name = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "revocation")))
+    if str.eq(name, "OCSPStapling") { return PKG_REVOCATION_OCSP_STAPLING }
+    if str.eq(name, "OCSPStaplingCRL") { return PKG_REVOCATION_OCSP_STAPLING_CRL }
+    PKG_REVOCATION_NONE
+}
+
+pub fn pkg_read_revocation_policy(pkg_root: str) -> i64 with fs.Read {
+    pkg_ast_read_revocation_policy(pkg_ast_load(pkg_root))
+}
+
 /// Returns the list of missing production guardrails for a parsed `package.grace`.
 /// An empty list means the manifest passes `grace audit --strict-prod`.
 pub fn pkg_ast_prod_gaps(pkg_root: str, ast: PkgAst) -> StrVec {
@@ -1089,6 +1115,13 @@ pub fn pkg_ast_prod_gaps(pkg_root: str, ast: PkgAst) -> StrVec {
     let h = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "hash")))
     if !str.eq(h, "Secure") {
         gaps.push("`hash: .Secure` (keyed HashDoS-resistant maps)")
+    }
+    // Explicit `.None` is an auditable opt-out gap under `--strict-prod` (same tier as
+    // `arith: .Wrap` / `hash: .Fast`): revoked-but-unexpired certificates remain accepted.
+    // An omitted field stays v0.5.7-compatible (default `.None`, zero cost, non-fatal hint).
+    let r = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "revocation")))
+    if str.eq(r, "None") {
+        gaps.push("`revocation: .OCSPStapling | .OCSPStaplingCRL` (explicit certificate revocation policy)")
     }
     let deps = pkg_ast_field(ast, root, "deps")
     if deps >= 0 {

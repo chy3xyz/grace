@@ -264,7 +264,18 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
         let hpol = pkg_ast_read_hash_policy(pkg_ast)
         if hpol == PKG_HASH_SECURE { println("  [MANIFEST] hash: .Secure") }
         else if hpol == PKG_HASH_FAST { println("  [MANIFEST] hash: .Fast") }
+        let rpol = pkg_ast_read_revocation_policy(pkg_ast)
+        if rpol == PKG_REVOCATION_OCSP_STAPLING_CRL { println("  [MANIFEST] revocation: .OCSPStaplingCRL") }
+        else if rpol == PKG_REVOCATION_OCSP_STAPLING { println("  [MANIFEST] revocation: .OCSPStapling") }
+        else { println("  [MANIFEST] revocation: .None") }
         if strict_prod {
+            if rpol == PKG_REVOCATION_OCSP_STAPLING_CRL {
+                io.eprintln("hint[revocation_policy]: `.OCSPStaplingCRL` requires explicit `TlsConfig.with_revocation_skew` plus caller-provided CRL/OCSP DER (`with_crl_der` / `with_prefetched_ocsp_der`); std.tls performs zero implicit fetches or caching")
+            } else if rpol == PKG_REVOCATION_OCSP_STAPLING {
+                io.eprintln("hint[revocation_policy]: `.OCSPStapling` requires explicit `TlsConfig.with_revocation_skew` and a server-stapled RFC 6960 response (or caller-provided `with_prefetched_ocsp_der`); no implicit live lookup")
+            } else {
+                io.eprintln("hint[revocation_policy]: revocation defaults to `.None` (zero cost; revoked-but-unexpired certs are accepted); set `revocation: .OCSPStapling | .OCSPStaplingCRL` and opt in explicitly in `TlsConfig` to enforce revocation")
+            }
             let gaps = pkg_ast_prod_gaps(pkg_root, pkg_ast)
             var pi: i64 = 0
             while pi < gaps.len() {
