@@ -14,7 +14,7 @@ use compiler.arm64_isel.*
 use compiler.x64_enc.*
 use compiler.x64_isel.{x64_codegen_to_asm_darwin}
 use compiler.elf_obj.{OBJ_SEG_NONE, OBJ_SEG_RX, OBJ_SEG_RO, OBJ_SEG_RW, OBJ_SEG_BSS, elf_is_static_path,
-    bt_find_anchor, bt_build_rodata}
+    bt_build_rodata}
 use compiler.macho_obj.*
 
 const MACH_BASE: i64 = 0x100000000
@@ -850,9 +850,15 @@ fn mach_link(
     var seed_undefs = StrVec.new()
     var need_ios_exit = false
     var need_ios_write = false
+    var bt_anchor_live = false
     var i = 0
     while i < nrel {
-        if mach_kind(a, i) == A64_REL_EXT {
+        let mk = mach_kind(a, i)
+        if mk == A64_REL_RO {
+            if m.bt_anchor_ro_id >= 0 && a.rel_sym[i] == m.bt_anchor_ro_id {
+                bt_anchor_live = true
+            }
+        } else if mk == A64_REL_EXT {
             let id = a.rel_sym[i]
             if id == A64_IOS_EXIT {
                 need_ios_exit = true
@@ -1072,11 +1078,16 @@ fn mach_link(
     let stubs = if a.x64 { text_cur } else { mach_align(text_cur, 4) }
     let got = mach_align(stubs + stub_size * num_stubs, page_size)
     let ro = mach_align(got + total_got * 8, 32)
-    // Compact read-only trap symbol table: only when the `.OnTrap` anchor is
-    // live in rodata (default `.None` builds keep zero additional bytes).
-    let bt_anchor_off = bt_find_anchor(m.rodata)
+    // Compact read-only trap symbol table: only when `backtrace: .OnTrap`
+    // emitted the dedicated anchor slot and it is live in this image.
+    let bt_anchor_off = if bt_anchor_live && m.bt_anchor_ro_id >= 0 && m.bt_anchor_ro_id < m.ro_offs.len() {
+        m.ro_offs[m.bt_anchor_ro_id]
+    } else { -1 }
     let bt_rodata = if bt_anchor_off >= 0 {
-        bt_build_rodata(m.rodata, a.fn_offs, m.fn_names, MACH_BASE + body, MACH_BASE + ro + bt_anchor_off)
+        bt_build_rodata(
+            m.rodata, bt_anchor_off, a.fn_offs, m.fn_names,
+            MACH_BASE + body, MACH_BASE + body + a.code.len(), MACH_BASE + ro + bt_anchor_off,
+        )
     } else { m.rodata }
     var ro_cur = ro + bt_rodata.len()
     ssi = 0

@@ -139,31 +139,138 @@ fn supports_symbol_bt() -> bool {
         (str.eq(os, "linux") && str.eq(arch, "x86_64"))
 }
 
-fn binary_has_symtab(dir: str) -> bool with fs.Read {
-    let bin = fs.path_join(dir, if fs.is_file(fs.path_join(dir, "prog_dev.exe")) {
-        "prog_dev.exe"
-    } else { "prog_dev" })
+fn binary_has_symtab_mode(dir: str, release: bool) -> bool with fs.Read {
+    let base = if release { "prog_rel" } else { "prog_dev" }
+    let bin = fs.path_join(dir, if fs.is_file(fs.path_join(dir, base + ".exe")) {
+        base + ".exe"
+    } else { base })
     let data = fs.read_bytes(bin)
     let magic = 0x3154424543415247 // "GRACEBT1" little-endian
     var off = data.find_byte(71, 0)
-    while off >= 0 && off + 40 <= data.len() {
+    while off >= 0 && off + 56 <= data.len() {
         if data.read_u64_le(off) == magic {
             // The bare magic also appears as an immediate in `rt_bt_symtab`
             // code on every target. Require the structural invariants of a real
-            // 48-byte header so targets without symbolized backtraces (e.g. PE)
-            // are not misreported as carrying a symbol table.
+            // 56-byte header (including `text_end_vaddr`) so targets without
+            // symbolized backtraces (e.g. PE) are not misreported.
+            let anchor_va = data.read_u64_le(off + 8)
             let count = data.read_u64_le(off + 16) & 0xFFFFFFFF
             let esz = data.read_u64_le(off + 20) & 0xFFFFFFFF
             let eoff = data.read_u64_le(off + 24)
             let soff = data.read_u64_le(off + 32)
-            if count >= 1 && count <= 100000 && esz == 16 && eoff == 48 &&
-               soff >= 48 + count * 16 && soff <= 268435456 {
-                return true
+            let ssize = data.read_u64_le(off + 40) & 0xFFFFFFFF
+            let text_end = data.read_u64_le(off + 48)
+            if anchor_va != 0 && count >= 1 && count <= 100000 && esz == 16 && eoff == 56 &&
+               soff >= 56 + count * 16 && soff <= 268435456 && ssize > 0 &&
+               off + 56 + count * 16 <= data.len() {
+                let first_fn = data.read_u64_le(off + 56)
+                let last_fn = data.read_u64_le(off + 56 + (count - 1) * 16)
+                if first_fn > 0 && last_fn >= first_fn && text_end > last_fn {
+                    return true
+                }
             }
         }
         off = data.find_byte(71, off + 1)
     }
     false
+}
+
+fn binary_has_symtab(dir: str) -> bool with fs.Read {
+    binary_has_symtab_mode(dir, false)
+}
+
+/// Builds a minimal valid ELF-64 x86-64 relocatable object (`.o`) exporting
+/// `call_cb(cb: fn() -> i64)` with frame-pointer preservation:
+///   push rbp; mov rbp, rsp; call rdi; pop rbp; ret
+fn make_x64_call_cb_elf_obj() -> Bytes {
+    var b = Bytes.new()
+    // ELF64 header (64 bytes): ET_REL (1), EM_X86_64 (62), 5 sections, shstrndx=4
+    b.push(0x7F); b.push(69); b.push(76); b.push(70) // \x7fELF
+    b.push(2); b.push(1); b.push(1); b.push(0)       // 64-bit, LE, v1, SysV
+    var zi: i64 = 0
+    while zi < 8 { b.push(0); zi += 1 }
+    b.push_u16_le(1)   // e_type = ET_REL
+    b.push_u16_le(62)  // e_machine = EM_X86_64
+    b.push_u32_le(1)   // e_version
+    b.push_u64_le(0)   // e_entry
+    b.push_u64_le(0)   // e_phoff
+    let shoff_pos = b.len()
+    b.push_u64_le(0)   // e_shoff (patched below)
+    b.push_u32_le(0)   // e_flags
+    b.push_u16_le(64)  // e_ehsize
+    b.push_u16_le(0)   // e_phentsize
+    b.push_u16_le(0)   // e_phnum
+    b.push_u16_le(64)  // e_shentsize
+    b.push_u16_le(5)   // e_shnum
+    b.push_u16_le(4)   // e_shstrndx
+
+    // [1] .text @ 64 (8 bytes): push rbp; mov rbp, rsp; call rdi; pop rbp; ret
+    let text_off = b.len()
+    b.push(0x55)
+    b.push(0x48); b.push(0x89); b.push(0xE5)
+    b.push(0xFF); b.push(0xD7)
+    b.push(0x5D)
+    b.push(0xC3)
+    let text_sz = b.len() - text_off
+
+    // [2] .symtab @ 72 (2 * 24 = 48 bytes)
+    let symtab_off = b.len()
+    // Symbol 0: STN_UNDEF
+    zi = 0
+    while zi < 24 { b.push(0); zi += 1 }
+    // Symbol 1: global STT_FUNC `call_cb` at .text + 0, size 8
+    b.push_u32_le(1)    // st_name = 1 ("call_cb")
+    b.push(0x12)        // st_info = (STB_GLOBAL << 4) | STT_FUNC
+    b.push(0)           // st_other
+    b.push_u16_le(1)    // st_shndx = 1 (.text)
+    b.push_u64_le(0)    // st_value = 0
+    b.push_u64_le(text_sz) // st_size
+    let symtab_sz = b.len() - symtab_off
+
+    // [3] .strtab
+    let strtab_off = b.len()
+    b.push(0)
+    b.push_str("call_cb")
+    b.push(0)
+    let strtab_sz = b.len() - strtab_off
+
+    // [4] .shstrtab
+    let shstr_off = b.len()
+    b.push(0)
+    let n_text = b.len() - shstr_off
+    b.push_str(".text"); b.push(0)
+    let n_symtab = b.len() - shstr_off
+    b.push_str(".symtab"); b.push(0)
+    let n_strtab = b.len() - shstr_off
+    b.push_str(".strtab"); b.push(0)
+    let n_shstr = b.len() - shstr_off
+    b.push_str(".shstrtab"); b.push(0)
+    let shstr_sz = b.len() - shstr_off
+
+    while (b.len() & 7) != 0 { b.push(0) }
+    let shoff = b.len()
+    b.write_u64_le(shoff_pos, shoff)
+
+    // Section [0]: SHT_NULL
+    zi = 0
+    while zi < 64 { b.push(0); zi += 1 }
+    // Section [1]: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    b.push_u32_le(n_text); b.push_u32_le(1); b.push_u64_le(6); b.push_u64_le(0)
+    b.push_u64_le(text_off); b.push_u64_le(text_sz); b.push_u32_le(0); b.push_u32_le(0)
+    b.push_u64_le(16); b.push_u64_le(0)
+    // Section [2]: .symtab (SHT_SYMTAB=2, sh_link=3, sh_info=1, sh_entsize=24)
+    b.push_u32_le(n_symtab); b.push_u32_le(2); b.push_u64_le(0); b.push_u64_le(0)
+    b.push_u64_le(symtab_off); b.push_u64_le(symtab_sz); b.push_u32_le(3); b.push_u32_le(1)
+    b.push_u64_le(8); b.push_u64_le(24)
+    // Section [3]: .strtab (SHT_STRTAB=3)
+    b.push_u32_le(n_strtab); b.push_u32_le(3); b.push_u64_le(0); b.push_u64_le(0)
+    b.push_u64_le(strtab_off); b.push_u64_le(strtab_sz); b.push_u32_le(0); b.push_u32_le(0)
+    b.push_u64_le(1); b.push_u64_le(0)
+    // Section [4]: .shstrtab (SHT_STRTAB=3)
+    b.push_u32_le(n_shstr); b.push_u32_le(3); b.push_u64_le(0); b.push_u64_le(0)
+    b.push_u64_le(shstr_off); b.push_u64_le(shstr_sz); b.push_u32_le(0); b.push_u32_le(0)
+    b.push_u64_le(1); b.push_u64_le(0)
+    b
 }
 
 fn trap_src() -> str {
@@ -421,4 +528,177 @@ test "trap inside 64 KiB fiber stack unwinds safely without faulting" {
     assert str.contains(res.stderr, "grace trap [div_by_zero]"), res.stderr
     assert str.contains(res.stderr, "grace backtrace (GRACE_BACKTRACE=1"), res.stderr
     assert frame_lines(res.stderr) >= 2, res.stderr
+}
+
+test "backtrace: .OnTrap --release prints validated symbolized frames" {
+    let dir = fresh_dir("rel")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_rel\"\n    backtrace: .OnTrap\n}\n"
+    let code = "fn rec_boom(n: i64) -> i64 {\n" +
+        "    if n <= 0 { return 10 / n }\n" +
+        "    1 + rec_boom(n - 1)\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    println(rec_boom(4))\n" +
+        "    0\n" +
+        "}\n"
+    let on = run_src_mode(gbin, dir, "rel.grace", code, "1", manifest, true)
+    assert on.exit_code == 101, on.stderr
+    assert str.contains(on.stderr, "grace trap [div_by_zero]"), on.stderr
+    assert str.contains(on.stderr, "grace backtrace (GRACE_BACKTRACE=1"), on.stderr
+    assert frame_lines(on.stderr) >= 3, on.stderr
+    if supports_symbol_bt() {
+        assert binary_has_symtab_mode(dir, true), "expected compact symbol table in --release .OnTrap image"
+        assert str.contains(on.stderr, "symbolized)"), on.stderr
+        assert str.contains(on.stderr, "main.rec_boom (+0x"), on.stderr
+        assert str.contains(on.stderr, "main.main (+0x"), on.stderr
+        assert str.contains(on.stderr, "std.rt_alloc.grace_trap_bt_at (+0x"), on.stderr
+    } else {
+        assert !binary_has_symtab_mode(dir, true), "unexpected symbol table on this target"
+        assert str.contains(on.stderr, "unsymbolized return addresses"), on.stderr
+    }
+}
+
+test "backtrace: .OnTrap with >= 20 KiB rodata (split_ro) symbolizes at -O0 and --release" {
+    let dir = fresh_dir("splitro")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_splitro\"\n    backtrace: .OnTrap\n}\n"
+    // Build a 24 KiB constant string blob so mir_pack_cold_rodata triggers
+    // hot/cold split `.rodata` (`split_ro == true`) in static Linux x64 ELF.
+    var sb = StringBuilder.with_capacity(26000)
+    sb.push_str("use std.str\nconst BIG_BLOB: str = \"")
+    var bi: i64 = 0
+    while bi < 384 {
+        sb.push_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz+/")
+        bi += 1
+    }
+    sb.push_str("\"\n")
+    sb.push_str("fn boom(n: i64) -> i64 {\n")
+    sb.push_str("    if n <= 0 { return str.len(BIG_BLOB) / n }\n")
+    sb.push_str("    1 + boom(n - 1)\n")
+    sb.push_str("}\n")
+    sb.push_str("fn main() -> i64 {\n")
+    sb.push_str("    println(boom(3))\n")
+    sb.push_str("    0\n")
+    sb.push_str("}\n")
+    let code = sb.finish()
+
+    let dev = run_src_mode(gbin, dir, "splitro.grace", code, "1", manifest, false)
+    assert dev.exit_code == 101, dev.stderr
+    assert str.contains(dev.stderr, "grace trap [div_by_zero]"), dev.stderr
+    let rel = run_src_mode(gbin, dir, "splitro.grace", code, "1", manifest, true)
+    assert rel.exit_code == 101, rel.stderr
+    assert str.contains(rel.stderr, "grace trap [div_by_zero]"), rel.stderr
+
+    if supports_symbol_bt() {
+        assert binary_has_symtab_mode(dir, false), "expected symtab in -O0 split_ro image"
+        assert binary_has_symtab_mode(dir, true), "expected symtab in --release split_ro image"
+        assert str.contains(dev.stderr, "symbolized)"), dev.stderr
+        assert str.contains(dev.stderr, "main.boom (+0x"), dev.stderr
+        assert str.contains(dev.stderr, "main.main (+0x"), dev.stderr
+        assert str.contains(dev.stderr, "std.rt_alloc.grace_trap_bt_at (+0x"), dev.stderr
+        assert str.contains(rel.stderr, "symbolized)"), rel.stderr
+        assert str.contains(rel.stderr, "main.boom (+0x"), rel.stderr
+        assert str.contains(rel.stderr, "main.main (+0x"), rel.stderr
+        assert str.contains(rel.stderr, "std.rt_alloc.grace_trap_bt_at (+0x"), rel.stderr
+    }
+}
+
+test "backtrace: .None keeps user anchor-like literal intact with zero GRACEBT1 table" {
+    let dir = fresh_dir("anchor_intact")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let none_manifest = "Package {\n    name: \"bt_none_anchor\"\n    backtrace: .None\n}\n"
+    let code = "use std.str\n" +
+        "const USER_ANCHOR: str = \"GRACE_BT_ANCHOR_V1\\x01\\x02ZZZZZZZZZZZZZZZZZZZZ\"\n" +
+        "fn main() -> i64 {\n" +
+        "    if str.len(USER_ANCHOR) != 40 { return 2 }\n" +
+        "    var i: i64 = 20\n" +
+        "    while i < 40 {\n" +
+        "        if str.byte_at(USER_ANCHOR, i) != 90 { return 3 }\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    0\n" +
+        "}\n"
+    let res = run_src(gbin, dir, "anchor_none.grace", code, "1", none_manifest)
+    assert res.exit_code == 0, res.stderr
+    assert !binary_has_symtab(dir), "backtrace: .None must never emit GRACEBT1 table"
+
+    // Even under .OnTrap, a user literal matching the anchor text must remain
+    // untouched in its own rodata slot while trapping still symbolizes.
+    let on_manifest = "Package {\n    name: \"bt_on_anchor\"\n    backtrace: .OnTrap\n}\n"
+    let code_on = "use std.str\n" +
+        "const USER_ANCHOR: str = \"GRACE_BT_ANCHOR_V1\\x01\\x02ZZZZZZZZZZZZZZZZZZZZ\"\n" +
+        "fn check_and_trap(x: i64) -> i64 {\n" +
+        "    if str.len(USER_ANCHOR) != 40 { return 2 }\n" +
+        "    var i: i64 = 20\n" +
+        "    while i < 40 {\n" +
+        "        if str.byte_at(USER_ANCHOR, i) != 90 { return 3 }\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    10 / x\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    println(check_and_trap(0))\n" +
+        "    0\n" +
+        "}\n"
+    let res_on = run_src(gbin, dir, "anchor_on.grace", code_on, "1", on_manifest)
+    assert res_on.exit_code == 101, res_on.stderr
+    assert str.contains(res_on.stderr, "grace trap [div_by_zero]"), res_on.stderr
+    if supports_symbol_bt() {
+        assert str.contains(res_on.stderr, "symbolized)"), res_on.stderr
+        assert str.contains(res_on.stderr, "main.check_and_trap (+0x"), res_on.stderr
+    }
+}
+
+test "text_end_vaddr rejects return addresses in static .o RX right after Grace .text" {
+    if !(str.eq(sys.os(), "linux") && str.eq(sys.arch(), "x86_64")) { return }
+    let dir = fresh_dir("text_end")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let obj_path = fs.path_join(dir, "call_cb.o")
+    assert fs.write_bytes(obj_path, make_x64_call_cb_elf_obj())
+    let manifest = "Package {\n    name: \"bt_text_end\"\n    backtrace: .OnTrap\n}\n"
+    let code = "@link(\"" + obj_path + "\")\n" +
+        "extern \"C\" {\n" +
+        "    fn call_cb(cb: extern \"C\" fn() -> i64) -> i64\n" +
+        "}\n" +
+        "extern \"C\" fn boom_cb() -> i64 {\n" +
+        "    10 / 0\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let _ = call_cb(boom_cb)\n" +
+        "    0\n" +
+        "}\n"
+    let res = run_src(gbin, dir, "text_end.grace", code, "1", manifest)
+    assert res.exit_code == 101, res.stderr
+    assert str.contains(res.stderr, "grace trap [div_by_zero]"), res.stderr
+    assert str.contains(res.stderr, "symbolized)"), res.stderr
+    assert binary_has_symtab(dir), "expected valid GRACEBT1 header with text_end_vaddr"
+    assert str.contains(res.stderr, "main.boom_cb (+0x"), res.stderr
+    assert str.contains(res.stderr, "main.main (+0x"), res.stderr
+    // Frame inside `call_cb.o` sits immediately after Grace `.text`
+    // (`ret - 1 >= text_end_vaddr`), so it must remain plain hex and never be
+    // falsely attributed to the last Grace function.
+    let lines = str.split(res.stderr, "\n")
+    var saw_boom = false
+    var saw_hex_between = false
+    var saw_main = false
+    var i: i64 = 0
+    while i < lines.len() {
+        let ln = lines.get(i)
+        if str.starts_with(ln, "  #") {
+            if str.contains(ln, "main.boom_cb (+0x") {
+                saw_boom = true
+            } else if saw_boom && !saw_main && is_hex_addr_line(ln) {
+                saw_hex_between = true
+            } else if saw_boom && str.contains(ln, "main.main (+0x") {
+                saw_main = true
+            }
+        }
+        i += 1
+    }
+    assert saw_boom && saw_hex_between && saw_main, res.stderr
 }

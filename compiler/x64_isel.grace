@@ -7811,6 +7811,14 @@ pub fn x64_codegen_shards_module_link(
     inp.rodata.reserve(m.rodata.len())
     inp.rodata.push_bytes(m.rodata)
     inp.ro_cold_split = m.ro_cold_split
+    inp.bt_anchor_ro_id = m.bt_anchor_ro_id
+    if m.bt_anchor_ro_id >= 0 {
+        var bni: i64 = 0
+        while bni < m.fn_names.len() {
+            inp.bt_fn_names.push(m.fn_names.get(bni))
+            bni += 1
+        }
+    }
     inp.ro_offs.reserve(m.ro_offs.len())
     var i: i64 = 0
     while i < m.ro_offs.len() {
@@ -8067,6 +8075,14 @@ pub fn x64_codegen_module_link(
     inp.rodata.reserve(m.rodata.len())
     inp.rodata.push_bytes(m.rodata)
     inp.ro_cold_split = m.ro_cold_split
+    inp.bt_anchor_ro_id = m.bt_anchor_ro_id
+    if m.bt_anchor_ro_id >= 0 {
+        var bni: i64 = 0
+        while bni < m.fn_names.len() {
+            inp.bt_fn_names.push(m.fn_names.get(bni))
+            bni += 1
+        }
+    }
     inp.ro_offs.reserve(m.ro_offs.len())
     var i: i64 = 0
     while i < m.ro_offs.len() {

@@ -658,57 +658,45 @@ pub fn elf_resolve_static_blobs_for(
 // Compact read-only trap-backtrace symbol table (`grace_bt_symtab`).
 //
 // Layout (little-endian, 8-byte aligned, appended to the image's read-only
-// data; only emitted when the `.OnTrap` anchor string is live in rodata):
-//   anchor (in rodata): "GRACE_BT_ANCHOR_V1" + \x01\x02 + 20 filler bytes;
-//     the raw non-text sentinel prevents matching `include_str` source copies;
-//     bytes [24..32) are patched with u64 `rel_off = symtab - anchor`.
-//   symtab header (48 bytes):
+// data; only emitted when `backtrace: .OnTrap` is enabled and the runtime's
+// dedicated `bt_anchor_ro_id` slot is live in the linked module):
+//   anchor (at `ro_offs[bt_anchor_ro_id]`):
+//     "GRACE_BT_ANCHOR_V1" + \x01\x02 + 20 filler bytes;
+//     bytes [24..32) are patched with u64 `rel_off = symtab_vaddr - anchor_vaddr`.
+//   symtab header (56 bytes):
 //     0  u64 magic = "GRACEBT1"
 //     8  u64 anchor_vaddr (link-time virtual address of anchor)
 //     16 u32 count
 //     20 u32 entry_size (= 16)
-//     24 u64 entries_off (= 48)
+//     24 u64 entries_off (= 56)
 //     32 u64 strtab_off
 //     40 u32 strtab_size
 //     44 u32 reserved (= 0)
+//     48 u64 text_end_vaddr (exclusive link-time end of Grace `.text`)
 //   entries[count]: u64 fn_vaddr, u64 name_off (sorted by fn_vaddr)
 //   strtab: NUL-terminated `module.fn` names
 //
 // The runtime computes `slide = anchor_runtime_addr - anchor_vaddr`, so the
-// same encoding works for fixed ELF and PIE/slid Mach-O images without any
-// dynamic relocation. Unknown addresses never get a fabricated name.
+// same encoding works for fixed ELF, split hot/cold ELF `.rodata`, and
+// PIE/slid Mach-O images without any dynamic relocation. Addresses outside
+// `[entries[0].fn_vaddr + slide, text_end_vaddr + slide)` (such as static C
+// `.o`/`.a` functions, `.plt`/`__stubs`, or shared libraries) never get a
+// fabricated name.
 // ===========================================================================
 
-pub const BT_ANCHOR_MAGIC: str = "GRACE_BT_ANCHOR_V1\x01\x02ZZZZZZZZZZZZZZZZZZZZ"
-pub const BT_MAGIC_SHORT: str = "GRACE_BT_ANCHOR_V1"
 pub const BT_ANCHOR_PATCH_OFF: i64 = 24
 pub const BT_SYM_MAGIC: i64 = 0x3154424543415247 // "GRACEBT1" little-endian
-pub const BT_HEADER_SIZE: i64 = 48
+pub const BT_HEADER_SIZE: i64 = 56
 pub const BT_ENTRY_SIZE: i64 = 16
 
-fn bt_align8(v: i64) -> i64 { (v + 7) & -8 }
+pub fn bt_align8(v: i64) -> i64 { (v + 7) & -8 }
 
-pub fn bt_find_anchor(rodata: Bytes) -> i64 {
-    if rodata.len() < BT_ANCHOR_PATCH_OFF + 8 { return -1 }
-    var w = Bytes.new()
-    w.push_str("GRACE_BT")
-    let w0 = w.read_u64_le(0)
-    w.clear()
-    w.push_str("_ANCHOR_")
-    let w1 = w.read_u64_le(0)
-    // "V1" little-endian u16
-    let w2 = 0x3156
-    var i = rodata.find_byte(71, 0) // 'G'
-    while i >= 0 && i + BT_ANCHOR_PATCH_OFF + 8 <= rodata.len() {
-        if rodata.read_u64_le(i) == w0 && rodata.read_u64_le(i + 8) == w1 &&
-           rodata.read_u16_le(i + 16) == w2 &&
-           rodata.read_u16_le(i + 18) == 0x0201
-        {
-            return i
-        }
-        i = rodata.find_byte(71, i + 1)
-    }
-    -1
+fn bt_anchor_valid(rodata: Bytes, anchor_off: i64) -> bool {
+    if anchor_off < 0 || anchor_off + BT_ANCHOR_PATCH_OFF + 8 > rodata.len() { return false }
+    rodata.read_u64_le(anchor_off) == 0x54425F4543415247 &&
+        rodata.read_u64_le(anchor_off + 8) == 0x5F524F48434E415F &&
+        rodata.read_u16_le(anchor_off + 16) == 0x3156 &&
+        rodata.read_u16_le(anchor_off + 18) == 0x0201
 }
 
 /// Decode a Grace mangled symbol (`gm_<escaped_module>__<fn>`) into
@@ -794,12 +782,18 @@ fn bt_heap_sort(mut addrs: Vec[i64], mut idxs: Vec[i64]) {
 }
 
 /// Patches link-time virtual addresses into a symbol table built with
-/// `text_base = 0` and `anchor_vaddr = 0`.
-pub fn bt_patch_symtab(mut rodata: Bytes, anchor_off: i64, text_base: i64, anchor_vaddr: i64) {
-    if anchor_off < 0 { return }
-    let sym_off = anchor_off + rodata.read_u64_le(anchor_off + BT_ANCHOR_PATCH_OFF)
-    if sym_off <= 0 || sym_off >= rodata.len() || rodata.read_u64_le(sym_off) != BT_SYM_MAGIC { return }
+/// `text_base = 0`, `text_end = 0`, and `anchor_vaddr = 0`. Handles both
+/// contiguous `.rodata` and hot/cold split `.rodata` by computing the exact
+/// `symtab_vaddr - anchor_vaddr` delta.
+pub fn bt_patch_symtab(
+    mut rodata: Bytes, anchor_off: i64, sym_off: i64,
+    text_base: i64, text_end: i64, anchor_vaddr: i64, symtab_vaddr: i64,
+) {
+    if anchor_off < 0 || sym_off <= 0 || sym_off + BT_HEADER_SIZE > rodata.len() { return }
+    if rodata.read_u64_le(sym_off) != BT_SYM_MAGIC { return }
+    rodata.write_u64_le(anchor_off + BT_ANCHOR_PATCH_OFF, symtab_vaddr - anchor_vaddr)
     rodata.write_u64_le(sym_off + 8, anchor_vaddr)
+    rodata.write_u64_le(sym_off + 48, text_end)
     let count = rodata.read_u32_le(sym_off + 16)
     if count > 100000 { return }
     let eoff = rodata.read_u64_le(sym_off + 24)
@@ -813,16 +807,16 @@ pub fn bt_patch_symtab(mut rodata: Bytes, anchor_off: i64, text_base: i64, ancho
 }
 
 /// Builds the augmented `.rodata` with the compact symbol table appended.
-/// Returns `rodata` unchanged when the `.OnTrap` anchor is absent (zero cost
-/// for default `.None` builds). `text_base` is the link-time virtual address
-/// of code offset 0; `anchor_vaddr` is the link-time virtual address of the
-/// anchor string inside `rodata`.
+/// Uses the explicit `anchor_off` (`ro_offs[bt_anchor_ro_id]`) and never scans
+/// raw `.rodata` bytes, so default `.None` builds and user strings pay zero
+/// cost and are never modified. `text_base` is the link-time virtual address
+/// of code offset 0; `text_end` is the exclusive end of Grace `.text`;
+/// `anchor_vaddr` is the link-time virtual address of the anchor slot.
 pub fn bt_build_rodata(
-    rodata: Bytes, fn_offs: Vec[i64], fn_names: StrVec,
-    text_base: i64, anchor_vaddr: i64,
+    rodata: Bytes, anchor_off: i64, fn_offs: Vec[i64], fn_names: StrVec,
+    text_base: i64, text_end: i64, anchor_vaddr: i64,
 ) -> Bytes {
-    let anchor_off = bt_find_anchor(rodata)
-    if anchor_off < 0 { return rodata.clone() }
+    if !bt_anchor_valid(rodata, anchor_off) { return rodata.clone() }
     let nfns = fn_offs.len()
     if nfns == 0 || fn_names.len() != nfns { return rodata.clone() }
 
@@ -866,6 +860,7 @@ pub fn bt_build_rodata(
     out.push_u64_le(str_off)
     out.push_u32_le(strtab.len())
     out.push_u32_le(0)
+    out.push_u64_le(text_end)
     k = 0
     while k < count {
         out.push_u64_le(addrs[k])
