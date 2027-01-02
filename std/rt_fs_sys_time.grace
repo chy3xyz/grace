@@ -3589,6 +3589,18 @@ fn linux_get_rlimit(resource: i64, rl: i64) -> i64 {
     1
 }
 
+// Returns `1` if `value` (positive i64) does not exceed the current hard limit
+// of `resource`, `0` otherwise. `RLIM_INFINITY` is `~0u64`, which reads back as
+// `-1` in i64, so any finite `value` may lower it.
+fn linux_rlimit_allows(resource: i64, value: i64) -> i64 {
+    let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
+    if linux_get_rlimit(resource, rl) == 0 { return 0 }
+    let hard = __mem.load_i64(rl, 8)
+    if hard == -1 { return 1 }
+    if value > hard { return 0 }
+    1
+}
+
 // Lowers both soft and hard limits of `resource` to `value` (positive i64).
 // `RLIM_INFINITY` is `~0u64`, which reads back as `-1` in i64, so any positive
 // `value` passes the `value > hard` check. Returns `1` on success, `0` on error.
@@ -3614,13 +3626,9 @@ pub fn grace_sys_set_resource_limits(
 ) -> i64 {
     if max_rss_bytes < 0 || max_cpu_seconds < 0 || max_open_files < 0 { return 0 }
     if max_rss_bytes == 0 && max_cpu_seconds == 0 && max_open_files == 0 { return 1 }
-    let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
-    if max_rss_bytes > 0 &&
-        (linux_get_rlimit(RLIMIT_AS, rl) == 0 || max_rss_bytes > __mem.load_i64(rl, 8)) { return 0 }
-    if max_cpu_seconds > 0 &&
-        (linux_get_rlimit(RLIMIT_CPU, rl) == 0 || max_cpu_seconds > __mem.load_i64(rl, 8)) { return 0 }
-    if max_open_files > 0 &&
-        (linux_get_rlimit(RLIMIT_NOFILE, rl) == 0 || max_open_files > __mem.load_i64(rl, 8)) { return 0 }
+    if max_rss_bytes > 0 && linux_rlimit_allows(RLIMIT_AS, max_rss_bytes) == 0 { return 0 }
+    if max_cpu_seconds > 0 && linux_rlimit_allows(RLIMIT_CPU, max_cpu_seconds) == 0 { return 0 }
+    if max_open_files > 0 && linux_rlimit_allows(RLIMIT_NOFILE, max_open_files) == 0 { return 0 }
     if max_rss_bytes > 0 && linux_lower_rlimit(RLIMIT_AS, max_rss_bytes) == 0 { return 0 }
     if max_cpu_seconds > 0 && linux_lower_rlimit(RLIMIT_CPU, max_cpu_seconds) == 0 { return 0 }
     if max_open_files > 0 && linux_lower_rlimit(RLIMIT_NOFILE, max_open_files) == 0 { return 0 }

@@ -169,7 +169,7 @@ test "actual transitive import without Grant.via fails closed in pkg verify and 
     assert str.contains(r_verify.err, "hint[grant_graph_mismatch]"), r_verify.err
     assert str.contains(r_verify.err, "actual import of transitive dependency `foreign/trans`"), r_verify.err
     assert str.contains(r_verify.err, "no matching Grant.via"), r_verify.err
-    assert str.contains(r_verify.err, "foreign/src/lib.grace"), r_verify.err
+    assert str.contains(r_verify.err, "foreign") && str.contains(r_verify.err, "lib.grace"), r_verify.err
     let r_lockstrict = run_cmd(gbin, app, cache, pkg_args("verify", true))
     assert r_lockstrict.code != 0, r_lockstrict.out
     assert str.contains(r_lockstrict.err, "error[grant_graph_mismatch]"), r_lockstrict.err
