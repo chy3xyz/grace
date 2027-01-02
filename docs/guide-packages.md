@@ -85,6 +85,7 @@ Package {
 - `Dep.caps` restricts ambient host effects declared by that direct dependency's modules (`error[undeclared_capability]`). Omitting `caps` leaves the dependency unconstrained by a dep-specific list; `caps: []` forbids all ambient effects. Root-package submodules (`src/*.grace`) are governed by root `caps` / `test_caps` and enclosing `with` handlers, never by dependency grants.
 - `Dep.ffi` restricts `extern` declarations in that dependency to `.Deny`, `.SandboxWasm`, or specific `.TrustedNative(["lib"])` libraries (`error[ffi_policy_denied]`), intersected with the root `ffi:` policy. Omitting `Dep.ffi` defaults to `.Deny`. Under `.TrustedNative([...])`, every linked library must appear in both root and dependency allowlists, `.TrustedNative([])` denies all native FFI, and unannotated `extern "C"` blocks without a library name are rejected.
 - `Grant.via` grants capabilities and FFI to transitive dependencies by their full dependency chain (e.g. `["mathkit", "codec"]`). Any transitive dependency without a matching root `Grant` fails closed with zero ambient capabilities (`caps: []`) and `ffi: .Deny`. Under `grace audit --strict-prod`, **every hop** of each granted path must be declared in its parent manifest and content-pinned in `grace.lock` under its slash-chain alias (e.g. `foreign/trans/leaf`) with a matching installed sha256 digest, and git dependencies must pin a 40-character commit SHA (`error[grant_lock_attestation]`, with `hint[grant_lock_attestation]` pointing to `grace pkg lock`).
+- **Grant topology check (`error[grant_graph_mismatch]`):** `grace pkg verify` and `grace pkg lock` parse the real top-level `use <pkg>` imports in the root and installed dependency sources (ignoring comments, strings, `std.*` and local submodules) and require every actual transitive cross-package import edge to have an exact-chain `Grant.via` (direct root dependencies are governed by `Dep.caps` / `Dep.ffi`). Add `--grant-graph` to `grace pkg verify` or `grace pkg lock` to also reject `Grant.via` hops that are declared but never imported. `hint[grant_graph_mismatch]` tells you to remove unused grants or add the missing grant/`use` import and re-run `grace pkg lock`. This is a static manifest/lock/source cross-check, not a runtime call-graph proof; simple projects without grants or external dependencies incur no extra work.
 
 > Local aliases prevent global name collisions: if two dependencies share a repo name, give each its own alias in `deps` (or pass `--as <alias>` to `grace add`).
 
@@ -161,8 +162,8 @@ Set `GRACE_CACHE_TRACE=1` to see hits on standard error. See [Builds and caching
 | `grace install` | Fetch & verify all dependencies from `package.grace` honoring pinned commits in `grace.lock` |
 | `grace remove <alias>` | Remove a dependency from `package.grace` and update `grace.lock` |
 | `grace pkg list` | Display all declared dependencies, sources, refs, and pinned commit SHAs |
-| `grace pkg lock` | Regenerate `grace.lock` with content hashes |
-| `grace pkg verify [dir]` | Verify every locked dependency's on-disk `.grace` source digest against `grace.lock` |
+| `grace pkg lock [--grant-graph]` | Regenerate `grace.lock` with content hashes (fail closed on uncovered transitive imports; `--grant-graph` also rejects unused `Grant.via`) |
+| `grace pkg verify [--grant-graph] [dir]` | Verify every locked dependency's on-disk `.grace` source digest against `grace.lock` and check the `Grant.via` import topology |
 | `grace pkg update` | Refresh dependencies and update `grace.lock` |
 | `grace pkg why <alias>` | Explain why a dependency is present in the manifest / workspace |
 

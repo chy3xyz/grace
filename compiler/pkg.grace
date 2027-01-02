@@ -1993,6 +1993,10 @@ fn pkg_gap_msg(prefix: str, a: str, mid: str, b: str, suffix: str) -> str {
 /// including per-hop rows for `Grant { via: [...] }` transitive paths.
 /// Rejects duplicate alias rows and missing/invalid sha256 digests on non-std rows.
 pub fn pkg_verify_lockfile(pkg_root: str) -> i64 with fs.Read {
+    pkg_verify_lockfile_ex(pkg_root, false)
+}
+
+pub fn pkg_verify_lockfile_ex(pkg_root: str, strict_unused: bool) -> i64 with fs.Read {
     let lpath = fs.path_join(pkg_root, "grace.lock")
     if !fs.is_file(lpath) {
         io.eprintln("error: no grace.lock found; run `grace pkg install` first")
@@ -2054,6 +2058,18 @@ pub fn pkg_verify_lockfile(pkg_root: str) -> i64 with fs.Read {
         dirs.set(al, dir)
         checked += 1
         i += 1
+    }
+    let ggaps = pkg_ast_grant_graph_gaps_ex(pkg_ast_load(pkg_root), pkg_root, strict_unused)
+    var gi: i64 = 0
+    while gi < ggaps.len() {
+        io.eprintln(str.concat("error[grant_graph_mismatch]: ", ggaps.get(gi)))
+        gi += 1
+    }
+    if ggaps.len() > 0 {
+        io.eprintln(str.concat("hint[grant_graph_mismatch]: Grant.via paths must match real `use` imports in `",
+            str.concat(pkg_root,
+                "` and its locked dependencies; remove unused grants or add missing Grant.via/imports, then re-run `grace pkg lock` and `grace pkg verify --grant-graph`")))
+        return 1
     }
     println(str.concat("verified ", str.concat(str.from_i64(checked), " locked dependency(ies)")))
     0
@@ -2256,6 +2272,503 @@ pub fn pkg_ast_grant_lock_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Rea
 
 pub fn pkg_prod_grant_gaps(pkg_root: str) -> StrVec with fs.Read {
     pkg_ast_grant_lock_gaps(pkg_ast_load(pkg_root), pkg_root)
+}
+
+// ---------------------------------------------------------------------------
+// Grant.via <-> real `use` import topology cross-check
+//
+// `pkg_ast_grant_lock_gaps` attests that each declared hop is content-pinned in
+// `grace.lock`, but does not prove the declared chain matches the actual imports
+// in source. These helpers parse real top-level `use <pkg>` statements (skipping
+// comments, strings and nested blocks) across root and dependency sources, build
+// the slash-chain package graph, and fail closed on both unused Grant.via hops
+// and real transitive import edges with no matching Grant.via.
+// ---------------------------------------------------------------------------
+
+fn pkg_graph_ident_start(c: i64) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+fn pkg_graph_ident_cont(c: i64) -> bool {
+    pkg_graph_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+fn pkg_graph_skip_block_comment(src: str, pos: i64, n: i64) -> i64 {
+    var p = pos
+    var depth: i64 = 1
+    while p < n && depth > 0 {
+        if str.byte_at(src, p) == 47 && p + 1 < n && str.byte_at(src, p + 1) == 42 {
+            depth += 1
+            p += 2
+        } else if str.byte_at(src, p) == 42 && p + 1 < n && str.byte_at(src, p + 1) == 47 {
+            depth -= 1
+            p += 2
+        } else {
+            p += 1
+        }
+    }
+    p
+}
+
+fn pkg_graph_skip_trivia(src: str, pos: i64, n: i64) -> i64 {
+    var p = pos
+    while p < n {
+        let c = str.byte_at(src, p)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 59 {
+            p += 1
+        } else if c == 47 && p + 1 < n && str.byte_at(src, p + 1) == 47 {
+            p += 2
+            while p < n && str.byte_at(src, p) != 10 { p += 1 }
+        } else if c == 47 && p + 1 < n && str.byte_at(src, p + 1) == 42 {
+            p = pkg_graph_skip_block_comment(src, p + 2, n)
+        } else {
+            break
+        }
+    }
+    p
+}
+
+fn pkg_graph_skip_char(src: str, pos: i64, n: i64) -> i64 {
+    var p = pos + 1
+    while p < n {
+        let c = str.byte_at(src, p)
+        if c == 92 && p + 1 < n { p += 2; continue }
+        if c == 39 { return p + 1 }
+        if c == 10 { return p }
+        p += 1
+    }
+    p
+}
+
+/// Skips a string literal beginning at `"` (triple-quoted block strings, `\`
+/// escapes, `c"..."` C strings and `\(...)` interpolations with nested strings).
+fn pkg_graph_skip_string(src: str, pos: i64, n: i64) -> i64 {
+    var p = pos + 1
+    if p + 1 < n && str.byte_at(src, p) == 34 && str.byte_at(src, p + 1) == 34 {
+        p += 2
+        while p < n {
+            if str.byte_at(src, p) == 92 && p + 1 < n { p += 2; continue }
+            if str.byte_at(src, p) == 34 && p + 2 < n &&
+               str.byte_at(src, p + 1) == 34 && str.byte_at(src, p + 2) == 34 {
+                return p + 3
+            }
+            p += 1
+        }
+        return n
+    }
+    var stack = StrVec.with_capacity(4)
+    while p < n {
+        let c = str.byte_at(src, p)
+        if stack.len() > 0 && str.eq(stack[stack.len() - 1], "\"") {
+            if c == 92 && p + 1 < n { p += 2; continue }
+            if c == 34 { let _ = stack.pop() }
+            p += 1
+            continue
+        }
+        if c == 92 && p + 1 < n {
+            if str.byte_at(src, p + 1) == 40 { stack.push(")") }
+            p += 2
+            continue
+        }
+        if c == 34 {
+            if stack.len() == 0 { return p + 1 }
+            stack.push("\"")
+            p += 1
+            continue
+        }
+        if c == 39 { p = pkg_graph_skip_char(src, p, n); continue }
+        if c == 47 && p + 1 < n && str.byte_at(src, p + 1) == 47 {
+            p += 2
+            while p < n && str.byte_at(src, p) != 10 { p += 1 }
+            continue
+        }
+        if c == 47 && p + 1 < n && str.byte_at(src, p + 1) == 42 {
+            p = pkg_graph_skip_block_comment(src, p + 2, n)
+            continue
+        }
+        if stack.len() > 0 {
+            if c == 40 { stack.push(")") }
+            else if c == 91 { stack.push("]") }
+            else if c == 123 { stack.push("}") }
+            else if c == 41 || c == 93 || c == 125 {
+                let top = stack[stack.len() - 1]
+                if (c == 41 && str.eq(top, ")")) || (c == 93 && str.eq(top, "]")) ||
+                   (c == 125 && str.eq(top, "}"))
+                {
+                    let _ = stack.pop()
+                }
+            }
+        }
+        p += 1
+    }
+    n
+}
+
+fn pkg_graph_use_head(src: str, pos: i64, n: i64) -> str {
+    if pos >= n || !pkg_graph_ident_start(str.byte_at(src, pos)) { return "" }
+    var p = pos
+    while p < n && pkg_graph_ident_cont(str.byte_at(src, p)) { p += 1 }
+    str.slice(src, pos, p)
+}
+
+/// Collects the head alias of every top-level `use <path>` statement in one
+/// source file. Comments, string/char literals and brace-nested bodies are
+/// skipped so `use` text in comments/strings and local `use mut` bindings never
+/// create bogus import edges.
+fn pkg_graph_source_uses(src: str, mut out: StrVec) {
+    let n = str.len(src)
+    var p = 0
+    var depth: i64 = 0
+    while p < n {
+        let c = str.byte_at(src, p)
+        if c == 47 && p + 1 < n && str.byte_at(src, p + 1) == 47 {
+            p += 2
+            while p < n && str.byte_at(src, p) != 10 { p += 1 }
+            continue
+        }
+        if c == 47 && p + 1 < n && str.byte_at(src, p + 1) == 42 {
+            p = pkg_graph_skip_block_comment(src, p + 2, n)
+            continue
+        }
+        if c == 34 { p = pkg_graph_skip_string(src, p, n); continue }
+        if c == 39 { p = pkg_graph_skip_char(src, p, n); continue }
+        if c == 99 && p + 1 < n && str.byte_at(src, p + 1) == 34 {
+            p = pkg_graph_skip_string(src, p + 1, n)
+            continue
+        }
+        if c == 123 { depth += 1; p += 1; continue }
+        if c == 125 { if depth > 0 { depth -= 1 }; p += 1; continue }
+        if depth == 0 && c == 117 && p + 3 <= n &&
+           str.byte_at(src, p + 1) == 115 && str.byte_at(src, p + 2) == 101 &&
+           (p + 3 == n || !pkg_graph_ident_cont(str.byte_at(src, p + 3)))
+        {
+            let q = pkg_graph_skip_trivia(src, p + 3, n)
+            let head = pkg_graph_use_head(src, q, n)
+            if str.len(head) > 0 {
+                out.push(head)
+                p = q
+                continue
+            }
+        }
+        p += 1
+    }
+}
+
+/// Source discovery for one package: all `.grace` files under `src/` plus
+/// root-level `.grace` modules (e.g. `entry: "main.grace"`), excluding manifests.
+fn pkg_graph_source_files(dir: str) -> StrVec with fs.Read {
+    var out = StrVec.with_capacity(8)
+    if !fs.is_dir(dir) { return out }
+    let src_dir = fs.path_join(dir, "src")
+    if fs.is_dir(src_dir) {
+        for f in fs.walk_dir(src_dir) {
+            if str.ends_with(f, ".grace") { out.push(f) }
+        }
+    }
+    for name in fs.list_dir(dir) {
+        if !str.ends_with(name, ".grace") { continue }
+        if str.eq(name, "package.grace") || str.eq(name, "workspace.grace") { continue }
+        out.push(fs.path_join(dir, name))
+    }
+    out
+}
+
+/// Resolves one dependency hop relative to its parent package directory, using
+/// the root `grace.lock` for git SHAs. Empty result means the installed directory
+/// is unavailable; callers skip traversal into it to avoid false positives
+/// (lock attestation diagnoses the missing lock entry separately).
+fn pkg_graph_dep_dir(
+    parent_dir: str, child_chain: str, kind: str, spec: str, gref: str, rows: PkgLockRows
+) -> str with fs.Read {
+    if str.eq(kind, "path") {
+        return pkg_lock_dir(parent_dir, child_chain, "path", spec, "")
+    }
+    if str.eq(kind, "git") {
+        let ridx = pkg_lock_find(rows, child_chain)
+        if ridx >= 0 {
+            let rev = rows.revs.get(ridx)
+            if pkg_is_hex40(rev) { return pkg_git_cache_dir_ro(child_chain, spec, rev) }
+        }
+        // Manifest-pinned 40-character commit SHA can be resolved before the
+        // per-hop lock row exists (e.g. during `grace pkg lock`).
+        if pkg_is_hex40(gref) { return pkg_git_cache_dir_ro(child_chain, spec, gref) }
+    }
+    ""
+}
+
+fn pkg_graph_dep_index(
+    aliases: StrVec, kinds: StrVec, alias: str
+) -> i64 {
+    var i: i64 = 0
+    while i < aliases.len() {
+        if str.eq(aliases.get(i), alias) { return i }
+        i += 1
+    }
+    -1
+}
+
+fn pkg_graph_has_index(chains: StrVec, needle: str) -> i64 {
+    var i: i64 = 0
+    while i < chains.len() {
+        if str.eq(chains.get(i), needle) { return i }
+        i += 1
+    }
+    -1
+}
+
+/// Checker matches transitive grants by exact slash-chain (`g_chk_grant_vias`),
+/// so an edge is covered only by an exact Grant.via chain, not a descendant.
+fn pkg_graph_has_exact_via(vias: StrVec, chain: str) -> bool {
+    var i: i64 = 0
+    while i < vias.len() {
+        if str.eq(vias.get(i), chain) { return true }
+        i += 1
+    }
+    false
+}
+
+fn pkg_graph_msg(prefix: str, mid: str, suffix: str) -> str {
+    str.concat(str.concat(prefix, mid), suffix)
+}
+
+/// Full cross-check between root `Grant { via: [...] }` declarations and the
+/// real `use` import graph of root + dependency sources:
+///  (a) every hop of every Grant.via must be declared AND actually imported;
+///  (b) every actual cross-package transitive import edge must have a matching
+///      exact-chain Grant.via.
+/// Empty result means manifest grants and real import topology agree.
+pub fn pkg_ast_grant_graph_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Read {
+    pkg_ast_grant_graph_gaps_ex(ast, pkg_root, true)
+}
+
+/// `strict_unused == false` keeps check (b) fail-closed while deferring unused
+/// Grant.via declarations (a) to `--strict-prod` / `pkg verify --grant-graph`.
+pub fn pkg_ast_grant_graph_gaps_ex(
+    ast: PkgAst, pkg_root: str, strict_unused: bool
+) -> StrVec with fs.Read {
+    var gaps = StrVec.with_capacity(8)
+    var vias = StrVec.with_capacity(8)
+    var gcaps = StrVec.with_capacity(8)
+    var gffis = StrVec.with_capacity(8)
+    var gflibs = StrVec.with_capacity(8)
+    pkg_ast_read_grants(ast, mut vias, mut gcaps, mut gffis, mut gflibs)
+    var ral = StrVec.with_capacity(8)
+    var rkinds = StrVec.with_capacity(8)
+    var rspecs = StrVec.with_capacity(8)
+    var rrefs = StrVec.with_capacity(8)
+    pkg_ast_read_deps(ast, mut ral, mut rkinds, mut rspecs, mut rrefs)
+
+    // Zero cost / zero false positives for default projects with no external
+    // dependencies and no grants.
+    var has_external = false
+    var ri: i64 = 0
+    while ri < rkinds.len() {
+        if str.eq(rkinds.get(ri), "path") || str.eq(rkinds.get(ri), "git") { has_external = true; break }
+        ri += 1
+    }
+    if !has_external && vias.len() == 0 { return gaps }
+
+    let lpath = fs.path_join(pkg_root, "grace.lock")
+    let rows = pkg_parse_lock_rows(if fs.is_file(lpath) { fs.read_text(lpath) } else { "" })
+
+    // Phase 1: BFS over *declared* dependencies (root is node 0, chain "") to
+    // build the installed package tree. This is independent of `use` statements
+    // so declaration checks in (a) see the real parent manifest for every hop.
+    var node_chains = StrVec.with_capacity(16)
+    var node_dirs = StrVec.with_capacity(16)
+    var queue = Vec[i64].with_capacity(16)
+    node_chains.push("")
+    node_dirs.push(pkg_root)
+    queue.push(0)
+    var qhead: i64 = 0
+    var visited = Dict.new()
+    visited.set("", "1")
+
+    while qhead < queue.len() && node_chains.len() < 64 {
+        let qi = queue[qhead]
+        qhead += 1
+        let chain = node_chains.get(qi)
+        let dir = node_dirs.get(qi)
+        let cur_ast = if qi == 0 { ast } else { pkg_ast_load(dir) }
+        if qi > 0 && !cur_ast.ok { continue }
+
+        var dal = StrVec.with_capacity(8)
+        var dkinds = StrVec.with_capacity(8)
+        var dspecs = StrVec.with_capacity(8)
+        var drefs = StrVec.with_capacity(8)
+        pkg_ast_read_deps(cur_ast, mut dal, mut dkinds, mut dspecs, mut drefs)
+
+        var di: i64 = 0
+        while di < dal.len() {
+            let dep_kind = dkinds.get(di)
+            if str.eq(dep_kind, "path") || str.eq(dep_kind, "git") {
+                let dep_alias = dal.get(di)
+                let child_chain = if str.len(chain) == 0 {
+                    dep_alias
+                } else {
+                    str.concat(chain, str.concat("/", dep_alias))
+                }
+                let child_dir = pkg_graph_dep_dir(dir, child_chain, dep_kind, dspecs.get(di), drefs.get(di), rows)
+                if str.len(child_dir) > 0 && fs.is_dir(child_dir) &&
+                   !visited.contains(child_chain) && node_chains.len() < 64
+                {
+                    let c_ast = pkg_ast_load(child_dir)
+                    if c_ast.ok {
+                        visited.set(child_chain, "1")
+                        node_chains.push(child_chain)
+                        node_dirs.push(child_dir)
+                        queue.push(node_chains.len() - 1)
+                    }
+                }
+            }
+            di += 1
+        }
+    }
+
+    // Phase 2: scan real top-level `use` statements of every installed package
+    // to build the actual cross-package import edges.
+    var edge_chains = StrVec.with_capacity(16)
+    var edge_aliases = StrVec.with_capacity(16)
+    var edge_srcs = StrVec.with_capacity(16)
+    var edge_seen = Dict.new()
+    var ni: i64 = 0
+    while ni < node_chains.len() {
+        let chain = node_chains.get(ni)
+        let dir = node_dirs.get(ni)
+        let cur_ast = if ni == 0 { ast } else { pkg_ast_load(dir) }
+        var dal = StrVec.with_capacity(8)
+        var dkinds = StrVec.with_capacity(8)
+        var dspecs = StrVec.with_capacity(8)
+        var drefs = StrVec.with_capacity(8)
+        pkg_ast_read_deps(cur_ast, mut dal, mut dkinds, mut dspecs, mut drefs)
+        let src_files = pkg_graph_source_files(dir)
+        var sf_i: i64 = 0
+        while sf_i < src_files.len() {
+            let sf = src_files.get(sf_i)
+            var heads = StrVec.with_capacity(8)
+            pkg_graph_source_uses(fs.read_text(sf), mut heads)
+            var hi: i64 = 0
+            while hi < heads.len() {
+                let head = heads.get(hi)
+                let di = pkg_graph_dep_index(dal, dkinds, head)
+                // `std.*`, project-local submodules and unknown aliases are not
+                // cross-package dependency edges.
+                if di < 0 || str.eq(dkinds.get(di), "std") { hi += 1; continue }
+                let dep_alias = dal.get(di)
+                let child_chain = if str.len(chain) == 0 {
+                    dep_alias
+                } else {
+                    str.concat(chain, str.concat("/", dep_alias))
+                }
+                if !edge_seen.contains(child_chain) {
+                    edge_seen.set(child_chain, "1")
+                    edge_chains.push(child_chain)
+                    edge_aliases.push(dep_alias)
+                    edge_srcs.push(sf)
+                }
+                hi += 1
+            }
+            sf_i += 1
+        }
+        ni += 1
+    }
+
+    // (a) Every Grant.via hop must be declared in its parent manifest and
+    // correspond to a real `use` import edge.
+    var emitted = Dict.new()
+    var vi: i64 = 0
+    while vi < vias.len() {
+        let via = vias.get(vi)
+        let segs = str.split(via, "/")
+        var chain = ""
+        var si: i64 = 0
+        var alive = true
+        while si < segs.len() && alive {
+            let seg = segs.get(si)
+            let parent_chain = chain
+            chain = if si == 0 { seg } else { str.concat(chain, str.concat("/", seg)) }
+            var parent_dal = ral
+            var parent_dkinds = rkinds
+            var parent_desc = "package.grace deps"
+            if si > 0 {
+                let pidx = pkg_graph_has_index(node_chains, parent_chain)
+                if pidx >= 0 {
+                    let past = pkg_ast_load(node_dirs.get(pidx))
+                    if past.ok {
+                        parent_dal = StrVec.with_capacity(8)
+                        parent_dkinds = StrVec.with_capacity(8)
+                        var ps = StrVec.with_capacity(8)
+                        var pr = StrVec.with_capacity(8)
+                        pkg_ast_read_deps(past, mut parent_dal, mut parent_dkinds, mut ps, mut pr)
+                    }
+                }
+                parent_desc = str.concat("parent hop `", str.concat(parent_chain, "` package.grace deps"))
+            }
+            let di = pkg_graph_dep_index(parent_dal, parent_dkinds, seg)
+            if di < 0 {
+                let key = str.concat("undeclared:", chain)
+                if !emitted.contains(key) {
+                    emitted.set(key, "1")
+                    gaps.push(pkg_graph_msg("Grant.via `", via,
+                        str.concat("` hop `", str.concat(chain,
+                            str.concat("` is not declared in ", str.concat(parent_desc,
+                                "; declare it or fix Grant.via"))))))
+                }
+                alive = false
+                break
+            }
+            if strict_unused && !edge_seen.contains(chain) {
+                let key = str.concat("unused:", chain)
+                if !emitted.contains(key) {
+                    emitted.set(key, "1")
+                    var parent_src = pkg_root
+                    if si > 0 {
+                        let pidx = pkg_graph_has_index(node_chains, parent_chain)
+                        if pidx >= 0 { parent_src = node_dirs.get(pidx) }
+                    }
+                    var sb = StringBuilder.with_capacity(256)
+                    sb.push_str("Grant.via `")
+                    sb.push_str(via)
+                    sb.push_str("` hop `")
+                    sb.push_str(chain)
+                    sb.push_str("` (dependency `")
+                    sb.push_str(seg)
+                    sb.push_str("`) is declared but never imported from `")
+                    sb.push_str(parent_src)
+                    sb.push_str("`; remove the unused Grant.via or add `use ")
+                    sb.push_str(seg)
+                    sb.push_str("` in its importer")
+                    gaps.push(sb.finish())
+                }
+                alive = false
+                break
+            }
+            si += 1
+        }
+        vi += 1
+    }
+
+    // (b) Every actual transitive import edge must be covered by an exact
+    // root Grant.via chain (direct root deps are governed by Dep.caps/Dep.ffi).
+    var ei: i64 = 0
+    while ei < edge_chains.len() {
+        let chain = edge_chains.get(ei)
+        if str.find(chain, "/") < 0 { ei += 1; continue }
+        if !pkg_graph_has_exact_via(vias, chain) && !emitted.contains(str.concat("uncovered:", chain)) {
+            emitted.set(str.concat("uncovered:", chain), "1")
+            var sb = StringBuilder.with_capacity(256)
+            sb.push_str("actual import of transitive dependency `")
+            sb.push_str(chain)
+            sb.push_str("` (alias `")
+            sb.push_str(edge_aliases.get(ei))
+            sb.push_str("`) in `")
+            sb.push_str(edge_srcs.get(ei))
+            sb.push_str("`) has no matching Grant.via; add `Grant { via: [...], ... }` in package.grace")
+            gaps.push(sb.finish())
+        }
+        ei += 1
+    }
+    gaps
 }
 
 fn pkg_write_lockfile(
@@ -2827,6 +3340,10 @@ pub fn cmd_pkg_list() -> i64 with fs.Read {
 }
 
 pub fn cmd_pkg_lock(cwd: str) -> i64 with fs.Read + fs.Write {
+    cmd_pkg_lock_ex(cwd, false)
+}
+
+pub fn cmd_pkg_lock_ex(cwd: str, strict_unused: bool) -> i64 with fs.Read + fs.Write {
     let pkg_root = pkg_find_root(cwd)
     if str.len(pkg_root) == 0 {
         io.eprintln("error: no `package.grace` found")
@@ -2835,6 +3352,18 @@ pub fn cmd_pkg_lock(cwd: str) -> i64 with fs.Read + fs.Write {
     let ast = pkg_ast_load(pkg_root)
     if !ast.ok {
         io.eprintln(pkg_ast_format_error(pkg_root, ast))
+        return 1
+    }
+    let ggaps = pkg_ast_grant_graph_gaps_ex(ast, pkg_root, strict_unused)
+    var gi: i64 = 0
+    while gi < ggaps.len() {
+        io.eprintln(str.concat("error[grant_graph_mismatch]: ", ggaps.get(gi)))
+        gi += 1
+    }
+    if ggaps.len() > 0 {
+        io.eprintln(str.concat("hint[grant_graph_mismatch]: Grant.via paths must match real `use` imports in `",
+            str.concat(pkg_root,
+                "` and its locked dependencies; remove unused grants or add missing Grant.via/imports, then re-run `grace pkg lock`")))
         return 1
     }
     var aliases = StrVec.with_capacity(8)
@@ -2968,8 +3497,9 @@ fn pkg_print_usage() {
     println("    add <spec> [flags]       Add a path, `github:owner/repo`, or git dependency")
     println("    install [dir]            Install & lock all dependencies from `package.grace`")
     println("    update                   Refresh dependencies and rewrite `grace.lock`")
-    println("    lock                     Regenerate `grace.lock` with content hashes")
-    println("    verify [dir]             Check dependency sources against `grace.lock`")
+    println("    lock [--grant-graph]     Regenerate `grace.lock` with content hashes")
+    println("    verify [--grant-graph] [dir]")
+    println("                             Check dependency sources against `grace.lock`")
     println("    why <alias>              Explain why a dependency is present")
     println("    remove <alias>           Remove a dependency")
     println("    list                     List declared dependencies")
@@ -2993,15 +3523,40 @@ pub fn cmd_pkg(argc: i64) -> i64 with fs.Read + fs.Write {
     }
     if str.eq(sub, "add") { return cmd_pkg_add(argc, 3) }
     if str.eq(sub, "verify") {
-        let dir = if argc >= 4 { sys.arg(3) } else { sys.cwd() }
+        var strict_unused = false
+        var dir = ""
+        var vi: i64 = 3
+        while vi < argc {
+            let a = sys.arg(vi)
+            if str.eq(a, "--grant-graph") { strict_unused = true }
+            else if str.len(dir) == 0 { dir = a }
+            else {
+                io.eprintln(str.concat("error: unexpected verify argument `", str.concat(a, "`")))
+                return 1
+            }
+            vi += 1
+        }
+        if str.len(dir) == 0 { dir = sys.cwd() }
         let pkg_root = pkg_find_root(dir)
         if str.len(pkg_root) == 0 {
             io.eprintln("error: no `package.grace` found in current or parent directories")
             return 1
         }
-        return pkg_verify_lockfile(pkg_root)
+        return pkg_verify_lockfile_ex(pkg_root, strict_unused)
     }
-    if str.eq(sub, "lock") { return cmd_pkg_lock(sys.cwd()) }
+    if str.eq(sub, "lock") {
+        var strict_unused = false
+        var li: i64 = 3
+        while li < argc {
+            if str.eq(sys.arg(li), "--grant-graph") { strict_unused = true }
+            else {
+                io.eprintln(str.concat("error: unexpected lock argument `", str.concat(sys.arg(li), "`")))
+                return 1
+            }
+            li += 1
+        }
+        return cmd_pkg_lock_ex(sys.cwd(), strict_unused)
+    }
     if str.eq(sub, "update") {
         let root = pkg_find_root(sys.cwd())
         if str.len(root) > 0 {
