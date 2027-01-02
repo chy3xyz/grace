@@ -4,6 +4,8 @@
 use std.str
 use std.fs
 use std.sys
+use std.collections.{StrMap}
+use compiler.embedded.{embedded_std_names, embedded_has_std, embedded_std_source}
 
 const BASE_OFFSET: i64 = 100
 static mut g_counter: i64 = 0
@@ -395,4 +397,36 @@ test "issue #8: comptime/const/static eval, unsigned & narrow ints, f64/f32 indi
     assert((va[0] + va[1]) == 4.0 && (vb[0] + vb[1]) == 4.0)
     let vh = issue8_make_f64_vec()
     assert((vh[0] + vh[1]) == 4.0)
+}
+
+test "embedded_std_names stays in sync with embedded_std_source and std/*.grace" {
+    let names = embedded_std_names()
+    assert(names.len() > 0)
+    var seen = StrMap.with_capacity(names.len() * 2)
+    var i: i64 = 0
+    while i < names.len() {
+        let name = names.get(i)
+        assert(str.len(name) > 0)
+        assert(!seen.contains(name))
+        seen.insert(name, 1)
+        assert(embedded_has_std(name))
+        assert(str.len(embedded_std_source(name)) > 0)
+        i += 1
+    }
+    if fs.is_dir("std") {
+        let entries = fs.list_dir("std")
+        var std_count: i64 = 0
+        var j: i64 = 0
+        while j < entries.len() {
+            let entry = entries.get(j)
+            if str.ends_with(entry, ".grace") {
+                let stem = str.slice(entry, 0, str.len(entry) - 6)
+                assert(embedded_has_std(stem))
+                assert(seen.contains(stem))
+                std_count += 1
+            }
+            j += 1
+        }
+        assert(std_count == names.len())
+    }
 }

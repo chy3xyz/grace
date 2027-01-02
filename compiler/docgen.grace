@@ -1232,33 +1232,182 @@ fn api_strip_std(name: str) -> str {
     str.slice(name, 0, str.len(name))
 }
 
+fn api_is_ident_cont(c: i64) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || (c >= 65 && c <= 90) || c >= 128
+}
+
 fn api_collapse_ws(s: str) -> str {
-    let lines = str.split(s, "\n")
-    var sb = StringBuilder.with_capacity(s.len() + 1)
-    var pending = false
+    let buf = Bytes.from_str(s)
+    let n = buf.len()
+    var sb = StringBuilder.with_capacity(n + 1)
+    var i: i64 = 0
     var started = false
-    var li: i64 = 0
-    while li < lines.len() {
-        let t = str.trim(lines.get(li))
-        if str.len(t) > 0 && !str.starts_with(t, "//") {
-            if started { pending = true }
-            var i: i64 = 0
-            while i < t.len() {
-                let b = str.byte_at(t, i)
-                if b == 32 || b == 9 || b == 13 {
-                    if started { pending = true }
+    var pending_ws = false
+    var pending_comma = false
+    var comma_ws_before = false
+    while i < n {
+        let b = buf[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if started || pending_comma { pending_ws = true }
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n && buf[i + 1] == 47 {
+            if started || pending_comma { pending_ws = true }
+            i += 2
+            while i < n && buf[i] != 10 { i += 1 }
+            continue
+        }
+        if b == 47 && i + 1 < n && buf[i + 1] == 42 {
+            if started || pending_comma { pending_ws = true }
+            i += 2
+            var depth: i64 = 1
+            while i < n && depth > 0 {
+                if buf[i] == 47 && i + 1 < n && buf[i + 1] == 42 {
+                    depth += 1
+                    i += 2
+                } else if buf[i] == 42 && i + 1 < n && buf[i + 1] == 47 {
+                    depth -= 1
+                    i += 2
                 } else {
-                    if pending {
-                        sb.push_byte(32)
-                        pending = false
-                    }
-                    sb.push_byte(b)
-                    started = true
+                    i += 1
                 }
-                i += 1
+            }
+            continue
+        }
+        if b == 44 {
+            if pending_comma {
+                if started && comma_ws_before { sb.push_byte(32) }
+                sb.push_byte(44)
+                started = true
+            }
+            pending_comma = true
+            comma_ws_before = pending_ws
+            pending_ws = false
+            i += 1
+            continue
+        }
+        if b == 125 {
+            if pending_comma {
+                let want_ws = pending_ws || comma_ws_before
+                pending_comma = false
+                comma_ws_before = false
+                pending_ws = false
+                if started && want_ws { sb.push_byte(32) }
+            } else if pending_ws {
+                if started { sb.push_byte(32) }
+                pending_ws = false
+            }
+            sb.push_byte(125)
+            started = true
+            i += 1
+            continue
+        }
+        if pending_comma {
+            if started && comma_ws_before { sb.push_byte(32) }
+            sb.push_byte(44)
+            started = true
+            pending_comma = false
+            comma_ws_before = false
+        }
+        if pending_ws {
+            if started { sb.push_byte(32) }
+            pending_ws = false
+        }
+        if b == 114 && (i == 0 || !api_is_ident_cont(buf[i - 1])) && i + 1 < n && (buf[i + 1] == 34 || buf[i + 1] == 35) {
+            var p = i + 1
+            var hashes: i64 = 0
+            while p < n && buf[p] == 35 {
+                hashes += 1
+                p += 1
+            }
+            if p < n && buf[p] == 34 {
+                while i <= p {
+                    sb.push_byte(buf[i])
+                    i += 1
+                }
+                while i < n {
+                    let c = buf[i]
+                    sb.push_byte(c)
+                    i += 1
+                    if c == 34 {
+                        var h: i64 = 0
+                        while h < hashes && i + h < n && buf[i + h] == 35 { h += 1 }
+                        if h == hashes {
+                            var k: i64 = 0
+                            while k < hashes {
+                                sb.push_byte(35)
+                                k += 1
+                            }
+                            i += hashes
+                            break
+                        }
+                    }
+                }
+                started = true
+                continue
             }
         }
-        li += 1
+        if b == 34 && i + 2 < n && buf[i + 1] == 34 && buf[i + 2] == 34 {
+            sb.push_byte(34)
+            sb.push_byte(34)
+            sb.push_byte(34)
+            i += 3
+            while i < n {
+                if i + 2 < n && buf[i] == 34 && buf[i + 1] == 34 && buf[i + 2] == 34 {
+                    sb.push_byte(34)
+                    sb.push_byte(34)
+                    sb.push_byte(34)
+                    i += 3
+                    break
+                }
+                sb.push_byte(buf[i])
+                i += 1
+            }
+            started = true
+            continue
+        }
+        if b == 34 {
+            sb.push_byte(34)
+            i += 1
+            while i < n {
+                let c = buf[i]
+                sb.push_byte(c)
+                i += 1
+                if c == 92 && i < n {
+                    sb.push_byte(buf[i])
+                    i += 1
+                } else if c == 34 {
+                    break
+                }
+            }
+            started = true
+            continue
+        }
+        if b == 39 {
+            sb.push_byte(39)
+            i += 1
+            while i < n {
+                let c = buf[i]
+                sb.push_byte(c)
+                i += 1
+                if c == 92 && i < n {
+                    sb.push_byte(buf[i])
+                    i += 1
+                } else if c == 39 {
+                    break
+                }
+            }
+            started = true
+            continue
+        }
+        sb.push_byte(b)
+        started = true
+        i += 1
+    }
+    if pending_comma {
+        if started && comma_ws_before { sb.push_byte(32) }
+        sb.push_byte(44)
     }
     sb.finish()
 }
@@ -1290,6 +1439,7 @@ fn api_extract(
     src: str, rel: str,
     mut kinds: StrVec, mut names: StrVec, mut sigs: StrVec, mut docs: StrVec
 ) -> str {
+    if g_ast_inited != 0 { diag_clear() }
     var effs = StrVec.with_capacity(32)
     var flags = Vec.with_capacity(32)
     var lines = Vec.with_capacity(32)
@@ -1297,12 +1447,15 @@ fn api_extract(
 }
 
 fn api_print_item(sig: str, doc: str, show_docs: bool) {
-    let line = str.replace_all(api_collapse_ws(sig), ", }", " }")
-    if show_docs && str.len(doc) > 0 {
-        println(str.concat(line, str.concat("  — ", doc_first_summary(doc))))
-    } else {
-        println(line)
+    let line = api_collapse_ws(sig)
+    if show_docs {
+        let summary = doc_first_summary(doc)
+        if str.len(summary) > 0 {
+            println(str.concat(line, str.concat("  — ", summary)))
+            return
+        }
     }
+    println(line)
 }
 
 fn api_print_group(
@@ -1386,12 +1539,32 @@ fn api_print_items(
     printed
 }
 
-fn api_print_module(src: str, path_label: str, display: str, sym: str, show_docs: bool) -> i64 {
+fn api_has_empty_segment(parts: StrVec) -> bool {
+    if parts.len() == 0 { return true }
+    var i: i64 = 0
+    while i < parts.len() {
+        if str.len(parts.get(i)) == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+fn api_print_module(src: str, path_label: str, display: str, sym: str, show_docs: bool, need_sep: bool) -> i64 {
     var kinds = StrVec.with_capacity(32)
     var names = StrVec.with_capacity(32)
     var sigs = StrVec.with_capacity(32)
     var docs = StrVec.with_capacity(32)
     let mdoc = api_extract(src, path_label, mut kinds, mut names, mut sigs, mut docs)
+    if diag_error_count() > 0 {
+        let rendered = diag_render_all(src, path_label)
+        if str.len(rendered) > 0 {
+            io.eprint(rendered)
+        } else {
+            io.eprintln(str.concat("error: parse error in ", path_label))
+        }
+        diag_clear()
+        return 1
+    }
     let summary = doc_first_summary(mdoc)
     var matched: i64 = 0
     var i: i64 = 0
@@ -1400,9 +1573,14 @@ fn api_print_module(src: str, path_label: str, display: str, sym: str, show_docs
         i += 1
     }
     if matched == 0 {
-        io.eprintln(str.concat("error: no public item `", str.concat(sym, str.concat("` in ", path_label))))
+        if str.len(sym) == 0 {
+            io.eprintln(str.concat("error: no public items in ", path_label))
+        } else {
+            io.eprintln(str.concat("error: no public item `", str.concat(sym, str.concat("` in ", path_label))))
+        }
         return 1
     }
+    if need_sep { println("") }
     var head = StringBuilder.with_capacity(128)
     head.push_str(display)
     if str.len(summary) > 0 {
@@ -1485,46 +1663,61 @@ pub fn cmd_api(argc: i64) -> i64 with fs.Read {
     }
     if targets.len() == 0 { return api_list_modules() }
     var rc: i64 = 0
+    var printed_any = false
     var t: i64 = 0
     while t < targets.len() {
         let arg = targets.get(t)
-        if str.ends_with(arg, ".grace") && fs.is_file(arg) {
-            if t > 0 { println("") }
+        if str.ends_with(arg, ".grace") || arg.contains("/") || arg.contains("\\") {
+            if !fs.is_file(arg) {
+                io.eprintln(str.concat("error: file not found: ", arg))
+                rc = 1
+                t += 1
+                continue
+            }
             let disp = fs.path_stem(arg)
-            if api_print_module(fs.read_text(arg), arg, disp, "", show_docs) != 0 { rc = 1 }
+            if api_print_module(fs.read_text(arg), arg, disp, "", show_docs, printed_any) == 0 {
+                printed_any = true
+            } else {
+                rc = 1
+            }
             t += 1
             continue
         }
-        let direct = api_strip_std(arg)
+        let parts = str.split(arg, ".")
         var mname = ""
         var sym = ""
-        if embedded_has_std(direct) {
-            mname = direct
-        } else {
-            let parts = str.split(arg, ".")
-            var p = parts.len() - 1
-            while p >= 1 {
-                var pre = StringBuilder.with_capacity(32)
-                var k: i64 = 0
-                while k < p {
-                    if k > 0 { pre.push_byte(46) }
-                    pre.push_str(parts.get(k))
-                    k += 1
-                }
-                let cand = api_strip_std(pre.finish())
-                if embedded_has_std(cand) {
-                    mname = cand
-                    var suf = StringBuilder.with_capacity(32)
-                    var q: i64 = p
-                    while q < parts.len() {
-                        if q > p { suf.push_byte(46) }
-                        suf.push_str(parts.get(q))
-                        q += 1
+        if !api_has_empty_segment(parts) {
+            let direct = api_strip_std(arg)
+            if embedded_has_std(direct) {
+                mname = direct
+            } else {
+                var p = parts.len() - 1
+                while p >= 1 {
+                    var pre = StringBuilder.with_capacity(32)
+                    var k: i64 = 0
+                    while k < p {
+                        if k > 0 { pre.push_byte(46) }
+                        pre.push_str(parts.get(k))
+                        k += 1
                     }
-                    sym = suf.finish()
-                    break
+                    let cand = api_strip_std(pre.finish())
+                    if embedded_has_std(cand) {
+                        var suf = StringBuilder.with_capacity(32)
+                        var q: i64 = p
+                        while q < parts.len() {
+                            if q > p { suf.push_byte(46) }
+                            suf.push_str(parts.get(q))
+                            q += 1
+                        }
+                        let sym_cand = suf.finish()
+                        if str.len(sym_cand) > 0 {
+                            mname = cand
+                            sym = sym_cand
+                            break
+                        }
+                    }
+                    p -= 1
                 }
-                p -= 1
             }
         }
         if str.len(mname) == 0 {
@@ -1533,11 +1726,14 @@ pub fn cmd_api(argc: i64) -> i64 with fs.Read {
             t += 1
             continue
         }
-        if t > 0 { println("") }
         let src = embedded_std_source(mname)
         let rel = str.concat("std/", str.concat(mname, ".grace"))
         let disp = str.concat("std.", mname)
-        if api_print_module(src, rel, disp, sym, show_docs) != 0 { rc = 1 }
+        if api_print_module(src, rel, disp, sym, show_docs, printed_any) == 0 {
+            printed_any = true
+        } else {
+            rc = 1
+        }
         t += 1
     }
     rc

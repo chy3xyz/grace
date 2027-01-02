@@ -78,7 +78,7 @@ fn print_help() {
     println("  web dev <dir> [--port N] Build & serve Grace website locally (static or live SSR+RPC)")
     println("  doc [path] [flags]       Generate API docs from `//!` & `///` comments (HTML/MD/JSON)")
     doc_print_options()
-    println("  api [module|module.symbol|file.grace] [--docs]")
+    println("  api [module|module.symbol|file.grace ...] [--docs]")
     println("                           Print compact public signatures for stdlib, a symbol, or a file")
     println("  fmt [--check] <file>     Format Grace source code")
     println("  lint <file>              Run static lints & semantic checks")
