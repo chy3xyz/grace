@@ -89,7 +89,7 @@ test "grace new help and unknown options never create a project" {
     assert str.len(base) > 0
     defer { let _ = fs.remove_all(base) }
 
-    for line in ["new --help", "new -h", "new --strict --help", "new myapp --help"] {
+    for line in ["new --help", "new -h", "new --strict --help", "new myapp --help", "new --help --unknown", "new --unknown --help"] {
         let r = run_in(base, line)
         assert r.code == 0
         assert r.out.contains("usage: grace new [--lib | --workspace] [--strict] <name>")
@@ -103,6 +103,12 @@ test "grace new help and unknown options never create a project" {
         assert r.code == 1
         assert r.err.contains("error: unknown new option `--hlep` (run `grace new --help`)")
     }
+    let extra = run_in(base, "new app strict")
+    assert extra.code == 1
+    assert extra.err.contains("error: unexpected new argument `strict` (run `grace new --help`)")
+    let both = run_in(base, "new --lib --workspace both")
+    assert both.code == 1
+    assert both.err.contains("error: cannot combine --lib and --workspace (run `grace new --help`)")
     // None of the invocations above may create a project directory.
     assert fs.list_dir(base).len() == 0
 }

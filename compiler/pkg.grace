@@ -3262,28 +3262,39 @@ fn pkg_new_print_strict(dir: str, entry_rel: str) {
 }
 
 pub fn cmd_pkg_new(argc: i64) -> i64 with fs.Write {
+    var hi: i64 = 2
+    while hi < argc {
+        let ha = sys.arg(hi)
+        if str.eq(ha, "--help") || str.eq(ha, "-h") {
+            println(pkg_new_usage_text())
+            return 0
+        }
+        hi += 1
+    }
     var name: str = ""
     var is_lib = false
     var is_ws = false
     var is_strict = false
-    var want_help = false
     var i: i64 = 2
     while i < argc {
         let a = sys.arg(i)
         if str.eq(a, "--lib") { is_lib = true }
         else if str.eq(a, "--workspace") { is_ws = true }
         else if str.eq(a, "--strict") || str.eq(a, "--agent") { is_strict = true }
-        else if str.eq(a, "--help") || str.eq(a, "-h") { want_help = true }
-        else if !str.starts_with(a, "-") && str.len(name) == 0 { name = a }
         else if str.starts_with(a, "-") {
             io.eprintln(str.concat("error: unknown new option `", str.concat(a, "` (run `grace new --help`)")))
+            return 1
+        } else if str.len(name) == 0 {
+            name = a
+        } else {
+            io.eprintln(str.concat("error: unexpected new argument `", str.concat(a, "` (run `grace new --help`)")))
             return 1
         }
         i += 1
     }
-    if want_help {
-        println(pkg_new_usage_text())
-        return 0
+    if is_lib && is_ws {
+        io.eprintln("error: cannot combine --lib and --workspace (run `grace new --help`)")
+        return 1
     }
     if str.len(name) == 0 {
         io.eprintln(pkg_new_usage_text())
@@ -3309,14 +3320,22 @@ pub fn cmd_pkg_new(argc: i64) -> i64 with fs.Write {
             "Package {\n    name: \"core\"\n    version: \"0.1.0\"\n    entry: \"src/lib.grace\"\n    caps: []\n    ffi: .Deny\n" +
             strict_tail +
             "    deps: {\n        \"std\": Dep { source: .Std, caps: [] }\n    }\n}\n")
-        let _ = fs.write_text(fs.path_join(lib_src, "lib.grace"),
-            "pub fn greet(who: str) -> str {\n    \"hello, \" + who\n}\n")
+        let core_lib = if is_strict {
+            "pub fn greet(who: str) -> str {\n    \"hello, \" + who\n}\n\ntest \"core greet works\" {\n    assert greet(\"Grace\") == \"hello, Grace\"\n}\n"
+        } else {
+            "pub fn greet(who: str) -> str {\n    \"hello, \" + who\n}\n"
+        }
+        let _ = fs.write_text(fs.path_join(lib_src, "lib.grace"), core_lib)
         let _ = fs.write_text(fs.path_join(name, "crates/app/package.grace"),
             "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n    caps: []\n    ffi: .Deny\n" +
             strict_tail +
             "    deps: {\n        \"std\": Dep { source: .Std, caps: [] },\n        \"core\": Dep { path: \"../core\", caps: [], ffi: .Deny }\n    }\n}\n")
-        let _ = fs.write_text(fs.path_join(app_src, "main.grace"),
-            "use core.lib.{greet}\n\nfn main() -> i64 {\n    println(greet(\"workspace\"))\n    0\n}\n")
+        let app_main = if is_strict {
+            "use core.lib.{greet}\n\nfn main() -> i64 {\n    println(greet(\"workspace\"))\n    0\n}\n\ntest \"app greet works\" {\n    assert greet(\"workspace\") == \"hello, workspace\"\n}\n"
+        } else {
+            "use core.lib.{greet}\n\nfn main() -> i64 {\n    println(greet(\"workspace\"))\n    0\n}\n"
+        }
+        let _ = fs.write_text(fs.path_join(app_src, "main.grace"), app_main)
         println(str.concat("created Grace workspace `", str.concat(name, "` (workspace.grace + crates/core + crates/app)")))
         if is_strict {
             pkg_new_print_strict(name, "crates/app/src/main.grace")
