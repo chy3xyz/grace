@@ -6,7 +6,7 @@
 use std.fs
 use std.str
 use std.sys
-use compiler.pkg.{pkg_ast_grant_graph_gaps, pkg_ast_load}
+use compiler.pkg.{pkg_ast_grant_graph_gaps, pkg_ast_grant_graph_gaps_ex, pkg_ast_load}
 
 fn grace_bin() -> str with fs.Read {
     fs.abs_path(sys.env("GRACE_TEST_BIN") ?? "./build/grace")
@@ -120,6 +120,10 @@ test "Grant.via declared but never imported fails closed under strict graph chec
     assert r_lockstrict.code != 0, r_lockstrict.out
     assert str.contains(r_lockstrict.err, "error[grant_graph_mismatch]"), r_lockstrict.err
     assert str.contains(r_lockstrict.err, "hint[grant_graph_mismatch]"), r_lockstrict.err
+    let r_strict_audit = run_cmd(gbin, app, cache, audit_args())
+    assert r_strict_audit.code != 0, r_strict_audit.out
+    assert str.contains(r_strict_audit.err, "error[grant_graph_mismatch]"), r_strict_audit.err
+    assert str.contains(r_strict_audit.err, "never imported"), r_strict_audit.err
     // Coverage-only default verify still passes: no ungranted actual imports.
     assert run_cmd(gbin, app, cache, pkg_args("verify", false)).code == 0
 
@@ -169,7 +173,8 @@ test "actual transitive import without Grant.via fails closed in pkg verify and 
     assert str.contains(r_verify.err, "hint[grant_graph_mismatch]"), r_verify.err
     assert str.contains(r_verify.err, "actual import of transitive dependency `foreign/trans`"), r_verify.err
     assert str.contains(r_verify.err, "no matching Grant.via"), r_verify.err
-    assert str.contains(r_verify.err, "foreign") && str.contains(r_verify.err, "lib.grace"), r_verify.err
+    assert str.contains(r_verify.err, "foreign/src/lib.grace` has no matching Grant.via"), r_verify.err
+    assert !str.contains(r_verify.err, "`) has no matching Grant.via"), r_verify.err
     let r_lockstrict = run_cmd(gbin, app, cache, pkg_args("verify", true))
     assert r_lockstrict.code != 0, r_lockstrict.out
     assert str.contains(r_lockstrict.err, "error[grant_graph_mismatch]"), r_lockstrict.err
@@ -195,8 +200,17 @@ test "comments, strings, std and local submodules never create bogus import edge
     let app = fs.path_join(base, "app")
     let cache = fs.path_join(base, "cache")
     let gbin = grace_bin()
+    let dl = "$"
     setup_chain(base,
-        "// use foreign\n/* use trans */\nuse std.str\nlet doc = \"use foreign \\(str.from_i64(1))\"\nuse foreign.{a}\n",
+        "// use foreign\n/* outer /* use trans */ still comment */\nuse std.str\n" +
+        "let doc = \"use foreign " + dl + "{\"{\"}\"\n" +
+        "let esc = \"" + dl + dl + " { use foreign } \\" + dl + "{ use foreign }\"\n" +
+        "let bstr = b\"use foreign " + dl + "{\"\n" +
+        "let cstr = c\"use foreign " + dl + "{\"\n" +
+        "let rstr = re\"use foreign " + dl + "{\"\n" +
+        "let raw1 = r#\"\" use foreign \"#\"\n" +
+        "let blk = \"\"\"\nuse foreign\n\"\"\"\n" +
+        "use foreign.{a}\n",
         "use std.str\nuse helper\nuse trans.*\n",
         "\"foreign/trans\"")
     let _ = fs.write_text(fs.path_join(base, "foreign/src/helper.grace"),
@@ -278,4 +292,128 @@ test "simple projects with no grants or only direct imports have zero gaps" {
     let r_lock2 = run_cmd(gbin, app, cache, pkg_args("lock", false))
     assert r_lock2.code == 0, str.concat(r_lock2.err, r_lock2.out)
     assert run_cmd(gbin, app, cache, pkg_args("verify", true)).code == 0
+}
+
+test "raw string, braced interpolation, and reuse/cause/pause word boundaries are lexed accurately" {
+    let base = fs.path_join(sys.temp_dir(), "grace_graph_lex_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    let app = fs.path_join(base, "app")
+    let cache = fs.path_join(base, "cache")
+    let gbin = grace_bin()
+    let dl = "$"
+
+    // 1. Raw string `r"\"` followed by ungranted `use trans` must NOT swallow `use trans`!
+    setup_chain(base, "use foreign\n", "const S: str = r\"\\\"\nuse trans\npub fn a() -> i64 { 1 }\n", "")
+    let g1 = pkg_ast_grant_graph_gaps(pkg_ast_load(app), app)
+    assert g1.len() == 1, "raw string r\"\\\" must not hide subsequent `use trans`"
+    assert str.contains(g1.get(0), "foreign/trans"), g1.get(0)
+
+    // 2. Interpolated string `${"{"}` followed by ungranted `use trans` must NOT swallow `use trans`!
+    let _ = fs.write_text(fs.path_join(base, "foreign/src/lib.grace"),
+        "const S: str = \"" + dl + "{\"{\"}\"\nuse trans\npub fn a() -> i64 { 1 }\n")
+    let g2 = pkg_ast_grant_graph_gaps(pkg_ast_load(app), app)
+    assert g2.len() == 1, "braced interpolation must not desync scanner and hide `use trans`"
+    assert str.contains(g2.get(0), "foreign/trans"), g2.get(0)
+
+    // 3. Words ending in `use` (`reuse`, `cause`, `pause`) must NEVER fabricate `use trans` edges!
+    setup_chain(base, "use foreign\n",
+        "fn reuse(trans: i64) -> i64 { trans }\nfn cause(trans: i64) -> i64 { trans }\nfn pause(trans: i64) -> i64 { trans }\npub fn a() -> i64 { 1 }\n",
+        "\"foreign/trans\"")
+    let g3 = pkg_ast_grant_graph_gaps(pkg_ast_load(app), app)
+    assert g3.len() == 1, "reuse/cause/pause must not satisfy Grant.via foreign/trans"
+    assert str.contains(g3.get(0), "never imported"), g3.get(0)
+
+    // And without a grant, `reuse trans` must NOT fabricate an uncovered transitive import!
+    setup_chain(base, "use foreign\n",
+        "fn reuse(trans: i64) -> i64 { trans }\npub fn a() -> i64 { 1 }\n",
+        "")
+    assert gap_count(app) == 0
+    let r_lock = run_cmd(gbin, app, cache, pkg_args("lock", false))
+    assert r_lock.code == 0, str.concat(r_lock.err, r_lock.out)
+    assert run_cmd(gbin, app, cache, pkg_args("verify", true)).code == 0
+}
+
+test "non-src extra/sneaky.grace is caught and root entry cmd/main.grace is discovered" {
+    let base = fs.path_join(sys.temp_dir(), "grace_graph_dirs_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    let app = fs.path_join(base, "app")
+    let foreign = fs.path_join(base, "foreign")
+    let cache = fs.path_join(base, "cache")
+    let gbin = grace_bin()
+
+    // 1. Ungranted `use trans` hidden in `foreign/extra/sneaky.grace` (outside `src/`) must fail closed!
+    setup_chain(base, "use foreign\n", "pub fn a() -> i64 { 1 }\n", "")
+    let _ = fs.mkdir_all(fs.path_join(foreign, "extra"))
+    let _ = fs.write_text(fs.path_join(foreign, "extra/sneaky.grace"), "use trans\npub fn s() -> i64 { 9 }\n")
+    let g_sneak = pkg_ast_grant_graph_gaps(pkg_ast_load(app), app)
+    assert g_sneak.len() == 1, "foreign/extra/sneaky.grace must not bypass Grant.via check"
+    assert str.contains(g_sneak.get(0), "foreign/extra/sneaky.grace` has no matching Grant.via"), g_sneak.get(0)
+
+    // 2. Root `entry: "cmd/main.grace"` (outside `src/`) must be scanned so valid Grant.via passes!
+    let _ = fs.remove_all(fs.path_join(app, "src"))
+    let _ = fs.mkdir_all(fs.path_join(app, "cmd"))
+    let _ = fs.write_text(fs.path_join(app, "cmd/main.grace"), "use foreign\nfn main() -> i64 { 0 }\n")
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"cmd/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: { \"foreign\": Dep { path: \"../foreign\", caps: [], ffi: .Deny } }\n" +
+        "    grants: [Grant { via: [\"foreign\", \"trans\"], caps: [.FsRead], ffi: .Deny }]\n}\n")
+    assert gap_count(app) == 0
+    let r_lock = run_cmd(gbin, app, cache, pkg_args("lock", false))
+    assert r_lock.code == 0, str.concat(r_lock.err, r_lock.out)
+    assert run_cmd(gbin, app, cache, pkg_args("verify", true)).code == 0
+}
+
+test "dependency cycle a <-> b terminates cleanly and missing parent hop fails closed without root fallback" {
+    let base = fs.path_join(sys.temp_dir(), "grace_graph_cycle_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    let app = fs.path_join(base, "app")
+    let pkg_a = fs.path_join(base, "a")
+    let pkg_b = fs.path_join(base, "b")
+    let shared = fs.path_join(base, "shared")
+    let _ = fs.mkdir_all(fs.path_join(app, "src"))
+    let _ = fs.mkdir_all(fs.path_join(pkg_a, "src"))
+    let _ = fs.mkdir_all(fs.path_join(pkg_b, "src"))
+    let _ = fs.mkdir_all(fs.path_join(shared, "src"))
+
+    // 1. Cycle `a <-> b`: must NOT generate infinite `a/b/a/b/...` chains!
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: { \"a\": Dep { path: \"../a\", caps: [], ffi: .Deny } }\n" +
+        "    grants: [Grant { via: [\"a\", \"b\"], caps: [], ffi: .Deny }]\n}\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "use a\nfn main() -> i64 { 0 }\n")
+    let _ = fs.write_text(fs.path_join(pkg_a, "package.grace"),
+        "Package {\n    name: \"a\"\n    version: \"0.1.0\"\n" +
+        "    deps: { \"b\": Dep { path: \"../b\", caps: [], ffi: .Deny } }\n}\n")
+    let _ = fs.write_text(fs.path_join(pkg_a, "src/lib.grace"), "use b\npub fn fa() -> i64 { 1 }\n")
+    let _ = fs.write_text(fs.path_join(pkg_b, "package.grace"),
+        "Package {\n    name: \"b\"\n    version: \"0.1.0\"\n" +
+        "    deps: { \"a\": Dep { path: \"../a\", caps: [], ffi: .Deny } }\n}\n")
+    let _ = fs.write_text(fs.path_join(pkg_b, "src/lib.grace"), "pub fn fb() -> i64 { 2 }\n")
+    assert gap_count(app) == 0
+
+    // Even if `b` also has `use a`, we get exactly 1 bounded gap (`a/b/a`), never infinite `a/b/a/b/...`!
+    let _ = fs.write_text(fs.path_join(pkg_b, "src/lib.grace"), "use a\npub fn fb() -> i64 { 2 }\n")
+    let g_cyc = pkg_ast_grant_graph_gaps(pkg_ast_load(app), app)
+    assert g_cyc.len() == 1, "cycle must produce 1 bounded gap, got " + str.from_i64(g_cyc.len())
+    assert str.contains(g_cyc.get(0), "`a/b/a`"), g_cyc.get(0)
+
+    // 2. Missing parent hop `["missing", "shared"]` must NEVER fall back to root `shared` dep!
+    let _ = fs.write_text(fs.path_join(shared, "package.grace"),
+        "Package { name: \"shared\"\n    version: \"0.1.0\"\n    deps: {} }\n")
+    let _ = fs.write_text(fs.path_join(shared, "src/lib.grace"), "pub fn sh() -> i64 { 3 }\n")
+    let _ = fs.write_text(fs.path_join(app, "package.grace"),
+        "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"src/main.grace\"\n" +
+        "    caps: []\n    ffi: .Deny\n    arith: .Trap\n    hash: .Secure\n" +
+        "    deps: {\n        \"missing\": Dep { path: \"../does_not_exist\", caps: [], ffi: .Deny }\n" +
+        "        \"shared\": Dep { path: \"../shared\", caps: [], ffi: .Deny }\n    }\n" +
+        "    grants: [Grant { via: [\"missing\", \"shared\"], caps: [.FsRead], ffi: .Deny }]\n}\n")
+    let _ = fs.write_text(fs.path_join(app, "src/main.grace"), "use missing\nuse shared\nfn main() -> i64 { 0 }\n")
+    let g_miss = pkg_ast_grant_graph_gaps(pkg_ast_load(app), app)
+    assert g_miss.len() >= 1, "missing parent hop must fail closed"
+    assert str.contains(g_miss.get(0), "missing") && str.contains(g_miss.get(0), "not installed or readable"), g_miss.get(0)
+    let g_miss_non_strict = pkg_ast_grant_graph_gaps_ex(pkg_ast_load(app), app, false)
+    assert g_miss_non_strict.len() >= 1, "missing parent hop must also fail closed when strict_unused is false"
+    assert str.contains(g_miss_non_strict.get(0), "not installed or readable"), g_miss_non_strict.get(0)
 }

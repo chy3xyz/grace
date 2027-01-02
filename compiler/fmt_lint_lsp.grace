@@ -294,14 +294,14 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
             if lgaps.len() > 0 {
                 io.eprintln("hint[grant_lock_attestation]: run `grace pkg lock` to content-pin every Grant.via hop (sha256 digest + 40-character git SHA) in grace.lock, then re-run `grace audit --strict-prod`")
             }
-            let ggaps = pkg_ast_grant_graph_gaps_ex(pkg_ast, pkg_root, false)
+            let ggaps = pkg_ast_grant_graph_gaps_ex(pkg_ast, pkg_root, true)
             var ggi: i64 = 0
             while ggi < ggaps.len() {
                 io.eprintln(str.concat("error[grant_graph_mismatch]: ", ggaps.get(ggi)))
                 ggi += 1
             }
             if ggaps.len() > 0 {
-                io.eprintln("hint[grant_graph_mismatch]: every actual cross-package transitive `use` import must be covered by an exact-chain Grant.via; add the missing grant or remove the import, then run `grace pkg lock`. Use `grace pkg verify --grant-graph` to also reject declared-but-unused grants")
+                io.eprintln("hint[grant_graph_mismatch]: every actual cross-package transitive `use` import must be covered by an exact-chain Grant.via, and every declared Grant.via hop must correspond to a real `use` import; remove unused grants or add the missing grant/import, then run `grace pkg lock`")
             }
             if gaps.len() > 0 || lgaps.len() > 0 || ggaps.len() > 0 { return 1 }
         }
@@ -1455,45 +1455,40 @@ fn lsp_locals_pop_depth(mut locals: StrVec, depth: i64) {
     }
 }
 
-/// Records `NAME:` bindings inside the first parameter list of a `fn` header.
-fn lsp_add_fn_params(mut locals: StrVec, ln: str, from: i64, depth: i64) {
-    let n = str.len(ln)
-    var p = from
-    while p < n && str.byte_at(ln, p) != 40 { p += 1 }
-    if p >= n { return }
-    let close = str.find_from(ln, ")", p)
-    let end = if close >= 0 { close } else { n }
-    let key = lsp_depth_key(depth)
-    p += 1
-    while p < end {
-        let c = str.byte_at(ln, p)
-        if c == 39 {
-            if p + 1 < end && str.byte_at(ln, p + 1) == 92 {
-                if p + 3 < end && str.byte_at(ln, p + 3) == 39 { p += 4; continue }
-            } else if p + 2 < end && str.byte_at(ln, p + 2) == 39 { p += 3; continue }
-        }
-        if c == 34 {
-            p += 1
-            while p < end && str.byte_at(ln, p) != 34 {
-                if str.byte_at(ln, p) == 92 { p += 1 }
-                p += 1
-            }
-            p += 1
-            continue
-        }
-        if lsp_is_ident_char(c) {
-            let wst = p
-            while p < end && lsp_is_ident_char(str.byte_at(ln, p)) { p += 1 }
-            let w = str.slice(ln, wst, p)
-            let q = lsp_skip_ws(ln, p)
-            if q < end && str.byte_at(ln, q) == 58 && !lsp_is_keyword(w) {
-                locals.push(key)
-                locals.push(w)
-            }
-            continue
-        }
-        p += 1
+fn lsp_vec_has(v: StrVec, needle: str) -> bool {
+    var i: i64 = 0
+    while i < v.len() {
+        if str.eq(v.get(i), needle) { return true }
+        i += 1
     }
+    false
+}
+
+/// Parses the bound identifier after `let`, `var`, or `for`, skipping leading
+/// `mut`, `take`, `ref`, and `&` modifiers. Returns `(start_col, end_col)` or
+/// `(-1, -1)` if no identifier follows.
+fn lsp_parse_binding_ident(ln: str, after_kw: i64) -> (i64, i64) {
+    let n = str.len(ln)
+    var p = lsp_skip_ws(ln, after_kw)
+    var mods: i64 = 0
+    while mods < 4 && p < n {
+        if str.byte_at(ln, p) == 38 {
+            p = lsp_skip_ws(ln, p + 1)
+            mods += 1
+            continue
+        }
+        var e = p
+        while e < n && lsp_is_ident_char(str.byte_at(ln, e)) { e += 1 }
+        if e == p { return (-1, -1) }
+        let w = str.slice(ln, p, e)
+        if str.eq(w, "mut") || str.eq(w, "take") || str.eq(w, "ref") {
+            p = lsp_skip_ws(ln, e)
+            mods += 1
+            continue
+        }
+        return (p, e)
+    }
+    (-1, -1)
 }
 
 /// Single lexical pass over one document that both verifies the cursor is in
@@ -1509,24 +1504,69 @@ fn lsp_scan_refs(src: str, uri: str, name: str, decl_uri: str, decl_line: i64,
     var st = lsp_scan_state_new()
     var cursor_ok = false
     var cursor_checked = false
+    // State for multi-line `fn` parameter lists and bodyless `fn` declarations
+    // (extern/trait signatures): params are buffered until the body `{` actually
+    // opens so bodyless `fn`s never leak shadowed names into later items.
+    var pending_fn_active = false
+    var pending_fn_seen_lparen = false
+    var fn_param_paren_depth: i64 = 0
+    var pending_fn_params = StrVec.with_capacity(8)
+    // State for `extern "..." { ... }` blocks (including next-line `{`).
+    var pending_extern = false
+    // State for `let`/`var` (scan RHS initializer before pushing local shadow)
+    // and `for` (push loop binder at loop body depth `brace_depth + 1`).
+    var pending_let_name = ""
+    var pending_let_depth: i64 = -1
+    var pending_let_col: i64 = -1
+    var pending_for_binder = ""
+    var pending_for_col: i64 = -1
     var line: i64 = 0
     for ln in src.lines() {
         let n = str.len(ln)
-        let can_decl = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
+        pending_let_col = -1
+        pending_for_col = -1
+        let in_code = st.comment_depth == 0 && !st.in_str && !st.in_triple_str
+        let can_decl = in_code &&
                        (st.brace_depth == 0 || (st.in_extern_block && st.brace_depth == 1))
-        let d = if can_decl { lsp_parse_decl_line(ln) } else { LspDecl { kw: "", name: "", col: 0 } }
+        let any_decl = if in_code && fn_param_paren_depth == 0 {
+            lsp_parse_decl_line(ln)
+        } else {
+            LspDecl { kw: "", name: "", col: 0 }
+        }
+        let d = if can_decl { any_decl } else { LspDecl { kw: "", name: "", col: 0 } }
         let decl_word_col = if str.len(d.kw) > 0 && str.eq(d.name, name) { d.col } else { -1 }
-        var eff_depth: i64 = st.brace_depth
-        if can_decl && str.eq(d.kw, "fn") {
-            eff_depth = st.brace_depth + 1
-            lsp_add_fn_params(mut locals, ln, d.col + str.len(d.name), eff_depth)
+        if in_code && st.brace_depth == 0 && lsp_line_opens_extern_block(ln) {
+            pending_extern = true
+        }
+        // A new declaration while a previous `fn` header never opened a `{` body
+        // means the previous `fn` was bodyless (extern/trait signature): discard its params.
+        if pending_fn_active && fn_param_paren_depth == 0 && str.len(any_decl.kw) > 0 {
+            pending_fn_active = false
+            pending_fn_seen_lparen = false
+            pending_fn_params.clear()
+        }
+        var fn_header_name_end: i64 = -1
+        if in_code && fn_param_paren_depth == 0 && str.eq(any_decl.kw, "fn") {
+            pending_fn_active = true
+            pending_fn_seen_lparen = false
+            pending_fn_params.clear()
+            fn_header_name_end = any_decl.col + str.len(any_decl.name)
+            pending_extern = false
+        } else if in_code && st.brace_depth == 0 && str.len(d.kw) > 0 {
+            pending_extern = false
         }
         var i: i64 = 0
         while i < n {
             if !cursor_checked && line == cursor_line && i >= cursor_bcol {
-                cursor_ok = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
-                            !lsp_local_shadowed(locals, name, eff_depth)
-                cursor_checked = true
+                if st.comment_depth > 0 || st.in_str || st.in_triple_str {
+                    cursor_ok = false
+                    cursor_checked = true
+                } else if !lsp_is_ident_char(str.byte_at(ln, i)) {
+                    let shadowed_now = lsp_local_shadowed(locals, name, st.brace_depth) ||
+                        (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, name))
+                    cursor_ok = !shadowed_now
+                    cursor_checked = true
+                }
             }
             let c = str.byte_at(ln, i)
             if st.comment_depth > 0 {
@@ -1572,27 +1612,86 @@ fn lsp_scan_refs(src: str, uri: str, name: str, decl_uri: str, decl_line: i64,
                     i += 3; continue
                 }
             }
+            if c == 40 {
+                if pending_fn_active && i >= fn_header_name_end &&
+                   (!pending_fn_seen_lparen || fn_param_paren_depth > 0)
+                {
+                    pending_fn_seen_lparen = true
+                    fn_param_paren_depth += 1
+                }
+                i += 1
+                continue
+            }
+            if c == 41 {
+                if fn_param_paren_depth > 0 { fn_param_paren_depth -= 1 }
+                i += 1
+                continue
+            }
+            if c == 59 {
+                if pending_fn_active && fn_param_paren_depth == 0 {
+                    pending_fn_active = false
+                    pending_fn_seen_lparen = false
+                    pending_fn_params.clear()
+                }
+                if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+                    locals.push(lsp_depth_key(pending_let_depth))
+                    locals.push(pending_let_name)
+                    pending_let_name = ""
+                    pending_let_depth = -1
+                }
+                i += 1
+                continue
+            }
             if lsp_is_ident_char(c) {
                 let wst = i
                 while i < n && lsp_is_ident_char(str.byte_at(ln, i)) { i += 1 }
                 let w = str.slice(ln, wst, i)
-                if str.eq(w, "let") || str.eq(w, "var") || str.eq(w, "for") {
-                    let lp = lsp_skip_ws(ln, i)
-                    var le = lp
-                    while le < n && lsp_is_ident_char(str.byte_at(ln, le)) { le += 1 }
-                    if le > lp {
-                        locals.push(lsp_depth_key(st.brace_depth))
-                        locals.push(str.slice(ln, lp, le))
+                var is_local_binding_here = false
+                if pending_fn_active && fn_param_paren_depth == 1 {
+                    let q = lsp_skip_ws(ln, i)
+                    if q < n && str.byte_at(ln, q) == 58 && !lsp_is_keyword(w) {
+                        pending_fn_params.push(w)
+                        is_local_binding_here = true
                     }
                 }
+                if str.eq(w, "let") || str.eq(w, "var") {
+                    let b = lsp_parse_binding_ident(ln, i)
+                    if b.0 >= 0 && b.1 > b.0 {
+                        let bname = str.slice(ln, b.0, b.1)
+                        if !lsp_is_keyword(bname) {
+                            pending_let_name = bname
+                            pending_let_depth = st.brace_depth
+                            pending_let_col = b.0
+                        }
+                    }
+                } else if str.eq(w, "for") {
+                    let b = lsp_parse_binding_ident(ln, i)
+                    if b.0 >= 0 && b.1 > b.0 {
+                        let bname = str.slice(ln, b.0, b.1)
+                        if !lsp_is_keyword(bname) {
+                            pending_for_binder = bname
+                            pending_for_col = b.0
+                        }
+                    }
+                }
+                if wst == pending_let_col || wst == pending_for_col {
+                    is_local_binding_here = true
+                }
+                let is_decl_here = wst == decl_word_col
+                let shadowed_here = is_local_binding_here ||
+                    lsp_local_shadowed(locals, name, st.brace_depth) ||
+                    (!is_decl_here && pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, name))
+                if !cursor_checked && line == cursor_line && wst <= cursor_bcol && cursor_bcol <= i {
+                    cursor_ok = !shadowed_here
+                    cursor_checked = true
+                }
                 if str.eq(w, name) {
-                    let is_decl_here = wst == decl_word_col
                     let u16_st = lsp_byte_to_utf16_col(ln, wst)
                     let is_target_decl = is_decl_here && str.eq(uri, decl_uri) &&
                                          line == decl_line && u16_st == decl_col
                     if (!is_decl_here || (is_target_decl && include_decl)) &&
                        hits.len() < max_hits * 4 &&
-                       !lsp_local_shadowed(locals, name, eff_depth)
+                       !shadowed_here
                     {
                         hits.push(str.from_i64(line))
                         hits.push(str.from_i64(u16_st))
@@ -1602,20 +1701,62 @@ fn lsp_scan_refs(src: str, uri: str, name: str, decl_uri: str, decl_line: i64,
                 }
                 continue
             }
-            if c == 123 { st.brace_depth += 1; i += 1; continue }
+            if c == 123 {
+                if st.brace_depth == 0 && pending_extern {
+                    st.in_extern_block = true
+                    pending_extern = false
+                }
+                st.brace_depth += 1
+                if pending_fn_active && fn_param_paren_depth == 0 {
+                    let fk = lsp_depth_key(st.brace_depth)
+                    var pi: i64 = 0
+                    while pi < pending_fn_params.len() {
+                        locals.push(fk)
+                        locals.push(pending_fn_params.get(pi))
+                        pi += 1
+                    }
+                    pending_fn_params.clear()
+                    pending_fn_active = false
+                    pending_fn_seen_lparen = false
+                }
+                if str.len(pending_for_binder) > 0 {
+                    locals.push(lsp_depth_key(st.brace_depth))
+                    locals.push(pending_for_binder)
+                    pending_for_binder = ""
+                }
+                i += 1
+                continue
+            }
             if c == 125 {
+                if pending_fn_active && fn_param_paren_depth == 0 {
+                    pending_fn_active = false
+                    pending_fn_seen_lparen = false
+                    pending_fn_params.clear()
+                }
+                if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+                    pending_let_name = ""
+                    pending_let_depth = -1
+                }
                 if st.brace_depth > 0 {
                     lsp_locals_pop_depth(mut locals, st.brace_depth)
                     st.brace_depth -= 1
                 }
+                if st.brace_depth == 0 { st.in_extern_block = false }
                 i += 1
                 continue
             }
             i += 1
         }
+        if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+            locals.push(lsp_depth_key(pending_let_depth))
+            locals.push(pending_let_name)
+            pending_let_name = ""
+            pending_let_depth = -1
+        }
         if !cursor_checked && line == cursor_line {
-            cursor_ok = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
-                        !lsp_local_shadowed(locals, name, st.brace_depth)
+            let shadowed_eol = lsp_local_shadowed(locals, name, st.brace_depth) ||
+                (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, name))
+            cursor_ok = st.comment_depth == 0 && !st.in_str && !st.in_triple_str && !shadowed_eol
             cursor_checked = true
         }
         line += 1
@@ -1702,8 +1843,16 @@ fn lsp_references(id: i64, uri: str, src: str, line: i64, col: i64,
         let u = uris.get(ui)
         let dr = lsp_doc_get(u)
         if dr.0 {
+            // Skip other open/package documents that declare their own top-level
+            // item of the same name so unrelated local definitions do not bleed
+            // references across files.
+            if !str.eq(u, hit.uri) && lsp_find_decl_in(dr.1, u, word).line >= 0 {
+                ui += 1
+                continue
+            }
             let scan = lsp_scan_refs(dr.1, u, word, hit.uri, hit.line, hit.col,
-                                     include_decl, line, bcol, 500)
+                                     include_decl, if ui == 0 { line } else { -1 },
+                                     if ui == 0 { bcol } else { -1 }, 500)
             if ui == 0 && !scan.0 {
                 lsp_send_empty_locations(id)
                 return
@@ -1757,15 +1906,21 @@ fn lsp_workspace_symbols(id: i64, query: str) with fs.Read {
         if dr.0 && str.ends_with(u, ".grace") {
             var st = lsp_scan_state_new()
             var impl_depth: i64 = -1
+            var impl_entered = false
             var line: i64 = 0
             for ln in dr.1.lines() {
                 let can_top = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
                               (st.brace_depth == 0 || (st.in_extern_block && st.brace_depth == 1))
-                let can_impl = impl_depth >= 0 && st.brace_depth == impl_depth &&
+                let can_impl = impl_depth >= 0 && impl_entered && st.brace_depth == impl_depth &&
                                st.comment_depth == 0 && !st.in_str && !st.in_triple_str
                 if can_top || can_impl {
                     let d = lsp_parse_decl_line(ln)
-                    if can_top && str.eq(d.kw, "impl") { impl_depth = st.brace_depth + 1 }
+                    if can_top && str.eq(d.kw, "impl") {
+                        impl_depth = st.brace_depth + 1
+                        impl_entered = false
+                    } else if can_top && !impl_entered && str.len(d.kw) > 0 {
+                        impl_depth = -1
+                    }
                     if str.len(d.kw) > 0 && str.len(d.name) > 0 && lsp_ws_symbol_match(d.name, query) {
                         let dcol = lsp_byte_to_utf16_col(ln, d.col)
                         let dend = lsp_byte_to_utf16_col(ln, d.col + str.len(d.name))
@@ -1800,7 +1955,14 @@ fn lsp_workspace_symbols(id: i64, query: str) with fs.Read {
                     }
                 }
                 lsp_scan_advance_line(mut st, ln)
-                if impl_depth >= 0 && st.brace_depth < impl_depth { impl_depth = -1 }
+                if impl_depth >= 0 {
+                    if !impl_entered && st.brace_depth >= impl_depth {
+                        impl_entered = true
+                    } else if impl_entered && st.brace_depth < impl_depth {
+                        impl_depth = -1
+                        impl_entered = false
+                    }
+                }
                 line += 1
                 if count >= 120 { break }
             }

@@ -633,6 +633,97 @@ def main():
     assert len(gen_syms) == 120, f"workspace/symbol cap violated: {len(gen_syms)}"
     print("ok: workspace/symbol filtered, deduplicated, honored didClose, and capped at 120")
 
+    # 4. H8 & M4 regressions: all 7 references bugs + next-line `{` in impl + cross-doc shadowing.
+    h8_uri = "file:///tmp/grace_lsp_h8.grace"
+    h8_src = (
+        "fn h8_alpha() -> i64 { 1 }\n"                     # 0
+        "extern \"C\" fn ext_decl(h8_alpha: i64) -> i64\n" # 1: bodyless fn param must not leak
+        "fn h8_beta(h8_beta: i64) -> i64 {\n"              # 2: self-named param must not shadow fn decl name
+        "    h8_beta\n"                                    # 3
+        "}\n"                                              # 4
+        "extern \"C\" {\n"                                 # 5: extern block sets in_extern_block
+        "    fn h8_ext_blk(x: i64) -> i64\n"               # 6
+        "}\n"                                              # 7
+        "fn h8_gamma() -> i64 { 2 }\n"                     # 8
+        "fn h8_delta() -> i64 { 3 }\n"                     # 9
+        "fn h8_multi(\n"                                   # 10: multi-line fn parameter list
+        "    h8_delta: i64,\n"                             # 11
+        ") -> i64 {\n"                                     # 12
+        "    h8_delta\n"                                   # 13
+        "}\n"                                              # 14
+        "fn h8_use(xs: Vec[i64]) -> i64 {\n"               # 15
+        "    let mut h8_alpha = h8_alpha()\n"              # 16: let mut + RHS before shadow
+        "    let a = h8_alpha\n"                           # 17: shadowed
+        "    for take h8_gamma in xs {\n"                  # 18: for take binder at loop depth
+        "        let _ = h8_gamma\n"                       # 19: shadowed inside loop
+        "    }\n"                                          # 20: loop binder pops here
+        "    let h8_gamma = h8_gamma()\n"                  # 21: RHS h8_gamma() found; LHS shadows after
+        "    let g = h8_gamma\n"                           # 22: shadowed
+        "    a + g + h8_beta(1) + h8_delta() + h8_ext_blk(0) + h8_multi(0)\n"  # 23
+        "}\n"                                              # 24
+        "struct NextImpl { x: i64 }\n"                     # 25
+        "impl NextImpl\n"                                  # 26: next-line `{` in impl (M4)
+        "{\n"                                              # 27
+        "    fn next_impl_method(self) -> i64 { self.x }\n"# 28
+        "}\n"                                              # 29
+    )
+    h8_other_uri = "file:///tmp/grace_lsp_h8_other.grace"
+    h8_other_src = (
+        "fn h8_alpha() -> i64 { 99 }\n"
+        "fn other_caller() -> i64 { h8_alpha() }\n"
+    )
+    for u, txt in ((h8_uri, h8_src), (h8_other_uri, h8_other_src)):
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": u, "languageId": "grace", "version": 1, "text": txt}},
+        }, compact=False)
+        for msg in messages:
+            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == u:
+                break
+
+    # H8.1 + H8.4 + H8.6 + M4(cross-doc): h8_alpha must NOT leak from ext_decl,
+    # must find RHS of `let mut h8_alpha = h8_alpha()`, skip LHS/line 17, and NOT bleed into h8_other_uri!
+    r_alpha_all = ref_locs(70, h8_uri, {"line": 0, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_alpha_all] == [(h8_uri, 16, 23)], f"H8.1/4/6/M4 h8_alpha failed: {r_alpha_all}"
+    assert ref_locs(71, h8_uri, {"line": 16, "character": 14}, True) == [], "cursor on `let mut h8_alpha` LHS should be []"
+
+    # H8.2: `fn h8_beta(h8_beta: i64)` — cursor on fn name works; includeDeclaration controls line 2; body line 3 skipped.
+    r_beta_no = ref_locs(72, h8_uri, {"line": 2, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_beta_no] == [(h8_uri, 23, 12)], f"H8.2 h8_beta (no decl) failed: {r_beta_no}"
+    r_beta_inc = ref_locs(73, h8_uri, {"line": 2, "character": 3}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_beta_inc] == [(h8_uri, 2, 3), (h8_uri, 23, 12)], f"H8.2 h8_beta (inc decl) failed: {r_beta_inc}"
+    assert ref_locs(74, h8_uri, {"line": 2, "character": 12}, True) == [], "H8.2 cursor on self-named param should be []"
+
+    # H8.3: `extern "C" { fn h8_ext_blk(...) }` honors includeDeclaration: false vs true.
+    r_ext_no = ref_locs(75, h8_uri, {"line": 6, "character": 7}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_ext_no] == [(h8_uri, 23, 38)], f"H8.3 extern block (no decl) failed: {r_ext_no}"
+    r_ext_inc = ref_locs(76, h8_uri, {"line": 6, "character": 7}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_ext_inc] == [(h8_uri, 6, 7), (h8_uri, 23, 38)], f"H8.3 extern block (inc decl) failed: {r_ext_inc}"
+
+    # H8.4 + H8.5 + H8.6: `for take h8_gamma` pops after `}` at line 20; RHS of `let h8_gamma = h8_gamma()` on line 21 found; line 22 shadowed.
+    r_gamma_no = ref_locs(77, h8_uri, {"line": 8, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_gamma_no] == [(h8_uri, 21, 19)], f"H8.4/5/6 h8_gamma failed: {r_gamma_no}"
+
+    # H8.7: multi-line `fn h8_multi(\n h8_delta: i64,\n)` shadows line 11 & 13, pops at line 14, finds call at line 23.
+    r_delta_no = ref_locs(78, h8_uri, {"line": 9, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_delta_no] == [(h8_uri, 23, 25)], f"H8.7 multi-line param h8_delta failed: {r_delta_no}"
+    assert ref_locs(79, h8_uri, {"line": 11, "character": 5}, True) == [], "H8.7 cursor on multi-line param should be []"
+
+    # M4: `impl NextImpl\n{ fn next_impl_method ... }` exposes `next_impl_method` in workspace/symbol.
+    next_syms = ws_symbols(80, "next_impl_method")
+    assert any(s["name"] == "next_impl_method" and s["location"]["uri"] == h8_uri and
+               s["location"]["range"]["start"]["line"] == 28 for s in next_syms), (
+        f"M4 next-line impl brace missed method: {next_syms}"
+    )
+    print("ok: H8 (all 7 reference bugs) and M4 (next-line impl brace + cross-doc scoping) passed")
+
     send({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
     assert next_response(2).get("result") is None, "unexpected shutdown result"
     send({"jsonrpc": "2.0", "method": "exit", "params": None})

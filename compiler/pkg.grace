@@ -2286,7 +2286,7 @@ pub fn pkg_prod_grant_gaps(pkg_root: str) -> StrVec with fs.Read {
 // ---------------------------------------------------------------------------
 
 fn pkg_graph_ident_start(c: i64) -> bool {
-    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c >= 128
 }
 
 fn pkg_graph_ident_cont(c: i64) -> bool {
@@ -2340,43 +2340,78 @@ fn pkg_graph_skip_char(src: str, pos: i64, n: i64) -> i64 {
     p
 }
 
-/// Skips a string literal beginning at `"` (triple-quoted block strings, `\`
-/// escapes, `c"..."` C strings and `\(...)` interpolations with nested strings).
-fn pkg_graph_skip_string(src: str, pos: i64, n: i64) -> i64 {
+/// Scans a Grace raw string `r"..."`, `r#"..."#`, `r##"..."##` starting at `r`.
+/// Returns `-1` if `pos` does not begin a raw string literal.
+fn pkg_graph_try_skip_raw_string(src: str, pos: i64, n: i64) -> i64 {
+    if pos >= n || str.byte_at(src, pos) != 114 { return -1 }
     var p = pos + 1
-    if p + 1 < n && str.byte_at(src, p) == 34 && str.byte_at(src, p + 1) == 34 {
+    var hashes: i64 = 0
+    while p < n && str.byte_at(src, p) == 35 {
+        hashes += 1
+        p += 1
+    }
+    if p >= n || str.byte_at(src, p) != 34 { return -1 }
+    p += 1
+    while p < n {
+        if str.byte_at(src, p) == 34 {
+            var ok = true
+            var h: i64 = 0
+            while h < hashes {
+                if p + 1 + h >= n || str.byte_at(src, p + 1 + h) != 35 {
+                    ok = false
+                    break
+                }
+                h += 1
+            }
+            if ok { return p + 1 + hashes }
+        }
+        p += 1
+    }
+    n
+}
+
+/// Skips a Grace string literal beginning at `"`:
+/// - `allow_triple`: handles triple-quoted block strings `"""..."""` (no `\` escapes, matching `lexer.grace`).
+/// - `allow_interp`: handles `${...}` interpolation with balanced braces, `$$` and `\$` escapes,
+///   nested comments, char literals, raw strings, and nested strings inside `${...}` (e.g. `"${"{"}"`).
+/// - `allow_interp == false`: handles non-interpolated `b"..."`, `c"..."`, `re"..."` strings.
+fn pkg_graph_skip_string(src: str, pos: i64, n: i64, allow_interp: bool, allow_triple: bool) -> i64 {
+    var p = pos + 1
+    if allow_triple && p + 1 < n && str.byte_at(src, p) == 34 && str.byte_at(src, p + 1) == 34 {
         p += 2
-        while p < n {
-            if str.byte_at(src, p) == 92 && p + 1 < n { p += 2; continue }
-            if str.byte_at(src, p) == 34 && p + 2 < n &&
-               str.byte_at(src, p + 1) == 34 && str.byte_at(src, p + 2) == 34 {
+        while p + 2 < n {
+            if str.byte_at(src, p) == 34 && str.byte_at(src, p + 1) == 34 && str.byte_at(src, p + 2) == 34 {
                 return p + 3
             }
             p += 1
         }
         return n
     }
-    var stack = StrVec.with_capacity(4)
+    var brace_depth: i64 = 0
     while p < n {
         let c = str.byte_at(src, p)
-        if stack.len() > 0 && str.eq(stack[stack.len() - 1], "\"") {
-            if c == 92 && p + 1 < n { p += 2; continue }
-            if c == 34 { let _ = stack.pop() }
+        if brace_depth == 0 {
+            if c == 34 { return p + 1 }
+            if c == 92 {
+                p += if p + 1 < n { 2 } else { 1 }
+                continue
+            }
+            if allow_interp && c == 36 && p + 1 < n {
+                let nxt = str.byte_at(src, p + 1)
+                if nxt == 36 {
+                    p += 2
+                    continue
+                }
+                if nxt == 123 {
+                    brace_depth = 1
+                    p += 2
+                    continue
+                }
+            }
             p += 1
             continue
         }
-        if c == 92 && p + 1 < n {
-            if str.byte_at(src, p + 1) == 40 { stack.push(")") }
-            p += 2
-            continue
-        }
-        if c == 34 {
-            if stack.len() == 0 { return p + 1 }
-            stack.push("\"")
-            p += 1
-            continue
-        }
-        if c == 39 { p = pkg_graph_skip_char(src, p, n); continue }
+        // Inside `${ ... }` interpolation expression: lex Grace tokens properly.
         if c == 47 && p + 1 < n && str.byte_at(src, p + 1) == 47 {
             p += 2
             while p < n && str.byte_at(src, p) != 10 { p += 1 }
@@ -2386,19 +2421,33 @@ fn pkg_graph_skip_string(src: str, pos: i64, n: i64) -> i64 {
             p = pkg_graph_skip_block_comment(src, p + 2, n)
             continue
         }
-        if stack.len() > 0 {
-            if c == 40 { stack.push(")") }
-            else if c == 91 { stack.push("]") }
-            else if c == 123 { stack.push("}") }
-            else if c == 41 || c == 93 || c == 125 {
-                let top = stack[stack.len() - 1]
-                if (c == 41 && str.eq(top, ")")) || (c == 93 && str.eq(top, "]")) ||
-                   (c == 125 && str.eq(top, "}"))
-                {
-                    let _ = stack.pop()
-                }
-            }
+        if c == 34 {
+            p = pkg_graph_skip_string(src, p, n, true, true)
+            continue
         }
+        if c == 39 {
+            p = pkg_graph_skip_char(src, p, n)
+            continue
+        }
+        if pkg_graph_ident_start(c) {
+            let raw_end = pkg_graph_try_skip_raw_string(src, p, n)
+            if raw_end >= 0 { p = raw_end; continue }
+            if c == 98 && p + 1 < n && str.byte_at(src, p + 1) == 39 {
+                p = pkg_graph_skip_char(src, p + 1, n)
+                continue
+            }
+            let st = p
+            p += 1
+            while p < n && pkg_graph_ident_cont(str.byte_at(src, p)) { p += 1 }
+            if p < n && str.byte_at(src, p) == 34 {
+                let w = str.slice(src, st, p)
+                let interp = !(str.eq(w, "b") || str.eq(w, "c") || str.eq(w, "re"))
+                p = pkg_graph_skip_string(src, p, n, interp, false)
+            }
+            continue
+        }
+        if c == 123 { brace_depth += 1; p += 1; continue }
+        if c == 125 { brace_depth -= 1; p += 1; continue }
         p += 1
     }
     n
@@ -2412,9 +2461,11 @@ fn pkg_graph_use_head(src: str, pos: i64, n: i64) -> str {
 }
 
 /// Collects the head alias of every top-level `use <path>` statement in one
-/// source file. Comments, string/char literals and brace-nested bodies are
-/// skipped so `use` text in comments/strings and local `use mut` bindings never
-/// create bogus import edges.
+/// source file using Grace's lexical rules (line comments, nested `/* */`
+/// comments, interpolated `"..."` with `${...}` / `$$` / `\$`, non-interpolated
+/// `b"..."`/`c"..."`/`re"..."`, raw `r#*"..."#*`, triple-quoted `"""..."""`,
+/// char literals `'...'`, and full-identifier word boundaries so `reuse`/
+/// `cause`/`pause` never create bogus edges).
 fn pkg_graph_source_uses(src: str, mut out: StrVec) {
     let n = str.len(src)
     var p = 0
@@ -2430,47 +2481,95 @@ fn pkg_graph_source_uses(src: str, mut out: StrVec) {
             p = pkg_graph_skip_block_comment(src, p + 2, n)
             continue
         }
-        if c == 34 { p = pkg_graph_skip_string(src, p, n); continue }
-        if c == 39 { p = pkg_graph_skip_char(src, p, n); continue }
-        if c == 99 && p + 1 < n && str.byte_at(src, p + 1) == 34 {
-            p = pkg_graph_skip_string(src, p + 1, n)
+        if c == 34 {
+            p = pkg_graph_skip_string(src, p, n, true, true)
+            continue
+        }
+        if c == 39 {
+            p = pkg_graph_skip_char(src, p, n)
             continue
         }
         if c == 123 { depth += 1; p += 1; continue }
         if c == 125 { if depth > 0 { depth -= 1 }; p += 1; continue }
-        if depth == 0 && c == 117 && p + 3 <= n &&
-           str.byte_at(src, p + 1) == 115 && str.byte_at(src, p + 2) == 101 &&
-           (p + 3 == n || !pkg_graph_ident_cont(str.byte_at(src, p + 3)))
-        {
-            let q = pkg_graph_skip_trivia(src, p + 3, n)
-            let head = pkg_graph_use_head(src, q, n)
-            if str.len(head) > 0 {
-                out.push(head)
-                p = q
+        if pkg_graph_ident_start(c) {
+            let raw_end = pkg_graph_try_skip_raw_string(src, p, n)
+            if raw_end >= 0 { p = raw_end; continue }
+            if c == 98 && p + 1 < n && str.byte_at(src, p + 1) == 39 {
+                p = pkg_graph_skip_char(src, p + 1, n)
                 continue
             }
+            let st = p
+            p += 1
+            while p < n && pkg_graph_ident_cont(str.byte_at(src, p)) { p += 1 }
+            let wlen = p - st
+            if p < n && str.byte_at(src, p) == 34 {
+                let w = str.slice(src, st, p)
+                let interp = !(str.eq(w, "b") || str.eq(w, "c") || str.eq(w, "re"))
+                p = pkg_graph_skip_string(src, p, n, interp, false)
+                continue
+            }
+            if depth == 0 && wlen == 3 &&
+               str.byte_at(src, st) == 117 && str.byte_at(src, st + 1) == 115 && str.byte_at(src, st + 2) == 101
+            {
+                let q = pkg_graph_skip_trivia(src, p, n)
+                let head = pkg_graph_use_head(src, q, n)
+                if str.len(head) > 0 {
+                    out.push(head)
+                    p = q + str.len(head)
+                    continue
+                }
+            }
+            continue
         }
         p += 1
     }
 }
 
-/// Source discovery for one package: all `.grace` files under `src/` plus
-/// root-level `.grace` modules (e.g. `entry: "main.grace"`), excluding manifests.
+fn pkg_graph_skip_dir_name(name: str) -> bool {
+    str.eq(name, ".git") || str.eq(name, "build") || str.eq(name, ".grace_deps") ||
+    str.eq(name, "target") || str.eq(name, "node_modules")
+}
+
+/// Source discovery for one package: walks all `.grace` files under `dir`
+/// recursively (e.g. `src/`, `cmd/main.grace`, `extra/mod.grace`), excluding
+/// `package.grace` / `workspace.grace`, VCS/build/cache directories, and
+/// nested sub-packages that have their own `package.grace` / `workspace.grace`.
 fn pkg_graph_source_files(dir: str) -> StrVec with fs.Read {
     var out = StrVec.with_capacity(8)
     if !fs.is_dir(dir) { return out }
-    let src_dir = fs.path_join(dir, "src")
-    if fs.is_dir(src_dir) {
-        for f in fs.walk_dir(src_dir) {
-            if str.ends_with(f, ".grace") { out.push(f) }
+    var stack = StrVec.with_capacity(8)
+    stack.push(dir)
+    var si: i64 = 0
+    while si < stack.len() {
+        let cur = stack.get(si)
+        si += 1
+        var entries = fs.list_dir(cur)
+        entries.sort()
+        var ei: i64 = 0
+        while ei < entries.len() {
+            let name = entries.get(ei)
+            ei += 1
+            if str.eq(name, ".") || str.eq(name, "..") { continue }
+            let full = fs.path_join(cur, name)
+            if fs.is_dir(full) {
+                if pkg_graph_skip_dir_name(name) { continue }
+                if fs.is_file(fs.path_join(full, "package.grace")) ||
+                   fs.is_file(fs.path_join(full, "workspace.grace"))
+                {
+                    continue
+                }
+                stack.push(full)
+            } else if str.ends_with(name, ".grace") {
+                if str.eq(name, "package.grace") || str.eq(name, "workspace.grace") { continue }
+                out.push(full)
+            }
         }
     }
-    for name in fs.list_dir(dir) {
-        if !str.ends_with(name, ".grace") { continue }
-        if str.eq(name, "package.grace") || str.eq(name, "workspace.grace") { continue }
-        out.push(fs.path_join(dir, name))
-    }
     out
+}
+
+fn pkg_graph_norm_path(p: str) -> str {
+    str.replace_all(p, "\\", "/")
 }
 
 /// Resolves one dependency hop relative to its parent package directory, using
@@ -2546,6 +2645,14 @@ pub fn pkg_ast_grant_graph_gaps(ast: PkgAst, pkg_root: str) -> StrVec with fs.Re
 pub fn pkg_ast_grant_graph_gaps_ex(
     ast: PkgAst, pkg_root: str, strict_unused: bool
 ) -> StrVec with fs.Read {
+    let lpath = fs.path_join(pkg_root, "grace.lock")
+    let rows = pkg_parse_lock_rows(if fs.is_file(lpath) { fs.read_text(lpath) } else { "" })
+    pkg_ast_grant_graph_gaps_with_rows(ast, pkg_root, strict_unused, rows)
+}
+
+fn pkg_ast_grant_graph_gaps_with_rows(
+    ast: PkgAst, pkg_root: str, strict_unused: bool, rows: PkgLockRows
+) -> StrVec with fs.Read {
     var gaps = StrVec.with_capacity(8)
     var vias = StrVec.with_capacity(8)
     var gcaps = StrVec.with_capacity(8)
@@ -2568,23 +2675,28 @@ pub fn pkg_ast_grant_graph_gaps_ex(
     }
     if !has_external && vias.len() == 0 { return gaps }
 
-    let lpath = fs.path_join(pkg_root, "grace.lock")
-    let rows = pkg_parse_lock_rows(if fs.is_file(lpath) { fs.read_text(lpath) } else { "" })
-
     // Phase 1: BFS over *declared* dependencies (root is node 0, chain "") to
-    // build the installed package tree. This is independent of `use` statements
-    // so declaration checks in (a) see the real parent manifest for every hop.
+    // build the installed package tree. Tracks canonical directories along the
+    // active ancestor chain to break cycles (`a <-> b`) cleanly without
+    // generating infinite `a/b/a/b/...` chains, and fails closed if the node
+    // cap is exceeded instead of silently truncating.
+    let max_nodes: i64 = 64
     var node_chains = StrVec.with_capacity(16)
     var node_dirs = StrVec.with_capacity(16)
+    var node_cdirs = StrVec.with_capacity(16)
+    var node_parents = Vec[i64].with_capacity(16)
     var queue = Vec[i64].with_capacity(16)
     node_chains.push("")
     node_dirs.push(pkg_root)
+    node_cdirs.push(pkg_graph_norm_path(fs.abs_path(pkg_root)))
+    node_parents.push(-1)
     queue.push(0)
     var qhead: i64 = 0
     var visited = Dict.new()
     visited.set("", "1")
+    var truncated = false
 
-    while qhead < queue.len() && node_chains.len() < 64 {
+    while qhead < queue.len() && !truncated {
         let qi = queue[qhead]
         qhead += 1
         let chain = node_chains.get(qi)
@@ -2609,20 +2721,41 @@ pub fn pkg_ast_grant_graph_gaps_ex(
                     str.concat(chain, str.concat("/", dep_alias))
                 }
                 let child_dir = pkg_graph_dep_dir(dir, child_chain, dep_kind, dspecs.get(di), drefs.get(di), rows)
-                if str.len(child_dir) > 0 && fs.is_dir(child_dir) &&
-                   !visited.contains(child_chain) && node_chains.len() < 64
-                {
+                if str.len(child_dir) > 0 && fs.is_dir(child_dir) && !visited.contains(child_chain) {
+                    let child_cdir = pkg_graph_norm_path(fs.abs_path(child_dir))
+                    var is_cycle = false
+                    var anc = qi
+                    while anc >= 0 {
+                        if str.eq(node_cdirs.get(anc), child_cdir) {
+                            is_cycle = true
+                            break
+                        }
+                        anc = node_parents[anc]
+                    }
+                    if is_cycle {
+                        di += 1
+                        continue
+                    }
                     let c_ast = pkg_ast_load(child_dir)
                     if c_ast.ok {
+                        if node_chains.len() >= max_nodes {
+                            truncated = true
+                            break
+                        }
                         visited.set(child_chain, "1")
                         node_chains.push(child_chain)
                         node_dirs.push(child_dir)
+                        node_cdirs.push(child_cdir)
+                        node_parents.push(qi)
                         queue.push(node_chains.len() - 1)
                     }
                 }
             }
             di += 1
         }
+    }
+    if truncated {
+        gaps.push("dependency import graph exceeds traversal cap (64 packages); cannot attest Grant.via completeness (fail-closed)")
     }
 
     // Phase 2: scan real top-level `use` statements of every installed package
@@ -2685,24 +2818,55 @@ pub fn pkg_ast_grant_graph_gaps_ex(
         var alive = true
         while si < segs.len() && alive {
             let seg = segs.get(si)
+            if str.len(seg) == 0 {
+                let key = str.concat("empty:", via)
+                if !emitted.contains(key) {
+                    emitted.set(key, "1")
+                    gaps.push(pkg_graph_msg("Grant.via `", via,
+                        "` contains an empty path segment; remove leading, trailing, or consecutive `/`"))
+                }
+                alive = false
+                break
+            }
             let parent_chain = chain
             chain = if si == 0 { seg } else { str.concat(chain, str.concat("/", seg)) }
             var parent_dal = ral
             var parent_dkinds = rkinds
             var parent_desc = "package.grace deps"
             if si > 0 {
-                let pidx = pkg_graph_has_index(node_chains, parent_chain)
-                if pidx >= 0 {
-                    let past = pkg_ast_load(node_dirs.get(pidx))
-                    if past.ok {
-                        parent_dal = StrVec.with_capacity(8)
-                        parent_dkinds = StrVec.with_capacity(8)
-                        var ps = StrVec.with_capacity(8)
-                        var pr = StrVec.with_capacity(8)
-                        pkg_ast_read_deps(past, mut parent_dal, mut parent_dkinds, mut ps, mut pr)
-                    }
-                }
+                // Never fall back to root `ral` when a parent hop is missing or unreadable.
+                parent_dal = StrVec.with_capacity(8)
+                parent_dkinds = StrVec.with_capacity(8)
                 parent_desc = str.concat("parent hop `", str.concat(parent_chain, "` package.grace deps"))
+                let pidx = pkg_graph_has_index(node_chains, parent_chain)
+                if pidx < 0 {
+                    let key = str.concat("missing_parent:", chain)
+                    if !emitted.contains(key) {
+                        emitted.set(key, "1")
+                        gaps.push(pkg_graph_msg("Grant.via `", via,
+                            str.concat("` hop `", str.concat(chain,
+                                str.concat("` cannot be verified because parent hop `",
+                                    str.concat(parent_chain, "` is not installed or readable; install/lock dependencies or fix Grant.via"))))))
+                    }
+                    alive = false
+                    break
+                }
+                let past = pkg_ast_load(node_dirs.get(pidx))
+                if !past.ok {
+                    let key = str.concat("bad_parent:", chain)
+                    if !emitted.contains(key) {
+                        emitted.set(key, "1")
+                        gaps.push(pkg_graph_msg("Grant.via `", via,
+                            str.concat("` hop `", str.concat(chain,
+                                str.concat("` cannot be verified because parent hop `",
+                                    str.concat(parent_chain, "` has a malformed package.grace"))))))
+                    }
+                    alive = false
+                    break
+                }
+                var ps = StrVec.with_capacity(8)
+                var pr = StrVec.with_capacity(8)
+                pkg_ast_read_deps(past, mut parent_dal, mut parent_dkinds, mut ps, mut pr)
             }
             let di = pkg_graph_dep_index(parent_dal, parent_dkinds, seg)
             if di < 0 {
@@ -2734,7 +2898,7 @@ pub fn pkg_ast_grant_graph_gaps_ex(
                     sb.push_str("` (dependency `")
                     sb.push_str(seg)
                     sb.push_str("`) is declared but never imported from `")
-                    sb.push_str(parent_src)
+                    sb.push_str(pkg_graph_norm_path(parent_src))
                     sb.push_str("`; remove the unused Grant.via or add `use ")
                     sb.push_str(seg)
                     sb.push_str("` in its importer")
@@ -2762,8 +2926,8 @@ pub fn pkg_ast_grant_graph_gaps_ex(
             sb.push_str("` (alias `")
             sb.push_str(edge_aliases.get(ei))
             sb.push_str("`) in `")
-            sb.push_str(edge_srcs.get(ei))
-            sb.push_str("`) has no matching Grant.via; add `Grant { via: [...], ... }` in package.grace")
+            sb.push_str(pkg_graph_norm_path(edge_srcs.get(ei)))
+            sb.push_str("` has no matching Grant.via; add `Grant { via: [...], ... }` in package.grace")
             gaps.push(sb.finish())
         }
         ei += 1
@@ -3354,18 +3518,6 @@ pub fn cmd_pkg_lock_ex(cwd: str, strict_unused: bool) -> i64 with fs.Read + fs.W
         io.eprintln(pkg_ast_format_error(pkg_root, ast))
         return 1
     }
-    let ggaps = pkg_ast_grant_graph_gaps_ex(ast, pkg_root, strict_unused)
-    var gi: i64 = 0
-    while gi < ggaps.len() {
-        io.eprintln(str.concat("error[grant_graph_mismatch]: ", ggaps.get(gi)))
-        gi += 1
-    }
-    if ggaps.len() > 0 {
-        io.eprintln(str.concat("hint[grant_graph_mismatch]: Grant.via paths must match real `use` imports in `",
-            str.concat(pkg_root,
-                "` and its locked dependencies; remove unused grants or add missing Grant.via/imports, then re-run `grace pkg lock`")))
-        return 1
-    }
     var aliases = StrVec.with_capacity(8)
     var kinds = StrVec.with_capacity(8)
     var specs = StrVec.with_capacity(8)
@@ -3378,6 +3530,8 @@ pub fn cmd_pkg_lock_ex(cwd: str, strict_unused: bool) -> i64 with fs.Read + fs.W
         pkg_parse_lock_rows("")
     }
     let locked = pkg_lock_read(pkg_root)
+    var hop_rows = StrVec.with_capacity(16)
+    if !pkg_perhop_lock_rows(pkg_root, ast, prior, mut hop_rows) { return 1 }
     var sb = StringBuilder.with_capacity(256)
     sb.push_str("# grace.lock v2 (BLAKE3 content-addressed lockfile)\n")
     var i: i64 = 0
@@ -3418,15 +3572,27 @@ pub fn cmd_pkg_lock_ex(cwd: str, strict_unused: bool) -> i64 with fs.Read + fs.W
         sb.push_byte(10)
         i += 1
     }
-    var hop_rows = StrVec.with_capacity(16)
-    if !pkg_perhop_lock_rows(pkg_root, ast, prior, mut hop_rows) { return 1 }
     var hi: i64 = 0
     while hi < hop_rows.len() {
         sb.push_str(hop_rows.get(hi))
         sb.push_byte(10)
         hi += 1
     }
-    let _ = fs.write_text(lpath, sb.finish())
+    let lock_text = sb.finish()
+    let resolved_rows = pkg_parse_lock_rows(lock_text)
+    let ggaps = pkg_ast_grant_graph_gaps_with_rows(ast, pkg_root, strict_unused, resolved_rows)
+    var gi: i64 = 0
+    while gi < ggaps.len() {
+        io.eprintln(str.concat("error[grant_graph_mismatch]: ", ggaps.get(gi)))
+        gi += 1
+    }
+    if ggaps.len() > 0 {
+        io.eprintln(str.concat("hint[grant_graph_mismatch]: Grant.via paths must match real `use` imports in `",
+            str.concat(pkg_graph_norm_path(pkg_root),
+                "` and its locked dependencies; remove unused grants or add missing Grant.via/imports, then re-run `grace pkg lock`")))
+        return 1
+    }
+    let _ = fs.write_text(lpath, lock_text)
     println(str.concat("locked ", str.concat(str.from_i64(aliases.len()), str.concat(" dependencies -> ", lpath))))
     0
 }
