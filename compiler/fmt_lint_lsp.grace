@@ -1808,7 +1808,7 @@ fn lsp_send_empty_locations(id: i64) {
 /// docs, then bounded package files on disk (each URI appears at most once).
 fn lsp_ref_doc_uris(active_uri: str) -> StrVec with fs.Read {
     var uris = StrVec.with_capacity(32)
-    uris.push(active_uri)
+    if str.len(active_uri) > 0 { uris.push(active_uri) }
     lsp_docs_ensure()
     let open = g_lsp_docs.keys()
     var i: i64 = 0
@@ -1817,8 +1817,11 @@ fn lsp_ref_doc_uris(active_uri: str) -> StrVec with fs.Read {
         if str.ends_with(u, ".grace") && !str.eq(u, active_uri) { uris.push(u) }
         i += 1
     }
-    let self_path = lsp_uri_to_path(active_uri)
-    let root = pkg_find_root(self_path)
+    var self_path = if str.len(active_uri) > 0 { lsp_uri_to_path(active_uri) } else { "" }
+    if str.len(self_path) == 0 && uris.len() > 0 {
+        self_path = lsp_uri_to_path(uris.get(0))
+    }
+    let root = if str.len(self_path) > 0 { pkg_find_root(self_path) } else { "" }
     if str.len(root) > 0 {
         var files = fs.walk_dir(root)
         var fi: i64 = 0
@@ -2017,6 +2020,18 @@ static mut g_sem_canonical: StrVec = 0 // realpath \t uri
 static mut g_sem_init: i64 = 0
 static mut g_sem_active_uri: str = ""
 static mut g_sem_enabled: i64 = 0
+static mut g_sem_dirty: i64 = 1
+static mut g_sem_built_root: str = ""
+
+struct LspSemCursor {
+    in_code: bool,
+    shadowed: bool,
+    word: str,
+    qual: str,
+    is_use_alias: bool,
+    use_alias_target: str,
+    byte_col: i64,
+}
 
 fn lsp_sem_ensure() {
     if g_sem_init == 0 {
@@ -2025,30 +2040,54 @@ fn lsp_sem_ensure() {
         g_sem_files = StrVec.with_capacity(64)
         g_sem_canonical = StrVec.with_capacity(64)
         g_sem_init = 1
+        g_sem_dirty = 1
     }
 }
 
 fn lsp_sem_module_for_uri(uri: str) -> str with fs.Read {
     let path = lsp_uri_to_path(uri)
     if str.len(path) == 0 { return "" }
-    let norm = str.replace_all(fs.realpath(path), "\\", "/")
+    let rp = fs.realpath(path)
+    let norm = str.replace_all(if str.len(rp) > 0 { rp } else { path }, "\\", "/")
     let root = pkg_find_root(norm)
     var rel = norm
     if str.len(root) > 0 {
-        let rnorm = str.replace_all(fs.realpath(root), "\\", "/")
-        if str.starts_with(norm, rnorm) {
-            rel = str.slice(norm, str.len(rnorm) + 1, str.len(norm))
+        let rrp = fs.realpath(root)
+        var rnorm = str.replace_all(if str.len(rrp) > 0 { rrp } else { root }, "\\", "/")
+        while str.len(rnorm) > 1 && str.ends_with(rnorm, "/") {
+            rnorm = str.slice(rnorm, 0, str.len(rnorm) - 1)
         }
+        if str.eq(rnorm, "/") {
+            if str.starts_with(norm, "/") {
+                rel = str.slice(norm, 1, str.len(norm))
+            }
+        } else {
+            let prefix = str.concat(rnorm, "/")
+            if str.starts_with(norm, prefix) {
+                rel = str.slice(norm, str.len(prefix), str.len(norm))
+            }
+        }
+    }
+    while str.starts_with(rel, "/") {
+        rel = str.slice(rel, 1, str.len(rel))
     }
     if str.ends_with(rel, ".grace") { rel = str.slice(rel, 0, str.len(rel) - 6) }
     str.replace_all(rel, "/", ".")
 }
 
-/// Rebuilds the bounded semantic index from open buffers and package files.
+/// Rebuilds the bounded semantic index from open buffers and package files
+/// when invalidated (`g_sem_dirty != 0`) or when switching package roots.
 /// Deduplicates by canonical realpath while preserving the first-seen client
 /// URI spelling. Deterministic; never reads the environment or spawns threads.
 fn lsp_sem_build(active_uri: str) with fs.Read {
     lsp_sem_ensure()
+    let active_path = if str.len(active_uri) > 0 { lsp_uri_to_path(active_uri) } else { "" }
+    let req_root = if str.len(active_path) > 0 { pkg_find_root(active_path) } else { g_sem_built_root }
+    if g_sem_dirty == 0 && str.eq(req_root, g_sem_built_root) {
+        if str.len(active_uri) == 0 || str.len(lsp_sem_file_module(active_uri)) > 0 {
+            return
+        }
+    }
     g_sem_syms.clear()
     g_sem_imports.clear()
     g_sem_files.clear()
@@ -2058,7 +2097,8 @@ fn lsp_sem_build(active_uri: str) with fs.Read {
     while ui < uris.len() && ui < 260 && g_sem_syms.len() < 12000 {
         let u = uris.get(ui)
         let path = lsp_uri_to_path(u)
-        let real = if str.len(path) > 0 { fs.realpath(path) } else { u }
+        let rp = if str.len(path) > 0 { fs.realpath(path) } else { "" }
+        let real = if str.len(rp) > 0 { rp } else { u }
         var dup = false
         var ci: i64 = 0
         while ci < g_sem_canonical.len() {
@@ -2079,14 +2119,17 @@ fn lsp_sem_build(active_uri: str) with fs.Read {
         ui += 1
     }
     g_sem_imports = sem_normalize_imports(mut g_sem_syms, mut g_sem_imports)
+    g_sem_built_root = req_root
+    g_sem_dirty = 0
 }
 
 fn lsp_sem_file_module(uri: str) -> str {
     var i: i64 = 0
     while i < g_sem_files.len() {
         let rec = g_sem_files.get(i)
-        let u = str.slice(rec, 0, str.find(rec, "\t"))
-        if str.eq(u, uri) { return str.slice(rec, str.find(rec, "\t") + 1, str.len(rec)) }
+        let tab = str.find(rec, "\t")
+        let u = str.slice(rec, 0, tab)
+        if str.eq(u, uri) { return str.slice(rec, tab + 1, str.len(rec)) }
         i += 1
     }
     ""
@@ -2098,52 +2141,448 @@ fn lsp_sem_field(rec: str, idx: i64) -> str {
     parts.get(idx)
 }
 
-/// Extracts the identifier at a UTF-16 column plus its immediate `.` qualifier.
-fn lsp_sem_word_at(src: str, line: i64, col: i64) -> (str, str, i64) {
-    let b = lsp_line_bounds(src, line)
-    if b.0 < 0 { return ("", "", 0) }
-    let raw = str.slice(src, b.0, b.1)
-    let bc = lsp_utf16_to_byte_col(raw, col)
-    let n = str.len(raw)
-    if bc < 0 || bc > n { return ("", "", 0) }
-    var st = bc
-    if st == n || !lsp_is_ident_char(str.byte_at(raw, st)) {
-        if st > 0 && lsp_is_ident_char(str.byte_at(raw, st - 1)) { st -= 1 }
-        else { return ("", "", 0) }
+/// Extracts the full dotted qualifier chain immediately preceding `.word`
+/// starting at byte offset `wst` (e.g. `sub2.util` for `sub2.util.foo`,
+/// `lib.Point` for `lib.Point.origin`, `""` for `..foo` or `.Some`).
+fn lsp_sem_dotted_qual(raw: str, wst: i64) -> str {
+    if wst <= 1 || str.byte_at(raw, wst - 1) != 46 { return "" }
+    let end_q = wst - 1
+    var cur = end_q
+    loop {
+        if cur == 0 || !lsp_is_ident_char(str.byte_at(raw, cur - 1)) { break }
+        while cur > 0 && lsp_is_ident_char(str.byte_at(raw, cur - 1)) { cur -= 1 }
+        if cur > 1 && str.byte_at(raw, cur - 1) == 46 && lsp_is_ident_char(str.byte_at(raw, cur - 2)) {
+            cur -= 1
+            continue
+        }
+        break
     }
-    var s = st
-    while s > 0 && lsp_is_ident_char(str.byte_at(raw, s - 1)) { s -= 1 }
-    var e = st
-    while e < n && lsp_is_ident_char(str.byte_at(raw, e)) { e += 1 }
-    let word = str.slice(raw, s, e)
-    var qual = ""
-    if s > 1 && str.byte_at(raw, s - 1) == 46 {
-        var qe = s - 1
-        var qs = qe
-        while qs > 0 && lsp_is_ident_char(str.byte_at(raw, qs - 1)) { qs -= 1 }
-        if qs < qe { qual = str.slice(raw, qs, qe) }
+    if cur < end_q { str.slice(raw, cur, end_q) } else { "" }
+}
+
+fn lsp_sem_first_segment(path: str) -> str {
+    let dot = str.find(path, ".")
+    if dot > 0 { str.slice(path, 0, dot) } else { str.slice(path, 0, str.len(path)) }
+}
+
+/// Scans `src` from line 0 through `target_line` with full lexical comment/
+/// string/char-literal tracking, local binding scope tracking (`fn` params,
+/// `let`, `var`, `for`, block `use`), and `use` import-list context.
+fn lsp_sem_cursor_info(src: str, target_line: i64, target_col: i64) -> LspSemCursor {
+    var res = LspSemCursor {
+        in_code: false,
+        shadowed: false,
+        word: "",
+        qual: "",
+        is_use_alias: false,
+        use_alias_target: "",
+        byte_col: -1,
     }
-    (word, qual, s)
+    if target_line < 0 { return res }
+    var locals = StrVec.with_capacity(32)
+    var st = lsp_scan_state_new()
+    var pending_fn_active = false
+    var pending_fn_seen_lparen = false
+    var fn_param_paren_depth: i64 = 0
+    var pending_fn_params = StrVec.with_capacity(8)
+    var pending_extern = false
+    var pending_let_name = ""
+    var pending_let_depth: i64 = -1
+    var pending_let_col: i64 = -1
+    var pending_for_binder = ""
+    var pending_for_col: i64 = -1
+    var in_use_stmt = false
+    var in_use_brace = false
+    var use_brace_mod = ""
+    var use_path_buf = ""
+    var use_last_mod = ""
+    var use_last_sym = ""
+    var use_after_as = false
+    var line: i64 = 0
+    for ln in src.lines() {
+        let n = str.len(ln)
+        if line > target_line { break }
+        let target_bcol = if line == target_line { lsp_utf16_to_byte_col(ln, target_col) } else { -1 }
+        var cursor_checked = false
+        pending_let_col = -1
+        pending_for_col = -1
+        if !in_use_brace {
+            in_use_stmt = false
+            use_path_buf = ""
+            use_last_mod = ""
+            use_last_sym = ""
+            use_after_as = false
+        }
+        let in_code = st.comment_depth == 0 && !st.in_str && !st.in_triple_str
+        let any_decl = if in_code && fn_param_paren_depth == 0 && !in_use_brace {
+            lsp_parse_decl_line(ln)
+        } else {
+            LspDecl { kw: "", name: "", col: 0 }
+        }
+        if in_code && st.brace_depth == 0 && lsp_line_opens_extern_block(ln) {
+            pending_extern = true
+        }
+        if pending_fn_active && in_code && fn_param_paren_depth == 0 &&
+           (str.len(any_decl.kw) > 0 || lsp_line_starts_non_decl_item(ln))
+        {
+            pending_fn_active = false
+            pending_fn_seen_lparen = false
+            pending_fn_params.clear()
+        }
+        var fn_header_name_end: i64 = -1
+        if in_code && fn_param_paren_depth == 0 && str.eq(any_decl.kw, "fn") {
+            pending_fn_active = true
+            pending_fn_seen_lparen = false
+            pending_fn_params.clear()
+            fn_header_name_end = any_decl.col + str.len(any_decl.name)
+            pending_extern = false
+        } else if in_code && st.brace_depth == 0 && str.len(any_decl.kw) > 0 {
+            pending_extern = false
+        }
+        var i: i64 = 0
+        while i < n {
+            let c = str.byte_at(ln, i)
+            if st.comment_depth > 0 {
+                if !cursor_checked && line == target_line && i >= target_bcol {
+                    res.in_code = false
+                    cursor_checked = true
+                }
+                if c == 47 && i + 1 < n && str.byte_at(ln, i + 1) == 42 { st.comment_depth += 1; i += 2; continue }
+                if c == 42 && i + 1 < n && str.byte_at(ln, i + 1) == 47 { st.comment_depth -= 1; i += 2; continue }
+                i += 1
+                continue
+            }
+            if st.in_triple_str {
+                if !cursor_checked && line == target_line && i >= target_bcol {
+                    res.in_code = false
+                    cursor_checked = true
+                }
+                if c == 34 && i + 2 < n && str.byte_at(ln, i + 1) == 34 && str.byte_at(ln, i + 2) == 34 {
+                    st.in_triple_str = false; i += 3; continue
+                }
+                i += 1
+                continue
+            }
+            if st.in_str {
+                if !cursor_checked && line == target_line && i >= target_bcol {
+                    res.in_code = false
+                    cursor_checked = true
+                }
+                if c == 92 && i + 1 < n { i += 2; continue }
+                if c == 34 { st.in_str = false }
+                i += 1
+                continue
+            }
+            if c == 47 && i + 1 < n {
+                let nx = str.byte_at(ln, i + 1)
+                if nx == 47 {
+                    if !cursor_checked && line == target_line && target_bcol >= i {
+                        res.in_code = false
+                        cursor_checked = true
+                    }
+                    break
+                }
+                if nx == 42 {
+                    if !cursor_checked && line == target_line && target_bcol >= i && target_bcol < i + 2 {
+                        res.in_code = false
+                        cursor_checked = true
+                    }
+                    st.comment_depth += 1; i += 2; continue
+                }
+            }
+            if c == 34 {
+                if i + 2 < n && str.byte_at(ln, i + 1) == 34 && str.byte_at(ln, i + 2) == 34 {
+                    if !cursor_checked && line == target_line && target_bcol >= i && target_bcol < i + 3 {
+                        res.in_code = false
+                        cursor_checked = true
+                    }
+                    st.in_triple_str = true; i += 3; continue
+                }
+                if !cursor_checked && line == target_line && target_bcol == i {
+                    res.in_code = false
+                    cursor_checked = true
+                }
+                st.in_str = true; i += 1; continue
+            }
+            if c == 39 {
+                if i + 1 < n && str.byte_at(ln, i + 1) == 92 {
+                    if i + 3 < n && str.byte_at(ln, i + 3) == 39 {
+                        if !cursor_checked && line == target_line && target_bcol >= i && target_bcol <= i + 3 {
+                            res.in_code = false
+                            cursor_checked = true
+                        }
+                        i += 4; continue
+                    }
+                } else if i + 2 < n && str.byte_at(ln, i + 2) == 39 {
+                    if !cursor_checked && line == target_line && target_bcol >= i && target_bcol <= i + 2 {
+                        res.in_code = false
+                        cursor_checked = true
+                    }
+                    i += 3; continue
+                }
+            }
+            if !cursor_checked && line == target_line && !lsp_is_ident_char(c) && i > target_bcol {
+                res.in_code = true
+                cursor_checked = true
+            }
+            if c == 40 {
+                if pending_fn_active && i >= fn_header_name_end &&
+                   (!pending_fn_seen_lparen || fn_param_paren_depth > 0)
+                {
+                    pending_fn_seen_lparen = true
+                    fn_param_paren_depth += 1
+                }
+                i += 1
+                continue
+            }
+            if c == 41 {
+                if fn_param_paren_depth > 0 { fn_param_paren_depth -= 1 }
+                i += 1
+                continue
+            }
+            if c == 44 && in_use_brace {
+                use_after_as = false
+                use_last_sym = ""
+                i += 1
+                continue
+            }
+            if c == 59 {
+                if pending_fn_active && fn_param_paren_depth == 0 {
+                    pending_fn_active = false
+                    pending_fn_seen_lparen = false
+                    pending_fn_params.clear()
+                }
+                if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+                    locals.push(lsp_depth_key(pending_let_depth))
+                    locals.push(pending_let_name)
+                    pending_let_name = ""
+                    pending_let_depth = -1
+                }
+                in_use_stmt = false
+                in_use_brace = false
+                use_brace_mod = ""
+                use_after_as = false
+                i += 1
+                continue
+            }
+            if lsp_is_ident_char(c) {
+                let wst = i
+                while i < n && lsp_is_ident_char(str.byte_at(ln, i)) { i += 1 }
+                let w = str.slice(ln, wst, i)
+                var qual = lsp_sem_dotted_qual(ln, wst)
+                var is_use_alias = false
+                var use_alias_target = ""
+                if st.brace_depth == 0 && !in_use_stmt && !in_use_brace && str.eq(w, "use") {
+                    in_use_stmt = true
+                    use_path_buf = ""
+                    use_last_mod = ""
+                    use_last_sym = ""
+                    use_after_as = false
+                    if !cursor_checked && line == target_line && wst <= target_bcol && target_bcol <= i {
+                        res.in_code = true
+                        res.word = w
+                        res.byte_col = wst
+                        cursor_checked = true
+                    }
+                    continue
+                }
+                if in_use_stmt || in_use_brace {
+                    if str.eq(w, "as") {
+                        use_after_as = true
+                    } else if in_use_brace {
+                        if use_after_as {
+                            is_use_alias = true
+                            if str.len(use_brace_mod) > 0 && str.len(use_last_sym) > 0 {
+                                use_alias_target = str.concat(use_brace_mod, str.concat(".", use_last_sym))
+                            }
+                            use_after_as = false
+                        } else {
+                            qual = use_brace_mod
+                            use_last_sym = w
+                        }
+                    } else {
+                        if use_after_as {
+                            is_use_alias = true
+                            if str.len(use_last_mod) > 0 && str.len(use_last_sym) > 0 {
+                                use_alias_target = str.concat(use_last_mod, str.concat(".", use_last_sym))
+                            }
+                            use_after_as = false
+                        } else {
+                            if str.len(qual) > 0 {
+                                use_path_buf = str.concat(qual, str.concat(".", w))
+                                use_last_mod = qual
+                                use_last_sym = w
+                            } else {
+                                use_path_buf = w
+                                use_last_mod = ""
+                                use_last_sym = w
+                            }
+                        }
+                    }
+                    if !cursor_checked && line == target_line && wst <= target_bcol && target_bcol <= i {
+                        res.in_code = true
+                        res.word = w
+                        res.qual = qual
+                        res.is_use_alias = is_use_alias
+                        res.use_alias_target = use_alias_target
+                        res.byte_col = wst
+                        cursor_checked = true
+                    }
+                    continue
+                }
+                var is_local_binding_here = false
+                if pending_fn_active && fn_param_paren_depth == 1 {
+                    let q = lsp_skip_ws(ln, i)
+                    if q < n && str.byte_at(ln, q) == 58 && !lsp_is_keyword(w) {
+                        pending_fn_params.push(w)
+                        is_local_binding_here = true
+                    }
+                }
+                if str.eq(w, "let") || str.eq(w, "var") || (st.brace_depth > 0 && str.eq(w, "use")) {
+                    let b = lsp_parse_binding_ident(ln, i)
+                    if b.0 >= 0 && b.1 > b.0 {
+                        let bname = str.slice(ln, b.0, b.1)
+                        if !lsp_is_keyword(bname) {
+                            pending_let_name = bname
+                            pending_let_depth = st.brace_depth
+                            pending_let_col = b.0
+                        }
+                    }
+                } else if str.eq(w, "for") {
+                    let b = lsp_parse_binding_ident(ln, i)
+                    if b.0 >= 0 && b.1 > b.0 {
+                        let bname = str.slice(ln, b.0, b.1)
+                        if !lsp_is_keyword(bname) {
+                            pending_for_binder = bname
+                            pending_for_col = b.0
+                        }
+                    }
+                }
+                if wst == pending_let_col || wst == pending_for_col {
+                    is_local_binding_here = true
+                }
+                let is_decl_here = str.len(any_decl.kw) > 0 && wst == any_decl.col && str.eq(any_decl.name, w)
+                var shadowed = false
+                if str.len(qual) == 0 {
+                    shadowed = !is_decl_here && (
+                        is_local_binding_here ||
+                        lsp_local_shadowed(locals, w, st.brace_depth) ||
+                        (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, w))
+                    )
+                } else {
+                    let qroot = lsp_sem_first_segment(qual)
+                    shadowed = lsp_local_shadowed(locals, qroot, st.brace_depth) ||
+                        (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, qroot))
+                }
+                if !cursor_checked && line == target_line && wst <= target_bcol && target_bcol <= i {
+                    res.in_code = true
+                    res.shadowed = shadowed
+                    res.word = w
+                    res.qual = qual
+                    res.byte_col = wst
+                    cursor_checked = true
+                }
+                continue
+            }
+            if c == 123 {
+                if in_use_stmt && st.brace_depth == 0 {
+                    in_use_brace = true
+                    use_brace_mod = use_path_buf
+                    use_after_as = false
+                    use_last_sym = ""
+                    st.brace_depth += 1
+                    i += 1
+                    continue
+                }
+                if st.brace_depth == 0 && pending_extern {
+                    st.in_extern_block = true
+                    pending_extern = false
+                }
+                st.brace_depth += 1
+                if pending_fn_active && fn_param_paren_depth == 0 {
+                    let fk = lsp_depth_key(st.brace_depth)
+                    var pi: i64 = 0
+                    while pi < pending_fn_params.len() {
+                        locals.push(fk)
+                        locals.push(pending_fn_params.get(pi))
+                        pi += 1
+                    }
+                    pending_fn_params.clear()
+                    pending_fn_active = false
+                    pending_fn_seen_lparen = false
+                }
+                if str.len(pending_for_binder) > 0 {
+                    locals.push(lsp_depth_key(st.brace_depth))
+                    locals.push(pending_for_binder)
+                    pending_for_binder = ""
+                }
+                i += 1
+                continue
+            }
+            if c == 125 {
+                if in_use_brace && st.brace_depth == 1 {
+                    in_use_brace = false
+                    in_use_stmt = false
+                    use_brace_mod = ""
+                    use_after_as = false
+                    st.brace_depth = 0
+                    i += 1
+                    continue
+                }
+                if pending_fn_active && fn_param_paren_depth == 0 {
+                    pending_fn_active = false
+                    pending_fn_seen_lparen = false
+                    pending_fn_params.clear()
+                }
+                if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+                    pending_let_name = ""
+                    pending_let_depth = -1
+                }
+                if st.brace_depth > 0 {
+                    lsp_locals_pop_depth(mut locals, st.brace_depth)
+                    st.brace_depth -= 1
+                }
+                if st.brace_depth == 0 { st.in_extern_block = false }
+                i += 1
+                continue
+            }
+            i += 1
+        }
+        if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+            locals.push(lsp_depth_key(pending_let_depth))
+            locals.push(pending_let_name)
+            pending_let_name = ""
+            pending_let_depth = -1
+        }
+        if line == target_line {
+            if !cursor_checked {
+                res.in_code = st.comment_depth == 0 && !st.in_str && !st.in_triple_str
+            }
+            break
+        }
+        line += 1
+    }
+    res
 }
 
-fn lsp_sem_valid_word(src: str, line: i64, col: i64) -> (str, str) {
-    let (word, qual, _) = lsp_sem_word_at(src, line, col)
-    if str.len(word) == 0 || !lsp_valid_rename_name(word) || lsp_is_keyword(word) { return ("", "") }
-    (word, qual)
-}
-
-fn lsp_sem_resolve_at(uri: str, src: str, line: i64, col: i64) -> str {
-    let (word, qual) = lsp_sem_valid_word(src, line, col)
-    if str.len(word) == 0 { return "" }
+fn lsp_sem_resolve_cursor(uri: str, cur: LspSemCursor) -> str {
+    if !cur.in_code || cur.shadowed { return "" }
+    if cur.is_use_alias && str.len(cur.use_alias_target) > 0 {
+        if str.len(sem_decl_record(mut g_sem_syms, cur.use_alias_target)) > 0 {
+            return str.slice(cur.use_alias_target, 0, str.len(cur.use_alias_target))
+        }
+        return ""
+    }
+    if str.len(cur.word) == 0 || !lsp_valid_rename_name(cur.word) || lsp_is_keyword(cur.word) { return "" }
     let module = lsp_sem_file_module(uri)
-    sem_resolve(uri, module, word, qual, mut g_sem_syms, mut g_sem_imports)
+    sem_resolve(uri, module, cur.word, cur.qual, mut g_sem_syms, mut g_sem_imports)
 }
 
-fn lsp_sem_ambiguous_at(uri: str, src: str, line: i64, col: i64) -> bool {
-    let (word, qual) = lsp_sem_valid_word(src, line, col)
-    if str.len(word) == 0 { return false }
+fn lsp_sem_ambiguous_cursor(uri: str, cur: LspSemCursor) -> bool {
+    if !cur.in_code || cur.shadowed || cur.is_use_alias { return false }
+    if str.len(cur.word) == 0 || !lsp_valid_rename_name(cur.word) || lsp_is_keyword(cur.word) { return false }
     let module = lsp_sem_file_module(uri)
-    sem_is_ambiguous(uri, module, word, qual, mut g_sem_syms, mut g_sem_imports)
+    sem_is_ambiguous(uri, module, cur.word, cur.qual, mut g_sem_syms, mut g_sem_imports)
 }
 
 fn lsp_sem_null_result(id: i64) {
@@ -2154,22 +2593,42 @@ fn lsp_sem_null_result(id: i64) {
     lsp_send(sb.finish())
 }
 
+fn lsp_sem_empty_changes(id: i64) {
+    var sb = StringBuilder.with_capacity(80)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":{\"changes\":{}}}")
+    lsp_send(sb.finish())
+}
+
 /// Emits a `Location` JSON object for a canonical semantic symbol key.
-/// Returns true only if the key resolves to a real declaration in the index.
+/// Returns true when handled semantically (including fail-closed `null` on
+/// comment/string cursors, shadowed locals, ambiguity, or unresolved qualified
+/// references like `bogus.foo`).
 fn lsp_sem_definition(id: i64, uri: str, src: str, line: i64, col: i64) -> bool with fs.Read {
-    if lsp_sem_ambiguous_at(uri, src, line, col) {
+    let cur = lsp_sem_cursor_info(src, line, col)
+    if !cur.in_code || cur.shadowed {
         lsp_sem_null_result(id)
         return true
     }
-    let key = lsp_sem_resolve_at(uri, src, line, col)
-    if str.len(key) == 0 { return false }
+    if lsp_sem_ambiguous_cursor(uri, cur) {
+        lsp_sem_null_result(id)
+        return true
+    }
+    let key = lsp_sem_resolve_cursor(uri, cur)
+    if str.len(key) == 0 {
+        if str.len(cur.qual) > 0 {
+            lsp_sem_null_result(id)
+            return true
+        }
+        return false
+    }
     let rec = sem_decl_record(mut g_sem_syms, key)
     if str.len(rec) == 0 { return false }
     let duri = lsp_sem_field(rec, 0)
     let dline = str.parse_i64_or(lsp_sem_field(rec, 5), 0)
     let dcol = str.parse_i64_or(lsp_sem_field(rec, 6), 0)
-    let dr = lsp_doc_get(duri)
-    let wlen = str.len(lsp_sem_field(rec, 3))
+    let wlen = str.len(sem_last_segment(lsp_sem_field(rec, 3)))
     var sb = StringBuilder.with_capacity(256)
     sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     sb.push_i64(id)
@@ -2188,71 +2647,19 @@ fn lsp_sem_definition(id: i64, uri: str, src: str, line: i64, col: i64) -> bool 
     true
 }
 
-// Returns tab-separated `line\tutf16_col\tword\tqualifier` for every identifier
-// outside comments and strings on one line (bounded to 2000 bytes).
-fn lsp_sem_line_tokens(raw: str, take st: LspScanState) -> (StrVec, LspScanState) {
-    var s = st
-    var toks = StrVec.with_capacity(16)
-    let n = str.len(raw)
-    if n > 2000 { return (toks, s) }
-    var i: i64 = 0
-    while i < n {
-        let c = str.byte_at(raw, i)
-        if s.comment_depth > 0 {
-            if c == 47 && i + 1 < n && str.byte_at(raw, i + 1) == 42 { s.comment_depth += 1; i += 2; continue }
-            if c == 42 && i + 1 < n && str.byte_at(raw, i + 1) == 47 { s.comment_depth -= 1; i += 2; continue }
-            i += 1; continue
-        }
-        if s.in_triple_str {
-            if c == 34 && i + 2 < n && str.byte_at(raw, i + 1) == 34 && str.byte_at(raw, i + 2) == 34 {
-                s.in_triple_str = false; i += 3; continue
-            }
-            i += 1; continue
-        }
-        if s.in_str {
-            if c == 92 && i + 1 < n { i += 2; continue }
-            if c == 34 { s.in_str = false }
-            i += 1; continue
-        }
-        if c == 47 && i + 1 < n {
-            let nx = str.byte_at(raw, i + 1)
-            if nx == 47 { break }
-            if nx == 42 { s.comment_depth += 1; i += 2; continue }
-        }
-        if c == 34 {
-            if i + 2 < n && str.byte_at(raw, i + 1) == 34 && str.byte_at(raw, i + 2) == 34 {
-                s.in_triple_str = true; i += 3; continue
-            }
-            s.in_str = true; i += 1; continue
-        }
-        if c == 39 {
-            if i + 1 < n && str.byte_at(raw, i + 1) == 92 {
-                if i + 3 < n && str.byte_at(raw, i + 3) == 39 { i += 4; continue }
-            } else if i + 2 < n && str.byte_at(raw, i + 2) == 39 { i += 3; continue }
-        }
-        if lsp_is_ident_char(c) {
-            let s = i
-            while i < n && lsp_is_ident_char(str.byte_at(raw, i)) { i += 1 }
-            let word = str.slice(raw, s, i)
-            let qual = if s > 1 && str.byte_at(raw, s - 1) == 46 {
-                var qe = s - 1
-                var qs = qe
-                while qs > 0 && lsp_is_ident_char(str.byte_at(raw, qs - 1)) { qs -= 1 }
-                if qs < qe { str.slice(raw, qs, qe) } else { "" }
-            } else { "" }
-            toks.push(str.concat(str.from_i64(lsp_byte_to_utf16_col(raw, s)),
-                str.concat("\t", str.concat(word, str.concat("\t", qual)))))
-            continue
-        }
-        i += 1
-    }
-    (toks, s)
-}
-
-/// Collects all canonical references to `key` across the semantic index.
-/// Returns `line\tutf16_col\turi\tword_len` records; bounded to 500 hits.
-fn lsp_sem_collect_refs(key: str, include_decl: bool) -> StrVec with fs.Read {
+/// Collects all scope-aware canonical references to `key` across the semantic
+/// index. Respects local bindings (`let`/`var`/`for`/params), skips comments/
+/// strings/char literals, requires strict scoped resolution (imports/qualifier/
+/// same-module/unambiguous glob), and preserves explicit `as` aliases when
+/// `for_rename` is true. Returns `line\tutf16_col\turi\tword_len` records;
+/// bounded to 500 hits.
+fn lsp_sem_collect_refs(key: str, include_decl: bool, for_rename: bool) -> StrVec with fs.Read {
     var hits = StrVec.with_capacity(32)
+    let drec = sem_decl_record(mut g_sem_syms, key)
+    let duri = if str.len(drec) > 0 { lsp_sem_field(drec, 0) } else { "" }
+    let dline = if str.len(drec) > 0 { str.parse_i64_or(lsp_sem_field(drec, 5), -1) } else { -1 }
+    let dcol = if str.len(drec) > 0 { str.parse_i64_or(lsp_sem_field(drec, 6), -1) } else { -1 }
+    let target_sym = sem_last_segment(key)
     var fi: i64 = 0
     while fi < g_sem_files.len() && hits.len() < 500 {
         let frec = g_sem_files.get(fi)
@@ -2261,32 +2668,355 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool) -> StrVec with fs.Read {
         let module = str.slice(frec, tab + 1, str.len(frec))
         let dr = lsp_doc_get(u)
         if dr.0 {
-            let lines = str.split(dr.1, "\n")
+            var locals = StrVec.with_capacity(32)
             var st = lsp_scan_state_new()
+            var pending_fn_active = false
+            var pending_fn_seen_lparen = false
+            var fn_param_paren_depth: i64 = 0
+            var pending_fn_params = StrVec.with_capacity(8)
+            var pending_extern = false
+            var pending_let_name = ""
+            var pending_let_depth: i64 = -1
+            var pending_let_col: i64 = -1
+            var pending_for_binder = ""
+            var pending_for_col: i64 = -1
+            var in_use_stmt = false
+            var in_use_brace = false
+            var use_brace_mod = ""
+            var use_path_buf = ""
+            var use_last_mod = ""
+            var use_last_sym = ""
+            var use_after_as = false
             var li: i64 = 0
-            while li < lines.len() && hits.len() < 500 {
-                let raw = lines.get(li)
-                let (toks, next_st) = lsp_sem_line_tokens(raw, take st)
-                st = next_st
-                var ti: i64 = 0
-                while ti < toks.len() && hits.len() < 500 {
-                    let parts = str.split(toks.get(ti), "\t")
-                    let col = str.parse_i64_or(parts.get(0), 0)
-                    let word = parts.get(1)
-                    let qual = parts.get(2)
-                    let resolved = sem_resolve(u, module, word, qual, mut g_sem_syms, mut g_sem_imports)
-                    if str.eq(resolved, key) {
-                        let drec = sem_decl_record(mut g_sem_syms, key)
-                        let is_decl = str.eq(lsp_sem_field(drec, 0), u) &&
-                            str.eq(lsp_sem_field(drec, 5), str.from_i64(li)) &&
-                            str.eq(lsp_sem_field(drec, 6), str.from_i64(col))
-                        if include_decl || !is_decl {
-                            let wlen = str.len(word)
-                            hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
-                                str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+            for raw in dr.1.lines() {
+                if hits.len() >= 500 { break }
+                let n = str.len(raw)
+                pending_let_col = -1
+                pending_for_col = -1
+                if !in_use_brace {
+                    in_use_stmt = false
+                    use_path_buf = ""
+                    use_last_mod = ""
+                    use_last_sym = ""
+                    use_after_as = false
+                }
+                let in_code = st.comment_depth == 0 && !st.in_str && !st.in_triple_str
+                let any_decl = if in_code && fn_param_paren_depth == 0 && !in_use_brace {
+                    lsp_parse_decl_line(raw)
+                } else {
+                    LspDecl { kw: "", name: "", col: 0 }
+                }
+                if in_code && st.brace_depth == 0 && lsp_line_opens_extern_block(raw) {
+                    pending_extern = true
+                }
+                if pending_fn_active && in_code && fn_param_paren_depth == 0 &&
+                   (str.len(any_decl.kw) > 0 || lsp_line_starts_non_decl_item(raw))
+                {
+                    pending_fn_active = false
+                    pending_fn_seen_lparen = false
+                    pending_fn_params.clear()
+                }
+                var fn_header_name_end: i64 = -1
+                if in_code && fn_param_paren_depth == 0 && str.eq(any_decl.kw, "fn") {
+                    pending_fn_active = true
+                    pending_fn_seen_lparen = false
+                    pending_fn_params.clear()
+                    fn_header_name_end = any_decl.col + str.len(any_decl.name)
+                    pending_extern = false
+                } else if in_code && st.brace_depth == 0 && str.len(any_decl.kw) > 0 {
+                    pending_extern = false
+                }
+                var i: i64 = 0
+                while i < n && hits.len() < 500 {
+                    let c = str.byte_at(raw, i)
+                    if st.comment_depth > 0 {
+                        if c == 47 && i + 1 < n && str.byte_at(raw, i + 1) == 42 { st.comment_depth += 1; i += 2; continue }
+                        if c == 42 && i + 1 < n && str.byte_at(raw, i + 1) == 47 { st.comment_depth -= 1; i += 2; continue }
+                        i += 1; continue
+                    }
+                    if st.in_triple_str {
+                        if c == 34 && i + 2 < n && str.byte_at(raw, i + 1) == 34 && str.byte_at(raw, i + 2) == 34 {
+                            st.in_triple_str = false; i += 3; continue
+                        }
+                        i += 1; continue
+                    }
+                    if st.in_str {
+                        if c == 92 && i + 1 < n { i += 2; continue }
+                        if c == 34 { st.in_str = false }
+                        i += 1; continue
+                    }
+                    if c == 47 && i + 1 < n {
+                        let nx = str.byte_at(raw, i + 1)
+                        if nx == 47 { break }
+                        if nx == 42 { st.comment_depth += 1; i += 2; continue }
+                    }
+                    if c == 34 {
+                        if i + 2 < n && str.byte_at(raw, i + 1) == 34 && str.byte_at(raw, i + 2) == 34 {
+                            st.in_triple_str = true; i += 3; continue
+                        }
+                        st.in_str = true; i += 1; continue
+                    }
+                    if c == 39 {
+                        if i + 1 < n && str.byte_at(raw, i + 1) == 92 {
+                            if i + 3 < n && str.byte_at(raw, i + 3) == 39 { i += 4; continue }
+                        } else if i + 2 < n && str.byte_at(raw, i + 2) == 39 {
+                            i += 3; continue
                         }
                     }
-                    ti += 1
+                    if c == 40 {
+                        if pending_fn_active && i >= fn_header_name_end &&
+                           (!pending_fn_seen_lparen || fn_param_paren_depth > 0)
+                        {
+                            pending_fn_seen_lparen = true
+                            fn_param_paren_depth += 1
+                        }
+                        i += 1; continue
+                    }
+                    if c == 41 {
+                        if fn_param_paren_depth > 0 { fn_param_paren_depth -= 1 }
+                        i += 1; continue
+                    }
+                    if c == 44 && in_use_brace {
+                        use_after_as = false
+                        use_last_sym = ""
+                        i += 1; continue
+                    }
+                    if c == 59 {
+                        if pending_fn_active && fn_param_paren_depth == 0 {
+                            pending_fn_active = false
+                            pending_fn_seen_lparen = false
+                            pending_fn_params.clear()
+                        }
+                        if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+                            locals.push(lsp_depth_key(pending_let_depth))
+                            locals.push(pending_let_name)
+                            pending_let_name = ""
+                            pending_let_depth = -1
+                        }
+                        in_use_stmt = false
+                        in_use_brace = false
+                        use_brace_mod = ""
+                        use_after_as = false
+                        i += 1; continue
+                    }
+                    if lsp_is_ident_char(c) {
+                        let wst = i
+                        while i < n && lsp_is_ident_char(str.byte_at(raw, i)) { i += 1 }
+                        let word = str.slice(raw, wst, i)
+                        let col = lsp_byte_to_utf16_col(raw, wst)
+                        var qual = lsp_sem_dotted_qual(raw, wst)
+                        if st.brace_depth == 0 && !in_use_stmt && !in_use_brace && str.eq(word, "use") {
+                            in_use_stmt = true
+                            use_path_buf = ""
+                            use_last_mod = ""
+                            use_last_sym = ""
+                            use_after_as = false
+                            continue
+                        }
+                        if in_use_stmt || in_use_brace {
+                            if str.eq(word, "as") {
+                                use_after_as = true
+                            } else if in_use_brace {
+                                if use_after_as {
+                                    let alias_tgt = if str.len(use_brace_mod) > 0 && str.len(use_last_sym) > 0 {
+                                        str.concat(use_brace_mod, str.concat(".", use_last_sym))
+                                    } else { "" }
+                                    use_after_as = false
+                                    if !for_rename && str.eq(alias_tgt, key) {
+                                        let wlen = str.len(word)
+                                        hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                            str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                                    }
+                                } else {
+                                    use_last_sym = word
+                                    let resolved = sem_resolve_scoped(u, module, word, use_brace_mod, mut g_sem_syms, mut g_sem_imports)
+                                    if str.eq(resolved, key) {
+                                        let wlen = str.len(word)
+                                        hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                            str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                                    }
+                                }
+                            } else {
+                                if use_after_as {
+                                    let alias_tgt = if str.len(use_last_mod) > 0 && str.len(use_last_sym) > 0 {
+                                        str.concat(use_last_mod, str.concat(".", use_last_sym))
+                                    } else { "" }
+                                    use_after_as = false
+                                    if !for_rename && str.eq(alias_tgt, key) {
+                                        let wlen = str.len(word)
+                                        hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                            str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                                    }
+                                } else {
+                                    if str.len(qual) > 0 {
+                                        use_path_buf = str.concat(qual, str.concat(".", word))
+                                        use_last_mod = qual
+                                        use_last_sym = word
+                                        let resolved = sem_resolve_scoped(u, module, word, qual, mut g_sem_syms, mut g_sem_imports)
+                                        if str.eq(resolved, key) {
+                                            let wlen = str.len(word)
+                                            hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                                str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                                        }
+                                    } else {
+                                        use_path_buf = word
+                                        use_last_mod = ""
+                                        use_last_sym = word
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        var is_local_binding_here = false
+                        if pending_fn_active && fn_param_paren_depth == 1 {
+                            let q = lsp_skip_ws(raw, i)
+                            if q < n && str.byte_at(raw, q) == 58 && !lsp_is_keyword(word) {
+                                pending_fn_params.push(word)
+                                is_local_binding_here = true
+                            }
+                        }
+                        if str.eq(word, "let") || str.eq(word, "var") || (st.brace_depth > 0 && str.eq(word, "use")) {
+                            let b = lsp_parse_binding_ident(raw, i)
+                            if b.0 >= 0 && b.1 > b.0 {
+                                let bname = str.slice(raw, b.0, b.1)
+                                if !lsp_is_keyword(bname) {
+                                    pending_let_name = bname
+                                    pending_let_depth = st.brace_depth
+                                    pending_let_col = b.0
+                                }
+                            }
+                        } else if str.eq(word, "for") {
+                            let b = lsp_parse_binding_ident(raw, i)
+                            if b.0 >= 0 && b.1 > b.0 {
+                                let bname = str.slice(raw, b.0, b.1)
+                                if !lsp_is_keyword(bname) {
+                                    pending_for_binder = bname
+                                    pending_for_col = b.0
+                                }
+                            }
+                        }
+                        if wst == pending_let_col || wst == pending_for_col {
+                            is_local_binding_here = true
+                        }
+                        let is_decl = str.eq(duri, u) && li == dline && col == dcol && str.eq(word, target_sym)
+                        if is_decl {
+                            if include_decl {
+                                let wlen = str.len(word)
+                                hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                    str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                            }
+                            continue
+                        }
+                        // Skip other declaration headers (e.g. unrelated `fn`/`struct` with same name)
+                        if str.len(any_decl.kw) > 0 && wst == any_decl.col && str.eq(any_decl.name, word) {
+                            continue
+                        }
+                        if str.len(qual) > 0 {
+                            let qroot = lsp_sem_first_segment(qual)
+                            if lsp_local_shadowed(locals, qroot, st.brace_depth) ||
+                               (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, qroot))
+                            {
+                                continue
+                            }
+                            let resolved = sem_resolve_scoped(u, module, word, qual, mut g_sem_syms, mut g_sem_imports)
+                            if str.eq(resolved, key) {
+                                let wlen = str.len(word)
+                                hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                    str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                            }
+                        } else {
+                            let shadowed = is_local_binding_here ||
+                                lsp_local_shadowed(locals, word, st.brace_depth) ||
+                                (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, word))
+                            if shadowed { continue }
+                            // Skip struct field names / labels (`field: val` or `field: Type`)
+                            let after_ws = lsp_skip_ws(raw, i)
+                            if after_ws < n && str.byte_at(raw, after_ws) == 58 {
+                                if !(after_ws + 1 < n && str.byte_at(raw, after_ws + 1) == 58) {
+                                    continue
+                                }
+                            }
+                            if for_rename {
+                                let imp = sem_import_info(mut g_sem_imports, u, word)
+                                if str.len(imp.0) > 0 && str.len(imp.1) > 0 && imp.3 {
+                                    // Explicit `as` alias call site: preserve local alias on rename.
+                                    continue
+                                }
+                            }
+                            let resolved = sem_resolve_scoped(u, module, word, "", mut g_sem_syms, mut g_sem_imports)
+                            if str.eq(resolved, key) {
+                                let wlen = str.len(word)
+                                hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                    str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                            }
+                        }
+                        continue
+                    }
+                    if c == 123 {
+                        if in_use_stmt && st.brace_depth == 0 {
+                            in_use_brace = true
+                            use_brace_mod = use_path_buf
+                            use_after_as = false
+                            use_last_sym = ""
+                            st.brace_depth += 1
+                            i += 1; continue
+                        }
+                        if st.brace_depth == 0 && pending_extern {
+                            st.in_extern_block = true
+                            pending_extern = false
+                        }
+                        st.brace_depth += 1
+                        if pending_fn_active && fn_param_paren_depth == 0 {
+                            let fk = lsp_depth_key(st.brace_depth)
+                            var pi: i64 = 0
+                            while pi < pending_fn_params.len() {
+                                locals.push(fk)
+                                locals.push(pending_fn_params.get(pi))
+                                pi += 1
+                            }
+                            pending_fn_params.clear()
+                            pending_fn_active = false
+                            pending_fn_seen_lparen = false
+                        }
+                        if str.len(pending_for_binder) > 0 {
+                            locals.push(lsp_depth_key(st.brace_depth))
+                            locals.push(pending_for_binder)
+                            pending_for_binder = ""
+                        }
+                        i += 1; continue
+                    }
+                    if c == 125 {
+                        if in_use_brace && st.brace_depth == 1 {
+                            in_use_brace = false
+                            in_use_stmt = false
+                            use_brace_mod = ""
+                            use_after_as = false
+                            st.brace_depth = 0
+                            i += 1; continue
+                        }
+                        if pending_fn_active && fn_param_paren_depth == 0 {
+                            pending_fn_active = false
+                            pending_fn_seen_lparen = false
+                            pending_fn_params.clear()
+                        }
+                        if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+                            pending_let_name = ""
+                            pending_let_depth = -1
+                        }
+                        if st.brace_depth > 0 {
+                            lsp_locals_pop_depth(mut locals, st.brace_depth)
+                            st.brace_depth -= 1
+                        }
+                        if st.brace_depth == 0 { st.in_extern_block = false }
+                        i += 1; continue
+                    }
+                    i += 1
+                }
+                if str.len(pending_let_name) > 0 && st.brace_depth == pending_let_depth {
+                    locals.push(lsp_depth_key(pending_let_depth))
+                    locals.push(pending_let_name)
+                    pending_let_name = ""
+                    pending_let_depth = -1
                 }
                 li += 1
             }
@@ -2297,21 +3027,28 @@ fn lsp_sem_collect_refs(key: str, include_decl: bool) -> StrVec with fs.Read {
 }
 
 /// Semantic `textDocument/references`: resolves the canonical cross-package
-/// symbol key instead of matching bare words. Returns false to allow lexical
-/// fallback when the cursor cannot be resolved semantically.
+/// symbol key instead of matching bare words. Fails closed (`[]`) on comment/
+/// string cursors, shadowed locals, ambiguity, or unresolved qualified names.
 fn lsp_sem_references(id: i64, uri: str, src: str, line: i64, col: i64,
                       include_decl: bool) -> bool with fs.Read {
-    if lsp_sem_ambiguous_at(uri, src, line, col) {
-        var sb = StringBuilder.with_capacity(64)
-        sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-        sb.push_i64(id)
-        sb.push_str(",\"result\":[]}")
-        lsp_send(sb.finish())
+    let cur = lsp_sem_cursor_info(src, line, col)
+    if !cur.in_code || cur.shadowed {
+        lsp_send_empty_locations(id)
         return true
     }
-    let key = lsp_sem_resolve_at(uri, src, line, col)
-    if str.len(key) == 0 { return false }
-    let hits = lsp_sem_collect_refs(key, include_decl)
+    if lsp_sem_ambiguous_cursor(uri, cur) {
+        lsp_send_empty_locations(id)
+        return true
+    }
+    let key = lsp_sem_resolve_cursor(uri, cur)
+    if str.len(key) == 0 {
+        if str.len(cur.qual) > 0 {
+            lsp_send_empty_locations(id)
+            return true
+        }
+        return false
+    }
+    let hits = lsp_sem_collect_refs(key, include_decl, false)
     var sb = StringBuilder.with_capacity(512)
     sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     sb.push_i64(id)
@@ -2342,23 +3079,43 @@ fn lsp_sem_references(id: i64, uri: str, src: str, line: i64, col: i64,
     true
 }
 
-/// Semantic `textDocument/rename`: rewrites every canonical reference across
-/// indexed open and package files; never fabricates edits on ambiguity.
+/// Semantic `textDocument/rename`: rewrites every scope-aware canonical
+/// reference across indexed open and package files, preserves explicit `as`
+/// aliases, rejects comments/strings with `-32602`, and never fabricates edits
+/// on ambiguity or shadowed locals.
 fn lsp_sem_rename(id: i64, uri: str, src: str, line: i64, col: i64,
                   new_name: str) -> bool with fs.Read {
-    if !lsp_valid_rename_name(new_name) || lsp_is_keyword(new_name) { return false }
-    if lsp_sem_ambiguous_at(uri, src, line, col) {
-        var sb = StringBuilder.with_capacity(80)
-        sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-        sb.push_i64(id)
-        sb.push_str(",\"result\":{\"changes\":{}}}")
-        lsp_send(sb.finish())
+    let cur = lsp_sem_cursor_info(src, line, col)
+    if !cur.in_code {
+        var err = StringBuilder.with_capacity(128)
+        err.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        err.push_i64(id)
+        err.push_str(",\"error\":{\"code\":-32602,\"message\":\"cannot rename inside comment or string literal\"}}")
+        lsp_send(err.finish())
         return true
     }
-    let key = lsp_sem_resolve_at(uri, src, line, col)
-    if str.len(key) == 0 { return false }
-    let hits = lsp_sem_collect_refs(key, true)
-    if hits.len() == 0 { return false }
+    if !lsp_valid_rename_name(new_name) || lsp_is_keyword(new_name) { return false }
+    if cur.shadowed {
+        lsp_sem_empty_changes(id)
+        return true
+    }
+    if lsp_sem_ambiguous_cursor(uri, cur) {
+        lsp_sem_empty_changes(id)
+        return true
+    }
+    let key = lsp_sem_resolve_cursor(uri, cur)
+    if str.len(key) == 0 {
+        if str.len(cur.qual) > 0 {
+            lsp_sem_empty_changes(id)
+            return true
+        }
+        return false
+    }
+    let hits = lsp_sem_collect_refs(key, true, true)
+    if hits.len() == 0 {
+        lsp_sem_empty_changes(id)
+        return true
+    }
     var sb = StringBuilder.with_capacity(512)
     sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     sb.push_i64(id)
@@ -2438,6 +3195,8 @@ fn lsp_sem_workspace_symbols(id: i64, query: str) -> bool {
             }
             if !dup {
                 seen.push(key)
+                let col_i = str.parse_i64_or(lsp_sem_field(rec, 6), 0)
+                let end_col = col_i + str.len(sem_last_segment(name))
                 if count > 0 { sb.push_byte(44) }
                 sb.push_str("{\"name\":\"")
                 sb.push_str(lsp_json_escape(key))
@@ -2448,11 +3207,11 @@ fn lsp_sem_workspace_symbols(id: i64, query: str) -> bool {
                 sb.push_str("\",\"range\":{\"start\":{\"line\":")
                 sb.push_str(lsp_sem_field(rec, 5))
                 sb.push_str(",\"character\":")
-                sb.push_str(lsp_sem_field(rec, 6))
+                sb.push_i64(col_i)
                 sb.push_str("},\"end\":{\"line\":")
                 sb.push_str(lsp_sem_field(rec, 5))
                 sb.push_str(",\"character\":")
-                sb.push_str(lsp_sem_field(rec, 6))
+                sb.push_i64(end_col)
                 sb.push_str("}}},\"detail\":\"[")
                 sb.push_str(lsp_json_escape(tier))
                 sb.push_str("] ")
@@ -2470,9 +3229,22 @@ fn lsp_sem_workspace_symbols(id: i64, query: str) -> bool {
 }
 
 pub fn cmd_lsp(argc: i64) -> i64 with fs.Read {
+    g_sem_enabled = 0
+    g_sem_dirty = 1
+    g_sem_active_uri = ""
+    g_sem_built_root = ""
     var ai: i64 = 2
     while ai < argc {
-        if str.eq(sys.arg(ai), "--semantic") { g_sem_enabled = 1 }
+        let a = sys.arg(ai)
+        if str.eq(a, "--semantic") {
+            g_sem_enabled = 1
+        } else if str.eq(a, "--help") || str.eq(a, "-h") {
+            io.println("usage: grace lsp [--semantic]")
+            return 0
+        } else {
+            io.eprintln(str.concat("error: unexpected lsp argument `", str.concat(a, "`")))
+            return 1
+        }
         ai += 1
     }
     loop {
@@ -2516,6 +3288,7 @@ pub fn cmd_lsp(argc: i64) -> i64 with fs.Read {
                 let unesc = doc.get_path("params.textDocument.text")
                 lsp_doc_set(uri, unesc)
                 g_sem_active_uri = uri
+                g_sem_dirty = 1
                 lsp_publish_diags(uri, unesc)
             }
         } else if str.eq(method, "textDocument/didChange") {
@@ -2525,11 +3298,25 @@ pub fn cmd_lsp(argc: i64) -> i64 with fs.Read {
                 let unesc = lsp_apply_content_changes(if prev.0 { prev.1 } else { "" }, doc)
                 lsp_doc_set(uri, unesc)
                 g_sem_active_uri = uri
+                g_sem_dirty = 1
                 lsp_publish_diags(uri, unesc)
             }
+        } else if str.eq(method, "textDocument/didSave") {
+            let uri = doc.get_path("params.textDocument.uri")
+            if str.len(uri) > 0 && doc.has_path("params.text") {
+                let saved_text = doc.get_path("params.text")
+                lsp_doc_set(uri, saved_text)
+                g_sem_active_uri = uri
+                lsp_publish_diags(uri, saved_text)
+            }
+            g_sem_dirty = 1
         } else if str.eq(method, "textDocument/didClose") {
             let uri = doc.get_path("params.textDocument.uri")
-            if str.len(uri) > 0 { lsp_doc_remove(uri) }
+            if str.len(uri) > 0 {
+                lsp_doc_remove(uri)
+                if str.eq(g_sem_active_uri, uri) { g_sem_active_uri = "" }
+            }
+            g_sem_dirty = 1
         } else if str.eq(method, "textDocument/documentSymbol") {
             lsp_document_symbols(doc.get_i64("id"), doc.get_path("params.textDocument.uri"))
         } else if str.eq(method, "textDocument/formatting") {

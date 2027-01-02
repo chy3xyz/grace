@@ -1113,33 +1113,6 @@ pub fn pkg_read_revocation_policy(pkg_root: str) -> i64 with fs.Read {
     pkg_ast_read_revocation_policy(pkg_ast_load(pkg_root))
 }
 
-// Explicit debug/sanitize manifest posture (Zero Silent Cost: both default `.None`).
-// Unsupported values fail closed in the strict manifest AST parser.
-pub const PKG_DEBUG_NONE: i64        = 0
-pub const PKG_DEBUG_LINE_TABLES: i64 = 1
-pub const PKG_SANITIZE_NONE: i64     = 0
-pub const PKG_SANITIZE_ADDRESS: i64  = 1
-pub const PKG_SANITIZE_UNDEFINED: i64 = 2
-pub const PKG_SANITIZE_THREAD: i64   = 3
-
-pub fn pkg_ast_read_debug_policy(ast: PkgAst) -> i64 {
-    let root = pkg_ast_root(ast)
-    if root < 0 { return PKG_DEBUG_NONE }
-    let name = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "debug")))
-    if str.eq(name, "LineTables") { return PKG_DEBUG_LINE_TABLES }
-    PKG_DEBUG_NONE
-}
-
-pub fn pkg_ast_read_sanitize_policy(ast: PkgAst) -> i64 {
-    let root = pkg_ast_root(ast)
-    if root < 0 { return PKG_SANITIZE_NONE }
-    let name = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "sanitize")))
-    if str.eq(name, "Address") { return PKG_SANITIZE_ADDRESS }
-    if str.eq(name, "Undefined") { return PKG_SANITIZE_UNDEFINED }
-    if str.eq(name, "Thread") { return PKG_SANITIZE_THREAD }
-    PKG_SANITIZE_NONE
-}
-
 /// Returns the list of missing production guardrails for a parsed `package.grace`.
 /// An empty list means the manifest passes `grace audit --strict-prod`.
 /// When `uses_tls` is true (the audited program transitively imports `std.tls`
