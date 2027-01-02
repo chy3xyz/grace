@@ -1491,6 +1491,32 @@ fn lsp_parse_binding_ident(ln: str, after_kw: i64) -> (i64, i64) {
     (-1, -1)
 }
 
+/// True when `raw_line` begins a top-level/member construct that does not
+/// match `lsp_parse_decl_line` (e.g. `test`, `handler`, `union`, `comptime`,
+/// `use`, generic `impl[...]`, or an `extern "..." {` block) and therefore
+/// terminates any preceding bodyless `fn` signature.
+fn lsp_line_starts_non_decl_item(raw_line: str) -> bool {
+    if lsp_line_opens_extern_block(raw_line) { return true }
+    let n = str.len(raw_line)
+    var p = lsp_skip_ws(raw_line, 0)
+    if p >= n { return false }
+    if lsp_starts_word(raw_line, p, "pub") {
+        p += 3
+        if p < n && str.byte_at(raw_line, p) == 40 {
+            let cp = str.find_from(raw_line, ")", p)
+            if cp < 0 { return false }
+            p = cp + 1
+        }
+        p = lsp_skip_ws(raw_line, p)
+    }
+    lsp_starts_word(raw_line, p, "test") ||
+        lsp_starts_word(raw_line, p, "handler") ||
+        lsp_starts_word(raw_line, p, "impl") ||
+        lsp_starts_word(raw_line, p, "union") ||
+        lsp_starts_word(raw_line, p, "comptime") ||
+        lsp_starts_word(raw_line, p, "use")
+}
+
 /// Single lexical pass over one document that both verifies the cursor is in
 /// active code (not a comment/string/shadowed local) and collects exact whole-word
 /// occurrences of `name`, skipping comments, strings, char literals, other
@@ -1538,9 +1564,12 @@ fn lsp_scan_refs(src: str, uri: str, name: str, decl_uri: str, decl_line: i64,
         if in_code && st.brace_depth == 0 && lsp_line_opens_extern_block(ln) {
             pending_extern = true
         }
-        // A new declaration while a previous `fn` header never opened a `{` body
-        // means the previous `fn` was bodyless (extern/trait signature): discard its params.
-        if pending_fn_active && fn_param_paren_depth == 0 && str.len(any_decl.kw) > 0 {
+        // A new declaration or non-decl block opener while a previous `fn` header
+        // never opened a `{` body means the previous `fn` was bodyless (extern/trait
+        // signature): discard its params so they cannot leak into following blocks.
+        if pending_fn_active && in_code && fn_param_paren_depth == 0 &&
+           (str.len(any_decl.kw) > 0 || lsp_line_starts_non_decl_item(ln))
+        {
             pending_fn_active = false
             pending_fn_seen_lparen = false
             pending_fn_params.clear()
@@ -1678,9 +1707,11 @@ fn lsp_scan_refs(src: str, uri: str, name: str, decl_uri: str, decl_line: i64,
                     is_local_binding_here = true
                 }
                 let is_decl_here = wst == decl_word_col
-                let shadowed_here = is_local_binding_here ||
+                let shadowed_here = !is_decl_here && (
+                    is_local_binding_here ||
                     lsp_local_shadowed(locals, name, st.brace_depth) ||
-                    (!is_decl_here && pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, name))
+                    (pending_fn_active && pending_fn_seen_lparen && lsp_vec_has(pending_fn_params, name))
+                )
                 if !cursor_checked && line == cursor_line && wst <= cursor_bcol && cursor_bcol <= i {
                     cursor_ok = !shadowed_here
                     cursor_checked = true

@@ -724,6 +724,66 @@ def main():
     )
     print("ok: H8 (all 7 reference bugs) and M4 (next-line impl brace + cross-doc scoping) passed")
 
+    # 5. Regression: bodyless `extern "C" fn` parameter must NOT leak into a
+    #    following `test`, `handler`, or `extern "C" { ... }` block.
+    leak_uri = "file:///tmp/grace_lsp_bodyless_leak.grace"
+    leak_src = (
+        "fn alpha() -> i64 { 1 }\n"                         # 0
+        "extern \"C\" fn ext(alpha: i64) -> i64\n"          # 1: bodyless fn followed by test
+        "test \"t\" { let x = alpha() }\n"                  # 2: alpha() must NOT be shadowed
+        "extern \"C\" fn ext2(beta: i64) -> i64\n"          # 3: bodyless fn followed by extern block
+        "extern \"C\" {\n"                                  # 4
+        "    fn beta() -> i64\n"                            # 5: extern fn beta decl must NOT be shadowed
+        "}\n"                                               # 6
+        "extern \"C\" fn ext3(alpha: i64) -> i64\n"         # 7: bodyless fn followed by single-line extern block
+        "extern \"C\" { fn gamma() -> i64 }\n"              # 8
+        "fn use_all() -> i64 { alpha() + beta() + gamma() }\n"  # 9
+        "effect Ping { fn ping() -> i64 }\n"                # 10
+        "extern \"C\" fn ext4(alpha: i64) -> i64\n"         # 11: bodyless fn followed by handler block
+        "handler PingImpl for Ping {\n"                     # 12
+        "    fn ping() -> i64 { alpha() }\n"                # 13: alpha() must NOT be shadowed
+        "}\n"                                               # 14
+    )
+    send({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": leak_uri, "languageId": "grace", "version": 1, "text": leak_src}},
+    }, compact=False)
+    for msg in messages:
+        if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == leak_uri:
+            break
+    else:
+        raise RuntimeError("no diagnostics published for bodyless-leak source")
+
+    r_leak_alpha_no = ref_locs(81, leak_uri, {"line": 0, "character": 3}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_alpha_no] == [
+        (leak_uri, 2, 19), (leak_uri, 9, 22), (leak_uri, 13, 23)
+    ], f"bodyless extern fn param leaked into test/extern/handler: {r_leak_alpha_no}"
+    r_leak_alpha_from_test = ref_locs(82, leak_uri, {"line": 2, "character": 20}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_alpha_from_test] == [
+        (leak_uri, 0, 3), (leak_uri, 2, 19), (leak_uri, 9, 22), (leak_uri, 13, 23)
+    ], f"cursor on alpha() inside test failed: {r_leak_alpha_from_test}"
+    assert ref_locs(83, leak_uri, {"line": 1, "character": 19}, True) == [], (
+        "cursor on bodyless extern fn parameter should still return []"
+    )
+    r_leak_beta_no = ref_locs(84, leak_uri, {"line": 5, "character": 8}, False)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_beta_no] == [(leak_uri, 9, 32)], (
+        f"bodyless extern fn param leaked into extern block (no decl): {r_leak_beta_no}"
+    )
+    r_leak_beta_inc = ref_locs(85, leak_uri, {"line": 5, "character": 8}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_beta_inc] == [(leak_uri, 5, 7), (leak_uri, 9, 32)], (
+        f"bodyless extern fn param leaked into extern block (inc decl): {r_leak_beta_inc}"
+    )
+    r_leak_gamma_inc = ref_locs(86, leak_uri, {"line": 8, "character": 17}, True)
+    assert [(loc["uri"], loc["range"]["start"]["line"], loc["range"]["start"]["character"])
+            for loc in r_leak_gamma_inc] == [(leak_uri, 8, 16), (leak_uri, 9, 41)], (
+        f"single-line extern block after bodyless extern fn failed: {r_leak_gamma_inc}"
+    )
+    print("ok: bodyless extern fn parameters did not leak into test, extern block, or handler")
+
     send({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
     assert next_response(2).get("result") is None, "unexpected shutdown result"
     send({"jsonrpc": "2.0", "method": "exit", "params": None})

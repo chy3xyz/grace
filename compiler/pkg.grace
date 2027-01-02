@@ -2067,7 +2067,7 @@ pub fn pkg_verify_lockfile_ex(pkg_root: str, strict_unused: bool) -> i64 with fs
     }
     if ggaps.len() > 0 {
         io.eprintln(str.concat("hint[grant_graph_mismatch]: Grant.via paths must match real `use` imports in `",
-            str.concat(pkg_root,
+            str.concat(pkg_graph_norm_path(pkg_root),
                 "` and its locked dependencies; remove unused grants or add missing Grant.via/imports, then re-run `grace pkg lock` and `grace pkg verify --grant-graph`")))
         return 1
     }
@@ -2370,6 +2370,27 @@ fn pkg_graph_try_skip_raw_string(src: str, pos: i64, n: i64) -> i64 {
     n
 }
 
+/// Exact keyword set from `compiler/lexer.grace` (`lex_match_kw`) so
+/// `pkg_graph_binds_string_prefix` matches the real lexer token-for-token.
+fn pkg_graph_is_lexer_kw(w: str) -> bool {
+    let kws = ",as,become,break,catch,check,comptime,const,continue,copy,defer,dyn,effect,else,enum,errdefer,extern,false,fn,for,handle,handler,if,impl,in,is,let,loop,match,must,mut,never,pub,return,self,Self,struct,take,test,throw,throws,trait,true,try,type,union,use,var,where,while,with,"
+    str.contains(kws, str.concat(",", str.concat(w, ",")))
+}
+
+/// True iff identifier `w` immediately preceding `"` binds to a prefixed or
+/// tagged single-quoted string in `compiler/lexer.grace:630-683` (`b"..."`,
+/// `c"..."`, or a lowercase-initial non-keyword tag of length >= 2; raw
+/// `r#*"..."#*` is handled earlier by `pkg_graph_try_skip_raw_string`).
+/// Keywords like `return`, `else`, `in`, `throw`, `break` do NOT bind to `"`,
+/// so `return"""..."""` is lexed as `return` followed by a triple-quoted string.
+fn pkg_graph_binds_string_prefix(w: str) -> bool {
+    let n = str.len(w)
+    if n == 1 { return str.eq(w, "b") || str.eq(w, "c") }
+    if n < 2 { return false }
+    let c0 = str.byte_at(w, 0)
+    c0 >= 97 && c0 <= 122 && !pkg_graph_is_lexer_kw(w)
+}
+
 /// Skips a Grace string literal beginning at `"`:
 /// - `allow_triple`: handles triple-quoted block strings `"""..."""` (no `\` escapes, matching `lexer.grace`).
 /// - `allow_interp`: handles `${...}` interpolation with balanced braces, `$$` and `\$` escapes,
@@ -2441,8 +2462,10 @@ fn pkg_graph_skip_string(src: str, pos: i64, n: i64, allow_interp: bool, allow_t
             while p < n && pkg_graph_ident_cont(str.byte_at(src, p)) { p += 1 }
             if p < n && str.byte_at(src, p) == 34 {
                 let w = str.slice(src, st, p)
-                let interp = !(str.eq(w, "b") || str.eq(w, "c") || str.eq(w, "re"))
-                p = pkg_graph_skip_string(src, p, n, interp, false)
+                if pkg_graph_binds_string_prefix(w) {
+                    let interp = !(str.eq(w, "b") || str.eq(w, "c") || str.eq(w, "re"))
+                    p = pkg_graph_skip_string(src, p, n, interp, false)
+                }
             }
             continue
         }
@@ -2504,9 +2527,11 @@ fn pkg_graph_source_uses(src: str, mut out: StrVec) {
             let wlen = p - st
             if p < n && str.byte_at(src, p) == 34 {
                 let w = str.slice(src, st, p)
-                let interp = !(str.eq(w, "b") || str.eq(w, "c") || str.eq(w, "re"))
-                p = pkg_graph_skip_string(src, p, n, interp, false)
-                continue
+                if pkg_graph_binds_string_prefix(w) {
+                    let interp = !(str.eq(w, "b") || str.eq(w, "c") || str.eq(w, "re"))
+                    p = pkg_graph_skip_string(src, p, n, interp, false)
+                    continue
+                }
             }
             if depth == 0 && wlen == 3 &&
                str.byte_at(src, st) == 117 && str.byte_at(src, st + 1) == 115 && str.byte_at(src, st + 2) == 101
@@ -2525,23 +2550,34 @@ fn pkg_graph_source_uses(src: str, mut out: StrVec) {
     }
 }
 
-fn pkg_graph_skip_dir_name(name: str) -> bool {
-    str.eq(name, ".git") || str.eq(name, "build") || str.eq(name, ".grace_deps") ||
+fn pkg_graph_skip_root_dir_name(name: str) -> bool {
+    str.eq(name, "build") || str.eq(name, ".grace_deps") ||
     str.eq(name, "target") || str.eq(name, "node_modules")
 }
 
 /// Source discovery for one package: walks all `.grace` files under `dir`
-/// recursively (e.g. `src/`, `cmd/main.grace`, `extra/mod.grace`), excluding
-/// `package.grace` / `workspace.grace`, VCS/build/cache directories, and
-/// nested sub-packages that have their own `package.grace` / `workspace.grace`.
+/// recursively (e.g. `src/`, `cmd/main.grace`, `extra/mod.grace`).
+/// `.git` is skipped everywhere. Inside `src/`, no other subdirectories are
+/// skipped so loadable submodules named `build`/`target`/`node_modules`/
+/// `.grace_deps` or containing nested `package.grace`/`workspace.grace`
+/// files cannot hide `use` edges. Outside `src/`, build/cache directories
+/// are skipped only as direct children of `dir` (depth 0), nested
+/// sub-packages with `package.grace` are skipped, and `workspace.grace`
+/// never causes a directory to be skipped.
 fn pkg_graph_source_files(dir: str) -> StrVec with fs.Read {
     var out = StrVec.with_capacity(8)
     if !fs.is_dir(dir) { return out }
     var stack = StrVec.with_capacity(8)
+    var depths = Vec[i64].with_capacity(8)
+    var in_srcs = Vec[i64].with_capacity(8)
     stack.push(dir)
+    depths.push(0)
+    in_srcs.push(0)
     var si: i64 = 0
     while si < stack.len() {
         let cur = stack.get(si)
+        let depth = depths[si]
+        let in_src = in_srcs[si] != 0
         si += 1
         var entries = fs.list_dir(cur)
         entries.sort()
@@ -2552,15 +2588,19 @@ fn pkg_graph_source_files(dir: str) -> StrVec with fs.Read {
             if str.eq(name, ".") || str.eq(name, "..") { continue }
             let full = fs.path_join(cur, name)
             if fs.is_dir(full) {
-                if pkg_graph_skip_dir_name(name) { continue }
-                if fs.is_file(fs.path_join(full, "package.grace")) ||
-                   fs.is_file(fs.path_join(full, "workspace.grace"))
-                {
-                    continue
+                if str.eq(name, ".git") { continue }
+                let child_in_src = in_src || (depth == 0 && str.eq(name, "src"))
+                if !child_in_src {
+                    if depth == 0 && pkg_graph_skip_root_dir_name(name) { continue }
+                    if fs.is_file(fs.path_join(full, "package.grace")) { continue }
                 }
                 stack.push(full)
+                depths.push(depth + 1)
+                in_srcs.push(if child_in_src { 1 } else { 0 })
             } else if str.ends_with(name, ".grace") {
-                if str.eq(name, "package.grace") || str.eq(name, "workspace.grace") { continue }
+                if depth == 0 && (str.eq(name, "package.grace") || str.eq(name, "workspace.grace")) {
+                    continue
+                }
                 out.push(full)
             }
         }

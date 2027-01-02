@@ -6,6 +6,7 @@
 use std.fs
 use std.str
 use std.sys
+use std.crypto
 use compiler.pkg.{pkg_ast_grant_graph_gaps, pkg_ast_grant_graph_gaps_ex, pkg_ast_load}
 
 fn grace_bin() -> str with fs.Read {
@@ -416,4 +417,131 @@ test "dependency cycle a <-> b terminates cleanly and missing parent hop fails c
     let g_miss_non_strict = pkg_ast_grant_graph_gaps_ex(pkg_ast_load(app), app, false)
     assert g_miss_non_strict.len() >= 1, "missing parent hop must also fail closed when strict_unused is false"
     assert str.contains(g_miss_non_strict.get(0), "not installed or readable"), g_miss_non_strict.get(0)
+}
+
+fn test_dir_digest(dir: str) -> str with fs.Read {
+    let files = fs.walk_dir(dir)
+    var base = str.replace_all(dir, "\\", "/")
+    while str.len(base) > 1 && str.ends_with(base, "/") {
+        base = str.slice(base, 0, str.len(base) - 1)
+    }
+    let prefix = if str.ends_with(base, "/") { base } else { str.concat(base, "/") }
+    var rels = StrVec.with_capacity(files.len())
+    var i: i64 = 0
+    while i < files.len() {
+        let f = files.get(i)
+        if str.ends_with(f, ".grace") {
+            let nf = str.replace_all(f, "\\", "/")
+            let rel = if str.starts_with(nf, prefix) {
+                str.slice(nf, str.len(prefix), str.len(nf))
+            } else {
+                nf
+            }
+            rels.push(rel)
+        }
+        i += 1
+    }
+    rels.sort()
+    var sb = StringBuilder.with_capacity(256)
+    i = 0
+    while i < rels.len() {
+        let rel = rels.get(i)
+        sb.push_str(rel)
+        sb.push_byte(10)
+        sb.push_str(crypto.sha256_str(fs.read_text(fs.path_join(dir, rel))))
+        sb.push_byte(10)
+        i += 1
+    }
+    crypto.sha256_str(sb.finish())
+}
+
+fn write_foreign_lock(app: str, foreign: str) with fs.Read + fs.Write {
+    let row = "foreign\tpath\t../foreign\t\tb3:local\tsha256:" + test_dir_digest(foreign) + "\n"
+    let _ = fs.write_text(fs.path_join(app, "grace.lock"), row)
+}
+
+fn assert_grant_graph_blocked_everywhere(
+    gbin: str, app: str, foreign: str, cache: str, expected_path_substr: str
+) with fs.Read + fs.Write {
+    write_foreign_lock(app, foreign)
+    let r_lock = run_cmd(gbin, app, cache, pkg_args("lock", true))
+    assert r_lock.code != 0, "pkg lock --grant-graph must fail: " + r_lock.out
+    assert str.contains(r_lock.err, "error[grant_graph_mismatch]"), r_lock.err
+    assert str.contains(r_lock.err, "foreign/trans"), r_lock.err
+    assert str.contains(r_lock.err, expected_path_substr), r_lock.err
+
+    let r_verify = run_cmd(gbin, app, cache, pkg_args("verify", true))
+    assert r_verify.code != 0, "pkg verify --grant-graph must fail: " + r_verify.out
+    assert str.contains(r_verify.err, "error[grant_graph_mismatch]"), r_verify.err
+    assert str.contains(r_verify.err, "hint[grant_graph_mismatch]"), r_verify.err
+    assert str.contains(r_verify.err, "foreign/trans"), r_verify.err
+    assert str.contains(r_verify.err, expected_path_substr), r_verify.err
+    assert !str.contains(r_verify.err, "\\"), "verify hint must normalize path slashes: " + r_verify.err
+
+    let r_audit = run_cmd(gbin, app, cache, audit_args())
+    assert r_audit.code != 0, "audit --strict-prod must fail: " + r_audit.out
+    assert str.contains(r_audit.err, "error[grant_graph_mismatch]"), r_audit.err
+    assert str.contains(r_audit.err, "foreign/trans"), r_audit.err
+    assert str.contains(r_audit.err, expected_path_substr), r_audit.err
+}
+
+test "keyword before triple-quoted string cannot desync grant-graph lexer" {
+    let base = fs.path_join(sys.temp_dir(), "grace_graph_kw_triple_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    let app = fs.path_join(base, "app")
+    let foreign = fs.path_join(base, "foreign")
+    let cache = fs.path_join(base, "cache")
+    let gbin = grace_bin()
+    let tq = "\"\"\""
+    let dl = "$"
+
+    // 1. `return"""\nx"\n"""` followed by ungranted `use trans` must be caught by
+    //    `pkg lock --grant-graph`, `pkg verify --grant-graph`, and `audit --strict-prod`.
+    let kw_src = "fn decoy() -> str {\n    return" + tq + "\nx\"\n" + tq + "\n}\nuse trans\npub fn a() -> i64 { trans.b() }\n"
+    setup_chain(base, "use foreign\n", kw_src, "")
+    assert gap_count(app) == 1
+    assert_grant_graph_blocked_everywhere(gbin, app, foreign, cache, "foreign/src/lib.grace")
+
+    // 2. Also cover `else"""\nx"\n"""` and `return"""\nx"\n"""` inside `${...}` interpolation.
+    let interp_src = "fn f(c: bool) -> str {\n    let s = \"" + dl + "{if c { return" + tq + "\nx\"\n" + tq +
+        " } else" + tq + "\ny\"\n" + tq + "}\"\n    s\n}\nuse trans\npub fn a() -> i64 { trans.b() }\n"
+    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"), interp_src)
+    assert gap_count(app) == 1
+    assert_grant_graph_blocked_everywhere(gbin, app, foreign, cache, "foreign/src/lib.grace")
+}
+
+test "src/build and src/sub with workspace.grace or package.grace cannot hide transitive use edges" {
+    let base = fs.path_join(sys.temp_dir(), "grace_graph_submod_bypass_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    let app = fs.path_join(base, "app")
+    let foreign = fs.path_join(base, "foreign")
+    let cache = fs.path_join(base, "cache")
+    let gbin = grace_bin()
+
+    // 1. Loadable submodule `foreign/src/build/evil.grace` (`use build.evil`).
+    setup_chain(base, "use foreign\n", "use build.evil\npub fn a() -> i64 { evil.e() }\n", "")
+    let _ = fs.mkdir_all(fs.path_join(foreign, "src/build"))
+    let _ = fs.write_text(fs.path_join(foreign, "src/build/evil.grace"),
+        "use trans\npub fn e() -> i64 { trans.b() }\n")
+    assert gap_count(app) == 1
+    assert_grant_graph_blocked_everywhere(gbin, app, foreign, cache, "foreign/src/build/evil.grace")
+
+    // 2. Loadable submodule `foreign/src/sub/evil.grace` with decoy `workspace.grace`.
+    let _ = fs.remove_all(fs.path_join(foreign, "src/build"))
+    let _ = fs.mkdir_all(fs.path_join(foreign, "src/sub"))
+    let _ = fs.write_text(fs.path_join(foreign, "src/lib.grace"),
+        "use sub.evil\npub fn a() -> i64 { evil.e() }\n")
+    let _ = fs.write_text(fs.path_join(foreign, "src/sub/workspace.grace"),
+        "Workspace {\n    name: \"decoy\"\n    members: []\n}\n")
+    let _ = fs.write_text(fs.path_join(foreign, "src/sub/evil.grace"),
+        "use trans\npub fn e() -> i64 { trans.b() }\n")
+    assert gap_count(app) == 1
+    assert_grant_graph_blocked_everywhere(gbin, app, foreign, cache, "foreign/src/sub/evil.grace")
+
+    // 3. Loadable submodule `foreign/src/sub/evil.grace` with nested `package.grace`.
+    let _ = fs.remove(fs.path_join(foreign, "src/sub/workspace.grace"))
+    let _ = fs.write_text(fs.path_join(foreign, "src/sub/package.grace"),
+        "Package {\n    name: \"sub\"\n    version: \"0.1.0\"\n    deps: { \"trans\": Dep { path: \"../../../trans\", caps: [], ffi: .Deny } }\n}\n")
+    assert gap_count(app) == 1
+    assert_grant_graph_blocked_everywhere(gbin, app, foreign, cache, "foreign/src/sub/evil.grace")
 }
