@@ -44,6 +44,10 @@ for f in $SUITES; do
     fi
 done
 
+echo "==> rt_ffi_audit baseline & selftest"
+python3 "$ROOT/tools/rt_ffi_audit.py" --check
+python3 "$ROOT/tools/rt_ffi_audit.py" --selftest
+
 echo "==> reproducible crypto differential fuzz (seed 42)"
 python3 "$ROOT/tools/diff_fuzz.py" --grace "$GRACE" --crypto-audit --seed 42
 

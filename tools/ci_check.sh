@@ -92,8 +92,8 @@ for f in compiler/*.grace std/*.grace; do
 done
 
 echo "==> rt_ffi_baseline"
-python3 "$ROOT/tools/rt_ffi_audit.py"
-python3 "$ROOT/tools/rt_ffi_audit.py" selftest
+python3 "$ROOT/tools/rt_ffi_audit.py" --check
+python3 "$ROOT/tools/rt_ffi_audit.py" --selftest
 
 echo "==> lsp_smoke"
 python3 "$ROOT/tools/lsp_smoke.py"
