@@ -5263,11 +5263,13 @@ fn bind_module_imports(mid: i64) {
                 }
                 let target_node = mod_resolve_member_sym(tmod, orig_sym)
                 if target_node < 0 {
+                    var icands = StrVec.with_capacity(32)
+                    ast_mod_item_names(tmod, tmod != mid, mut icands)
                     diag_error(
                         "unknown_module_item",
                         str.concat("module `", str.concat(g_mod_key.get(tmod), str.concat("` has no item `", str.concat(sym_str(orig_sym), "`")))),
                         g_n_start[it], g_n_end[it],
-                        ""
+                        name_suggest_help(sym_str(orig_sym), icands, "")
                     )
                 } else if tmod != mid && g_res_pub == 0 {
                     diag_error(
