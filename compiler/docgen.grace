@@ -1244,3 +1244,521 @@ pub fn cmd_doc(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
     }
     0
 }
+
+// ---------------------------------------------------------------------------
+// Signature Quick Reference (`grace api`)
+// ---------------------------------------------------------------------------
+
+fn api_strip_std(name: str) -> str {
+    if str.starts_with(name, "std.") { return str.slice(name, 4, str.len(name)) }
+    str.slice(name, 0, str.len(name))
+}
+
+fn api_is_ident_cont(c: i64) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || (c >= 65 && c <= 90) || c >= 128
+}
+
+fn api_collapse_ws(s: str) -> str {
+    let buf = Bytes.from_str(s)
+    let n = buf.len()
+    var sb = StringBuilder.with_capacity(n + 1)
+    var i: i64 = 0
+    var started = false
+    var pending_ws = false
+    var pending_comma = false
+    var comma_ws_before = false
+    while i < n {
+        let b = buf[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if started || pending_comma { pending_ws = true }
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n && buf[i + 1] == 47 {
+            if started || pending_comma { pending_ws = true }
+            i += 2
+            while i < n && buf[i] != 10 { i += 1 }
+            continue
+        }
+        if b == 47 && i + 1 < n && buf[i + 1] == 42 {
+            if started || pending_comma { pending_ws = true }
+            i += 2
+            var depth: i64 = 1
+            while i < n && depth > 0 {
+                if buf[i] == 47 && i + 1 < n && buf[i + 1] == 42 {
+                    depth += 1
+                    i += 2
+                } else if buf[i] == 42 && i + 1 < n && buf[i + 1] == 47 {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if b == 44 {
+            if pending_comma {
+                if started && comma_ws_before { sb.push_byte(32) }
+                sb.push_byte(44)
+                started = true
+            }
+            pending_comma = true
+            comma_ws_before = pending_ws
+            pending_ws = false
+            i += 1
+            continue
+        }
+        if b == 125 {
+            if pending_comma {
+                let want_ws = pending_ws || comma_ws_before
+                pending_comma = false
+                comma_ws_before = false
+                pending_ws = false
+                if started && want_ws { sb.push_byte(32) }
+            } else if pending_ws {
+                if started { sb.push_byte(32) }
+                pending_ws = false
+            }
+            sb.push_byte(125)
+            started = true
+            i += 1
+            continue
+        }
+        if pending_comma {
+            if started && comma_ws_before { sb.push_byte(32) }
+            sb.push_byte(44)
+            started = true
+            pending_comma = false
+            comma_ws_before = false
+        }
+        if pending_ws {
+            if started { sb.push_byte(32) }
+            pending_ws = false
+        }
+        if b == 114 && (i == 0 || !api_is_ident_cont(buf[i - 1])) && i + 1 < n && (buf[i + 1] == 34 || buf[i + 1] == 35) {
+            var p = i + 1
+            var hashes: i64 = 0
+            while p < n && buf[p] == 35 {
+                hashes += 1
+                p += 1
+            }
+            if p < n && buf[p] == 34 {
+                while i <= p {
+                    sb.push_byte(buf[i])
+                    i += 1
+                }
+                while i < n {
+                    let c = buf[i]
+                    sb.push_byte(c)
+                    i += 1
+                    if c == 34 {
+                        var h: i64 = 0
+                        while h < hashes && i + h < n && buf[i + h] == 35 { h += 1 }
+                        if h == hashes {
+                            var k: i64 = 0
+                            while k < hashes {
+                                sb.push_byte(35)
+                                k += 1
+                            }
+                            i += hashes
+                            break
+                        }
+                    }
+                }
+                started = true
+                continue
+            }
+        }
+        if b == 34 && i + 2 < n && buf[i + 1] == 34 && buf[i + 2] == 34 {
+            sb.push_byte(34)
+            sb.push_byte(34)
+            sb.push_byte(34)
+            i += 3
+            while i < n {
+                if i + 2 < n && buf[i] == 34 && buf[i + 1] == 34 && buf[i + 2] == 34 {
+                    sb.push_byte(34)
+                    sb.push_byte(34)
+                    sb.push_byte(34)
+                    i += 3
+                    break
+                }
+                sb.push_byte(buf[i])
+                i += 1
+            }
+            started = true
+            continue
+        }
+        if b == 34 {
+            sb.push_byte(34)
+            i += 1
+            while i < n {
+                let c = buf[i]
+                sb.push_byte(c)
+                i += 1
+                if c == 92 && i < n {
+                    sb.push_byte(buf[i])
+                    i += 1
+                } else if c == 34 {
+                    break
+                }
+            }
+            started = true
+            continue
+        }
+        if b == 39 {
+            sb.push_byte(39)
+            i += 1
+            while i < n {
+                let c = buf[i]
+                sb.push_byte(c)
+                i += 1
+                if c == 92 && i < n {
+                    sb.push_byte(buf[i])
+                    i += 1
+                } else if c == 39 {
+                    break
+                }
+            }
+            started = true
+            continue
+        }
+        sb.push_byte(b)
+        started = true
+        i += 1
+    }
+    if pending_comma {
+        if started && comma_ws_before { sb.push_byte(32) }
+        sb.push_byte(44)
+    }
+    sb.finish()
+}
+
+fn api_kind_group(kind: str) -> str {
+    if str.eq(kind, "effect") { return "effects" }
+    if str.eq(kind, "trait") { return "traits" }
+    if str.eq(kind, "struct") { return "structs" }
+    if str.eq(kind, "enum") { return "enums" }
+    if str.eq(kind, "type") { return "types" }
+    if str.eq(kind, "const") || str.eq(kind, "static") { return "constants" }
+    if str.eq(kind, "fn") { return "functions" }
+    if str.eq(kind, "method") { return "methods" }
+    "items"
+}
+
+fn api_item_matches(name: str, kind: str, sym: str) -> bool {
+    if str.len(sym) == 0 { return true }
+    if str.eq(name, sym) { return true }
+    if str.starts_with(name, str.concat(sym, ".")) { return true }
+    if str.eq(kind, "method") && !sym.contains(".") {
+        let parts = str.split(name, ".")
+        if parts.len() > 1 && str.eq(parts.get(parts.len() - 1), sym) { return true }
+    }
+    false
+}
+
+fn api_extract(
+    src: str, rel: str,
+    mut kinds: StrVec, mut names: StrVec, mut sigs: StrVec, mut docs: StrVec
+) -> str {
+    if g_ast_inited != 0 { diag_clear() }
+    var effs = StrVec.with_capacity(32)
+    var flags = Vec.with_capacity(32)
+    var lines = Vec.with_capacity(32)
+    doc_extract_items(rel, src, false, mut kinds, mut names, mut sigs, mut docs, mut effs, mut flags, mut lines)
+}
+
+fn api_print_item(sig: str, doc: str, show_docs: bool) {
+    let line = api_collapse_ws(sig)
+    if show_docs {
+        let summary = doc_first_summary(doc)
+        if str.len(summary) > 0 {
+            println(str.concat(line, str.concat("  — ", summary)))
+            return
+        }
+    }
+    println(line)
+}
+
+fn api_print_group(
+    kinds: StrVec, names: StrVec, sigs: StrVec, docs: StrVec,
+    label: str, sym: str, show_docs: bool
+) -> i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < kinds.len() {
+        if str.eq(api_kind_group(kinds.get(i)), label) && api_item_matches(names.get(i), kinds.get(i), sym) { count += 1 }
+        i += 1
+    }
+    if count == 0 { return 0 }
+    println("")
+    println(str.concat("## ", label))
+    i = 0
+    while i < kinds.len() {
+        if str.eq(api_kind_group(kinds.get(i)), label) && api_item_matches(names.get(i), kinds.get(i), sym) {
+            api_print_item(sigs.get(i), docs.get(i), show_docs)
+        }
+        i += 1
+    }
+    count
+}
+
+fn api_print_methods(
+    kinds: StrVec, names: StrVec, sigs: StrVec, docs: StrVec,
+    sym: str, show_docs: bool
+) -> i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < kinds.len() {
+        if str.eq(kinds.get(i), "method") && api_item_matches(names.get(i), "method", sym) { count += 1 }
+        i += 1
+    }
+    if count == 0 { return 0 }
+    println("")
+    println("## methods")
+    var seen = StrVec.with_capacity(8)
+    i = 0
+    while i < kinds.len() {
+        if str.eq(kinds.get(i), "method") && api_item_matches(names.get(i), "method", sym) {
+            let parts = str.split(names.get(i), ".")
+            let ty = parts.get(0)
+            var is_seen = false
+            var s: i64 = 0
+            while s < seen.len() {
+                if str.eq(seen.get(s), ty) { is_seen = true; break }
+                s += 1
+            }
+            if !is_seen {
+                seen.push(ty)
+                println(str.concat("### ", ty))
+                let pfx = str.concat(ty, ".")
+                var j: i64 = 0
+                while j < kinds.len() {
+                    if str.eq(kinds.get(j), "method") && api_item_matches(names.get(j), "method", sym) && str.starts_with(names.get(j), pfx) {
+                        api_print_item(sigs.get(j), docs.get(j), show_docs)
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+fn api_print_items(
+    kinds: StrVec, names: StrVec, sigs: StrVec, docs: StrVec,
+    sym: str, show_docs: bool
+) -> i64 {
+    var printed: i64 = api_print_group(kinds, names, sigs, docs, "effects", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "traits", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "structs", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "enums", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "types", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "constants", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "functions", sym, show_docs)
+    printed += api_print_methods(kinds, names, sigs, docs, sym, show_docs)
+    printed
+}
+
+fn api_has_empty_segment(parts: StrVec) -> bool {
+    if parts.len() == 0 { return true }
+    var i: i64 = 0
+    while i < parts.len() {
+        if str.len(parts.get(i)) == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+fn api_print_module(src: str, path_label: str, display: str, sym: str, show_docs: bool, need_sep: bool) -> i64 {
+    var kinds = StrVec.with_capacity(32)
+    var names = StrVec.with_capacity(32)
+    var sigs = StrVec.with_capacity(32)
+    var docs = StrVec.with_capacity(32)
+    let mdoc = api_extract(src, path_label, mut kinds, mut names, mut sigs, mut docs)
+    if diag_error_count() > 0 {
+        let rendered = diag_render_all(src, path_label)
+        if str.len(rendered) > 0 {
+            io.eprint(rendered)
+        } else {
+            io.eprintln(str.concat("error: parse error in ", path_label))
+        }
+        diag_clear()
+        return 1
+    }
+    let summary = doc_first_summary(mdoc)
+    var matched: i64 = 0
+    var i: i64 = 0
+    while i < names.len() {
+        if api_item_matches(names.get(i), kinds.get(i), sym) { matched += 1 }
+        i += 1
+    }
+    if matched == 0 {
+        if str.len(sym) == 0 {
+            io.eprintln(str.concat("error: no public items in ", path_label))
+        } else {
+            io.eprintln(str.concat("error: no public item `", str.concat(sym, str.concat("` in ", path_label))))
+        }
+        return 1
+    }
+    if need_sep { println("") }
+    var head = StringBuilder.with_capacity(128)
+    head.push_str(display)
+    if str.len(summary) > 0 {
+        head.push_str(" — ")
+        head.push_str(summary)
+    }
+    println(head.finish())
+    var meta = StringBuilder.with_capacity(96)
+    meta.push_str(path_label)
+    meta.push_str(" · ")
+    meta.push_i64(names.len())
+    meta.push_str(" public items")
+    if matched != names.len() {
+        meta.push_str(" · ")
+        meta.push_i64(matched)
+        meta.push_str(" matching")
+    }
+    println(meta.finish())
+    let printed = api_print_items(kinds, names, sigs, docs, sym, show_docs)
+    if printed == 0 { return 1 }
+    0
+}
+
+fn api_list_modules() -> i64 {
+    let all = embedded_std_names()
+    var mods = StrVec.with_capacity(all.len())
+    var i: i64 = 0
+    while i < all.len() {
+        let n = all.get(i)
+        if !str.starts_with(n, "rt_") && !str.ends_with(n, "_pure") { mods.push(n) }
+        i += 1
+    }
+    sort.sort_str_asc(mut mods)
+    println(str.concat(str.from_i64(mods.len()), " standard library modules (run `grace api <module>` for signatures):"))
+    println("")
+    i = 0
+    while i < mods.len() {
+        let n = mods.get(i)
+        let rel = str.concat("std/", str.concat(n, ".grace"))
+        var kinds = StrVec.with_capacity(16)
+        var names = StrVec.with_capacity(16)
+        var sigs = StrVec.with_capacity(16)
+        var docs = StrVec.with_capacity(16)
+        let mdoc = api_extract(embedded_std_source(n), rel, mut kinds, mut names, mut sigs, mut docs)
+        let summary = doc_first_summary(mdoc)
+        var line = str.concat("std.", str.concat(n, str.concat(" (", str.concat(str.from_i64(names.len()), " items)"))))
+        if str.len(summary) > 0 {
+            line = str.concat(line, str.concat(" — ", summary))
+        }
+        println(line)
+        i += 1
+    }
+    0
+}
+
+pub fn cmd_api(argc: i64) -> i64 with fs.Read {
+    var show_docs = false
+    var targets = StrVec.with_capacity(4)
+    var i: i64 = 2
+    while i < argc {
+        let a = sys.arg(i)
+        if str.eq(a, "--help") || str.eq(a, "-h") {
+            println("usage: grace api [module | module.symbol | file.grace]... [flags]")
+            println("       grace api surface [path] [--out <file>] [--private]")
+            println("       grace api diff <old.jsonl|old-path> <new.jsonl|new-path> [--strict]")
+            println("")
+            println("Print compact public signatures for a standard library module, one symbol, or a Grace file.")
+            println("With no arguments, list the public standard library modules.")
+            println("")
+            println("    --docs, -d               Append the first doc line to each signature")
+            println("    --help, -h               Print this help")
+            return 0
+        } else if str.eq(a, "--docs") || str.eq(a, "-d") {
+            show_docs = true
+        } else if str.starts_with(a, "-") {
+            io.eprintln(str.concat("error: unexpected api argument `", str.concat(a, "` (run `grace api --help`)")))
+            return 1
+        } else {
+            targets.push(a)
+        }
+        i += 1
+    }
+    if targets.len() == 0 { return api_list_modules() }
+    var rc: i64 = 0
+    var printed_any = false
+    var t: i64 = 0
+    while t < targets.len() {
+        let arg = targets.get(t)
+        if str.ends_with(arg, ".grace") || arg.contains("/") || arg.contains("\\") {
+            if !fs.is_file(arg) {
+                io.eprintln(str.concat("error: file not found: ", arg))
+                rc = 1
+                t += 1
+                continue
+            }
+            let disp = fs.path_stem(arg)
+            if api_print_module(fs.read_text(arg), arg, disp, "", show_docs, printed_any) == 0 {
+                printed_any = true
+            } else {
+                rc = 1
+            }
+            t += 1
+            continue
+        }
+        let parts = str.split(arg, ".")
+        var mname = ""
+        var sym = ""
+        if !api_has_empty_segment(parts) {
+            let direct = api_strip_std(arg)
+            if embedded_has_std(direct) {
+                mname = direct
+            } else {
+                var p = parts.len() - 1
+                while p >= 1 {
+                    var pre = StringBuilder.with_capacity(32)
+                    var k: i64 = 0
+                    while k < p {
+                        if k > 0 { pre.push_byte(46) }
+                        pre.push_str(parts.get(k))
+                        k += 1
+                    }
+                    let cand = api_strip_std(pre.finish())
+                    if embedded_has_std(cand) {
+                        var suf = StringBuilder.with_capacity(32)
+                        var q: i64 = p
+                        while q < parts.len() {
+                            if q > p { suf.push_byte(46) }
+                            suf.push_str(parts.get(q))
+                            q += 1
+                        }
+                        let sym_cand = suf.finish()
+                        if str.len(sym_cand) > 0 {
+                            mname = cand
+                            sym = sym_cand
+                            break
+                        }
+                    }
+                    p -= 1
+                }
+            }
+        }
+        if str.len(mname) == 0 {
+            io.eprintln(str.concat("error: unknown module `", str.concat(arg, "` (run `grace api` to list standard library modules)")))
+            rc = 1
+            t += 1
+            continue
+        }
+        let src = embedded_std_source(mname)
+        let rel = str.concat("std/", str.concat(mname, ".grace"))
+        let disp = str.concat("std.", mname)
+        if api_print_module(src, rel, disp, sym, show_docs, printed_any) == 0 {
+            printed_any = true
+        } else {
+            rc = 1
+        }
+        t += 1
+    }
+    rc
+}

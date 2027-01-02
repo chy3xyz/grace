@@ -1046,6 +1046,7 @@ grace bench [FILE_OR_DIR] [-k SUBSTR] [-n N | --iters N]
 grace profile <FILE>
 grace web <build|dev> [DIR] [-o OUT] [--port N] [--server] [--help]
 grace doc [PATH] [-o DIR] [--format html|md|json] [--title T] [--prefix P] [--repo URL] [--private] [--serve [--port N]] [--help]
+grace api [MODULE | MODULE.SYMBOL | FILE.grace]... [--docs] [--help]
 grace fmt [--check] <FILE>
 grace lint [--fix] <FILE>
 grace audit [--strict-ffi] [--strict-prod] <FILE>

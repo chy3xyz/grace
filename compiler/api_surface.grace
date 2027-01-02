@@ -341,7 +341,7 @@ fn api_diff(old_arg: str, new_arg: str, strict: bool) -> i64 with fs.Read {
     0
 }
 
-pub fn cmd_api(argc: i64) -> i64 with fs.Read + fs.Write {
+pub fn cmd_api_surface_dispatch(argc: i64) -> i64 with fs.Read + fs.Write {
     if argc < 3 {
         io.println("usage: grace api surface [path] [--out <file>] [--private]")
         io.println("       grace api diff <old.jsonl|old-path> <new.jsonl|new-path> [--strict]")
