@@ -1221,6 +1221,341 @@ test "grace doc extracts //! and /// docs into HTML, Markdown, and JSON with eff
     assert(json.validate(fs.read_text(fs.path_join(json_out, "docs.json"))))
 }
 
+test "grace api prints compact signatures, filters symbols, and reports errors" {
+    let base = fs.path_join(sys.temp_dir(), "grace_api_test_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    assert(fs.mkdir_all(base))
+    let sample = fs.path_join(base, "store.grace")
+    assert(fs.write_text(sample,
+        "//! Storage helpers.\n\n" +
+        "/// Holds a path.\n" +
+        "pub struct Config {\n" +
+        "    /// Field docs must not leak into compact signatures.\n" +
+        "    pub path: str,\n" +
+        "}\n\n" +
+        "impl Config {\n" +
+        "    /// Creates a config.\n" +
+        "    pub fn new(path: str) -> Config { Config { path: path } }\n" +
+        "}\n\n" +
+        "fn private_helper() -> i64 { 1 }\n\n" +
+        "/// Reads a config path.\n" +
+        "pub fn load(cfg: Config) -> str with fs.Read {\n" +
+        "    cfg.path\n" +
+        "}\n"
+    ))
+    let grace_bin = sys.env("GRACE_TEST_BIN") ?? "./build/grace"
+
+    // 1. Standard library module: signatures collapse to one line without doc comments.
+    var m_argv = StrVec.new()
+    m_argv.push(grace_bin)
+    m_argv.push("api")
+    m_argv.push("std.fs")
+    assert(sys.exec_capture(m_argv) == 0)
+    let m_out = sys.last_stdout()
+    assert(m_out.contains("std.fs — "))
+    assert(m_out.contains("std/fs.grace · "))
+    assert(m_out.contains("pub fn read_text(path: str) -> str with fs.Read"))
+    assert(!m_out.contains("///"))
+
+    // 2. Symbol lookup with --docs appends the first doc line for fns and methods.
+    var s_argv = StrVec.new()
+    s_argv.push(grace_bin)
+    s_argv.push("api")
+    s_argv.push("std.fs.read_text")
+    s_argv.push("--docs")
+    assert(sys.exec_capture(s_argv) == 0)
+    let s_out = sys.last_stdout()
+    assert(s_out.contains("pub fn read_text(path: str) -> str with fs.Read  — "))
+    assert(s_out.contains("### DirCap"))
+
+    // 3. Type symbol shows the struct and its methods.
+    var t_argv = StrVec.new()
+    t_argv.push(grace_bin)
+    t_argv.push("api")
+    t_argv.push("std.http.HttpServer")
+    assert(sys.exec_capture(t_argv) == 0)
+    let t_out = sys.last_stdout()
+    assert(t_out.contains("pub struct HttpServer"))
+    assert(t_out.contains("### HttpServer"))
+    assert(t_out.contains("pub fn new() -> HttpServer"))
+
+    // 4. Local file: private items are hidden and struct bodies collapse to one line.
+    var f_argv = StrVec.new()
+    f_argv.push(grace_bin)
+    f_argv.push("api")
+    f_argv.push(sample)
+    f_argv.push("-d")
+    assert(sys.exec_capture(f_argv) == 0)
+    let f_out = sys.last_stdout()
+    assert(f_out.contains("store — Storage helpers."))
+    assert(f_out.contains("pub struct Config { pub path: str }  — Holds a path."))
+    assert(f_out.contains("pub fn load(cfg: Config) -> str with fs.Read  — Reads a config path."))
+    assert(f_out.contains("### Config"))
+    assert(f_out.contains("pub fn new(path: str) -> Config  — Creates a config."))
+    assert(!f_out.contains("private_helper"))
+    assert(!f_out.contains("Field docs must not leak"))
+
+    // 5. No-argument list covers public modules and omits runtime-only modules.
+    var l_argv = StrVec.new()
+    l_argv.push(grace_bin)
+    l_argv.push("api")
+    assert(sys.exec_capture(l_argv) == 0)
+    let l_out = sys.last_stdout()
+    assert(l_out.contains("standard library modules"))
+    assert(l_out.contains("std.fs ("))
+    assert(!l_out.contains("std.rt_"))
+    assert(!l_out.contains("_pure"))
+
+    // 6. Unknown modules, unknown items and unknown flags fail closed.
+    var e1 = StrVec.new()
+    e1.push(grace_bin)
+    e1.push("api")
+    e1.push("std.nope")
+    assert(sys.exec_capture(e1) == 1)
+    assert(sys.last_stderr().contains("error: unknown module `std.nope`"))
+    var e2 = StrVec.new()
+    e2.push(grace_bin)
+    e2.push("api")
+    e2.push("std.fs.nope")
+    assert(sys.exec_capture(e2) == 1)
+    assert(sys.last_stderr().contains("error: no public item `nope` in std/fs.grace"))
+    var e3 = StrVec.new()
+    e3.push(grace_bin)
+    e3.push("api")
+    e3.push("--bogus")
+    assert(sys.exec_capture(e3) == 1)
+    assert(sys.last_stderr().contains("error: unexpected api argument `--bogus`"))
+
+    // 7. Help succeeds and documents both flags.
+    var h_argv = StrVec.new()
+    h_argv.push(grace_bin)
+    h_argv.push("api")
+    h_argv.push("--help")
+    assert(sys.exec_capture(h_argv) == 0)
+    let h_out = sys.last_stdout()
+    assert(h_out.contains("usage: grace api "))
+    assert(h_out.contains("--docs"))
+
+    // 8. Top-level grace --help documents multi-target api syntax.
+    var gh_argv = StrVec.new()
+    gh_argv.push(grace_bin)
+    gh_argv.push("--help")
+    assert(sys.exec_capture(gh_argv) == 0)
+    assert(sys.last_stdout().contains("api [module|module.symbol|file.grace ...] [--docs]"))
+}
+
+fn api_line_has_unquoted_comment(line: str) -> bool {
+    let buf = Bytes.from_str(line)
+    let n = buf.len()
+    var i: i64 = 0
+    while i < n {
+        let b = buf[i]
+        if b == 34 {
+            i += 1
+            while i < n {
+                let c = buf[i]
+                i += 1
+                if c == 92 && i < n { i += 1 }
+                else if c == 34 { break }
+            }
+            continue
+        }
+        if b == 39 {
+            i += 1
+            while i < n {
+                let c = buf[i]
+                i += 1
+                if c == 92 && i < n { i += 1 }
+                else if c == 39 { break }
+            }
+            continue
+        }
+        if b == 47 && i + 1 < n && (buf[i + 1] == 47 || buf[i + 1] == 42) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+test "grace api strips inline comments, preserves literals, validates paths/syntax/dots, and works from temp dir" {
+    let base = fs.path_join(sys.temp_dir(), "grace_api_edge_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    assert(fs.mkdir_all(base))
+    let grace_bin = fs.abs_path(sys.env("GRACE_TEST_BIN") ?? "./build/grace")
+
+    // 1. Inline // comments, nested /* */ comments, preserved string/char literals, and empty-summary doc (`/// ---`).
+    let edge_f = fs.path_join(base, "edge.grace")
+    assert(fs.write_text(edge_f,
+        "//! Edge cases.\n\n" +
+        "/// ---\n" +
+        "pub fn separator_doc() -> i64 { 0 }\n\n" +
+        "/// Multi-line struct with comments.\n" +
+        "pub struct Record {\n" +
+        "    pub id: i64, // trailing line comment\n" +
+        "    pub tag: str, /* inline /* nested */ block comment */\n" +
+        "}\n\n" +
+        "/// URL constant.\n" +
+        "pub const ENDPOINT: str = \"https://example.com/a  b, }\" // strip trailing comment\n\n" +
+        "/// Escaped quotes.\n" +
+        "pub const ESCAPED: str = \"keep \\\" // inside\" // strip me\n\n" +
+        "/// Char literal.\n" +
+        "pub const SLASH_CH: i64 = '/' // strip char comment\n"
+    ))
+    var a1 = StrVec.new()
+    a1.push(grace_bin); a1.push("api"); a1.push(edge_f); a1.push("--docs")
+    assert(sys.exec_capture(a1) == 0)
+    let o1 = sys.last_stdout()
+    assert(o1.contains("pub struct Record { pub id: i64, pub tag: str }  — Multi-line struct with comments."))
+    assert(o1.contains("pub const ENDPOINT: str = \"https://example.com/a  b, }\"  — URL constant."))
+    assert(o1.contains("pub const ESCAPED: str = \"keep \\\" // inside\"  — Escaped quotes."))
+    assert(o1.contains("pub const SLASH_CH: i64 = '/'  — Char literal."))
+    assert(!o1.contains("trailing line comment"))
+    assert(!o1.contains("nested"))
+    assert(!o1.contains("strip trailing comment"))
+    assert(!o1.contains("strip me"))
+    assert(!o1.contains("strip char comment"))
+    assert(o1.contains("pub fn separator_doc() -> i64\n"))
+    assert(!o1.contains("pub fn separator_doc() -> i64  —"))
+
+    // 2. Nonexistent .grace or slash paths fail strictly with `file not found` (no stdlib fallback).
+    let missing = fs.path_join(base, "does_not_exist.grace")
+    var p1 = StrVec.new()
+    p1.push(grace_bin); p1.push("api"); p1.push(missing)
+    assert(sys.exec_capture(p1) == 1)
+    assert(sys.last_stderr().contains("error: file not found: " + missing))
+    assert(!sys.last_stderr().contains("unknown module"))
+
+    var p2 = StrVec.new()
+    p2.push(grace_bin); p2.push("api"); p2.push("no_such_dir/fs")
+    assert(sys.exec_capture(p2) == 1)
+    assert(sys.last_stderr().contains("error: file not found: no_such_dir/fs"))
+
+    var p3 = StrVec.new()
+    p3.push(grace_bin); p3.push("api"); p3.push("no_such_dir\\fs")
+    assert(sys.exec_capture(p3) == 1)
+    assert(sys.last_stderr().contains("error: file not found: no_such_dir\\fs"))
+
+    // 3. Empty and private-only .grace files report `error: no public items in <path>`.
+    let empty_f = fs.path_join(base, "empty.grace")
+    assert(fs.write_text(empty_f, ""))
+    var em1 = StrVec.new()
+    em1.push(grace_bin); em1.push("api"); em1.push(empty_f)
+    assert(sys.exec_capture(em1) == 1)
+    assert(sys.last_stderr().contains("error: no public items in " + empty_f))
+    assert(!sys.last_stderr().contains("no public item ``"))
+
+    let priv_f = fs.path_join(base, "private_only.grace")
+    assert(fs.write_text(priv_f, "fn secret() -> i64 { 42 }\n"))
+    var em2 = StrVec.new()
+    em2.push(grace_bin); em2.push("api"); em2.push(priv_f)
+    assert(sys.exec_capture(em2) == 1)
+    assert(sys.last_stderr().contains("error: no public items in " + priv_f))
+    assert(!sys.last_stderr().contains("no public item ``"))
+
+    // 4. Trailing, leading, and empty dot segments fail with exit 1 instead of dumping whole modules.
+    var bad_dots = StrVec.new()
+    bad_dots.push("std.fs.")
+    bad_dots.push("fs.")
+    bad_dots.push(".fs")
+    bad_dots.push("std..fs")
+    bad_dots.push("std.fs..read_text")
+    bad_dots.push("std.fs.DirCap.")
+    var di: i64 = 0
+    while di < bad_dots.len() {
+        var da = StrVec.new()
+        da.push(grace_bin); da.push("api"); da.push(bad_dots.get(di))
+        assert(sys.exec_capture(da) == 1)
+        assert(str.len(sys.last_stdout()) == 0)
+        assert(sys.last_stderr().contains("error: unknown module"))
+        di += 1
+    }
+
+    // 5. Malformed .grace file fails with rendered parse diagnostics and exit 1.
+    let broken_f = fs.path_join(base, "broken.grace")
+    assert(fs.write_text(broken_f, "pub fn ok() -> i64 { 1 }\npub fn broken( {\n"))
+    var br = StrVec.new()
+    br.push(grace_bin); br.push("api"); br.push(broken_f)
+    assert(sys.exec_capture(br) == 1)
+    assert(str.len(sys.last_stdout()) == 0)
+    assert(sys.last_stderr().contains("error["))
+
+    // 6. Mixed failing/succeeding targets have no leading or trailing blank lines.
+    var mx1 = StrVec.new()
+    mx1.push(grace_bin); mx1.push("api"); mx1.push("std.fs.nope"); mx1.push("std.io.println")
+    assert(sys.exec_capture(mx1) == 1)
+    let mo1 = sys.last_stdout()
+    assert(str.starts_with(mo1, "std.io"))
+    assert(!str.starts_with(mo1, "\n"))
+
+    var mx2 = StrVec.new()
+    mx2.push(grace_bin); mx2.push("api"); mx2.push("std.io.println"); mx2.push("std.fs.nope")
+    assert(sys.exec_capture(mx2) == 1)
+    let mo2 = sys.last_stdout()
+    assert(str.starts_with(mo2, "std.io"))
+    assert(!str.ends_with(mo2, "\n\n"))
+
+    var mx3 = StrVec.new()
+    mx3.push(grace_bin); mx3.push("api"); mx3.push("std.io.println"); mx3.push("std.fs.nope"); mx3.push("std.str.len")
+    assert(sys.exec_capture(mx3) == 1)
+    let mo3 = sys.last_stdout()
+    assert(str.starts_with(mo3, "std.io"))
+    assert(mo3.contains("\n\nstd.str"))
+    assert(!str.ends_with(mo3, "\n\n"))
+
+    // 7. Standalone execution from temp dir (`/tmp`): std.tls.OcspResult, std.cli.Cli, and every public module.
+    let orig_cwd = sys.cwd()
+    defer { let _ = sys.chdir(orig_cwd) }
+    assert(sys.chdir(sys.temp_dir()))
+
+    var ocsp = StrVec.new()
+    ocsp.push(grace_bin); ocsp.push("api"); ocsp.push("std.tls.OcspResult")
+    assert(sys.exec_capture(ocsp) == 0)
+    let ocsp_out = sys.last_stdout()
+    assert(ocsp_out.contains("pub struct OcspResult { pub valid: bool, pub status: i64, pub err: str, pub this_update: i64, pub next_update: i64, pub produced_at: i64 }"))
+    assert(!ocsp_out.contains("//"))
+
+    var cli_q = StrVec.new()
+    cli_q.push(grace_bin); cli_q.push("api"); cli_q.push("std.cli.Cli")
+    assert(sys.exec_capture(cli_q) == 0)
+    let cli_out = sys.last_stdout()
+    assert(cli_out.contains("pub struct Cli {"))
+    assert(!cli_out.contains("//"))
+
+    var list_cmd = StrVec.new()
+    list_cmd.push(grace_bin); list_cmd.push("api")
+    assert(sys.exec_capture(list_cmd) == 0)
+    let list_lines = str.split(sys.last_stdout(), "\n")
+    var all_cmd = StrVec.new()
+    all_cmd.push(grace_bin); all_cmd.push("api")
+    var mod_count: i64 = 0
+    var li: i64 = 0
+    while li < list_lines.len() {
+        let ln = list_lines.get(li)
+        if str.starts_with(ln, "std.") {
+            let sp = str.split(ln, " ")
+            if sp.len() > 0 {
+                all_cmd.push(sp.get(0))
+                mod_count += 1
+            }
+        }
+        li += 1
+    }
+    assert(mod_count >= 50)
+    assert(sys.exec_capture(all_cmd) == 0)
+    assert(str.len(sys.last_stderr()) == 0)
+    let all_out = sys.last_stdout()
+    let sig_lines = str.split(all_out, "\n")
+    var si: i64 = 0
+    while si < sig_lines.len() {
+        let sl = sig_lines.get(si)
+        if str.starts_with(sl, "pub ") || str.starts_with(sl, "must ") || str.starts_with(sl, "@") {
+            assert(!api_line_has_unquoted_comment(sl))
+        }
+        si += 1
+    }
+}
+
 test "module-owned stdlib types support selective, aliased, and module-qualified access" {
     // Module-qualified static constructors & type annotations
     var d: collections.Dict = collections.Dict.new()

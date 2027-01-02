@@ -103,7 +103,33 @@ The entire [Grace Standard Library API Reference](../std/index.html) (58 modules
 | `grace lint [--fix] file.grace` | Static semantic checks, style lints & autofixes |
 | `grace audit [--strict-ffi] file.grace` | Inventories every `effect`, capability-requiring function, and `extern` FFI block (`--strict-ffi` rejects unannotated `extern` blocks) |
 | `grace check file.grace` | Fast parse + type/borrow/effect/DBM verification with exact source spans |
+| `grace api [module\|module.symbol\|file.grace ...]` | Compact public signatures (effects, `throws`, `requires`) for stdlib, a symbol or a file; `--docs` adds first doc lines; no arguments lists stdlib modules |
 | `grace repl` | Interactive native-compiled Grace REPL |
 | `grace lsp` | JSON-RPC 2.0 Language Server (v0.4.0): package-policy-aware diagnostics, incremental `textDocumentSync: 2`, full-document formatting, document symbols, go-to-definition, hover, prefix completion, single-document rename (skipping comments/strings), `textDocument/references` (honoring `includeDeclaration` and skipping comments/strings) and `workspace/symbol` over open documents |
 
 Pass `--message-format=json` (or `--message-format json`) to `grace check`, `grace lint`, or `grace test` to print `grace-diagnostic-v1` JSON Lines on stderr while keeping stdout (`ok:` and test output) unchanged. See [the build guide](./guide-build.md).
+
+## Signature Quick Reference (`grace api`)
+
+`grace api` prints public signatures in a compact one-line-per-item form straight from the embedded standard library sources, or from a `.grace` file. It writes no files and needs no repository checkout:
+
+```bash
+# List public standard library modules
+grace api
+
+# All public signatures of one module (doc comments stripped, bodies collapsed)
+grace api std.fs
+
+# One symbol: a function, a type with its methods, or module.Type.method
+grace api std.fs.read_text
+grace api std.http.HttpServer
+grace api std.fs.DirCap.close
+
+# Append the first doc line to each signature
+grace api std.fs.read_text --docs
+
+# Inspect a project file (private items are hidden)
+grace api src/store.grace --docs
+```
+
+Output is grouped into `## effects`, `## traits`, `## structs`, `## enums`, `## types`, `## constants`, `## functions`, and `## methods` (grouped by receiver type under `### Type`). Signatures keep their `with` effect row, `throws` clause and `requires` preconditions, so capability, failure and contract requirements stay visible without opening the source. Module arguments accept `std.fs` or `fs`; symbol queries accept `module.symbol` or `module.Type.method`, and a bare method name matches every receiver in that module. Unknown modules, unknown items and unknown flags exit with status 1 and an `error:` line on stderr. Use `grace doc` for full doc comments, HTML browsing, or structured `docs.json` output.
