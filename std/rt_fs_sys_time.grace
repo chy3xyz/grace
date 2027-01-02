@@ -3589,26 +3589,27 @@ fn linux_get_rlimit(resource: i64, rl: i64) -> i64 {
     1
 }
 
-// Returns `1` if `value` (positive i64) does not exceed the current hard limit
-// of `resource`, `0` otherwise. `RLIM_INFINITY` is `~0u64`, which reads back as
-// `-1` in i64, so any finite `value` may lower it.
+// Returns `1` if positive `value` does not exceed the current hard limit of
+// `resource`, `0` otherwise. Linux `RLIM_INFINITY` is `~0u64`, which reads
+// back as `-1` in i64; any hard limit with the sign bit set exceeds every
+// positive i64 value and may therefore be lowered.
 fn linux_rlimit_allows(resource: i64, value: i64) -> i64 {
     let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
     if linux_get_rlimit(resource, rl) == 0 { return 0 }
     let hard = __mem.load_i64(rl, 8)
-    if hard == -1 { return 1 }
+    if hard < 0 { return 1 }
     if value > hard { return 0 }
     1
 }
 
 // Lowers both soft and hard limits of `resource` to `value` (positive i64).
-// `RLIM_INFINITY` is `~0u64`, which reads back as `-1` in i64, so any positive
-// `value` passes the `value > hard` check. Returns `1` on success, `0` on error.
+// Re-checks the hard limit before `setrlimit` so `RLIM_INFINITY` and finite
+// caps follow the same rule as the pre-check. Returns `1` on success, `0` on
+// error.
 fn linux_lower_rlimit(resource: i64, value: i64) -> i64 {
+    if linux_rlimit_allows(resource, value) == 0 { return 0 }
     let rl = __mem.stack_alloc(RLIMIT_STRUCT_SIZE)
     if linux_get_rlimit(resource, rl) == 0 { return 0 }
-    let hard = __mem.load_i64(rl, 8)
-    if value > hard { return 0 }
     __mem.store_i64(rl, 0, value)
     __mem.store_i64(rl, 8, value)
     if __sys.call2(SYS_SETRLIMIT, resource, rl) != 0 { return 0 }

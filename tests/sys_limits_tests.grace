@@ -98,8 +98,13 @@ test "memory quota succeeds on Linux RLIMIT_AS and fails closed on macOS RLIMIT_
         assert !sys.set_resource_limits(ResourceLimits {
             max_rss_bytes: mem * 2, max_cpu_seconds: 0, max_open_files: 0
         }), "raising RLIMIT_AS above lowered hard limit fails closed"
-        assert sys.set_resource_limits(ResourceLimits {
+        // The previous test already lowered CPU/fd hard caps to 1800/256 in
+        // this process; raising them back must fail closed.
+        assert !sys.set_resource_limits(ResourceLimits {
             max_rss_bytes: mem, max_cpu_seconds: 3600, max_open_files: 512
+        }), "raising CPU and fd above lowered hard limits fails closed"
+        assert sys.set_resource_limits(ResourceLimits {
+            max_rss_bytes: mem, max_cpu_seconds: 1800, max_open_files: 256
         }), "combined Linux quotas installed"
     } else if sys.os() == "macos" || sys.os() == "ios" {
         // Modern macOS refuses to lower RLIMIT_DATA from RLIM_INFINITY (EINVAL).
