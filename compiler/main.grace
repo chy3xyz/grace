@@ -3,7 +3,7 @@
 // Direct ELF, Mach-O, PE and WebAssembly code generation.
 // Commands:
 //   new, check, test, run, build (--dev|--release|--target wasm32|--emit-mir|--test-runner),
-//   web build, web dev, fmt, lint, audit, repl, lsp, --version, --help.
+//   web build, web dev, fmt, lint, audit, doc, api, repl, lsp, --version, --help.
 
 use std.str
 use std.io
@@ -78,6 +78,8 @@ fn print_help() {
     println("  web dev <dir> [--port N] Build & serve Grace website locally (static or live SSR+RPC)")
     println("  doc [path] [flags]       Generate API docs from `//!` & `///` comments (HTML/MD/JSON)")
     doc_print_options()
+    println("  api [module|module.symbol|file.grace] [--docs]")
+    println("                           Print compact public signatures for stdlib, a symbol, or a file")
     println("  fmt [--check] <file>     Format Grace source code")
     println("  lint <file>              Run static lints & semantic checks")
     println("  audit <file> [--strict-ffi] [--strict-prod]")
@@ -1475,6 +1477,7 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
     if str.eq(cmd, "build") { return cmd_build(argc) }
     if str.eq(cmd, "web") { return cmd_web(argc) }
     if str.eq(cmd, "doc") { return cmd_doc(argc) }
+    if str.eq(cmd, "api") { return cmd_api(argc) }
     if str.eq(cmd, "fmt") {
         var check_only = false
         var fpath: str = ""

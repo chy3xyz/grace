@@ -1222,3 +1222,323 @@ pub fn cmd_doc(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
     }
     0
 }
+
+// ---------------------------------------------------------------------------
+// Signature Quick Reference (`grace api`)
+// ---------------------------------------------------------------------------
+
+fn api_strip_std(name: str) -> str {
+    if str.starts_with(name, "std.") { return str.slice(name, 4, str.len(name)) }
+    str.slice(name, 0, str.len(name))
+}
+
+fn api_collapse_ws(s: str) -> str {
+    let lines = str.split(s, "\n")
+    var sb = StringBuilder.with_capacity(s.len() + 1)
+    var pending = false
+    var started = false
+    var li: i64 = 0
+    while li < lines.len() {
+        let t = str.trim(lines.get(li))
+        if str.len(t) > 0 && !str.starts_with(t, "//") {
+            if started { pending = true }
+            var i: i64 = 0
+            while i < t.len() {
+                let b = str.byte_at(t, i)
+                if b == 32 || b == 9 || b == 13 {
+                    if started { pending = true }
+                } else {
+                    if pending {
+                        sb.push_byte(32)
+                        pending = false
+                    }
+                    sb.push_byte(b)
+                    started = true
+                }
+                i += 1
+            }
+        }
+        li += 1
+    }
+    sb.finish()
+}
+
+fn api_kind_group(kind: str) -> str {
+    if str.eq(kind, "effect") { return "effects" }
+    if str.eq(kind, "trait") { return "traits" }
+    if str.eq(kind, "struct") { return "structs" }
+    if str.eq(kind, "enum") { return "enums" }
+    if str.eq(kind, "type") { return "types" }
+    if str.eq(kind, "const") || str.eq(kind, "static") { return "constants" }
+    if str.eq(kind, "fn") { return "functions" }
+    if str.eq(kind, "method") { return "methods" }
+    "items"
+}
+
+fn api_item_matches(name: str, kind: str, sym: str) -> bool {
+    if str.len(sym) == 0 { return true }
+    if str.eq(name, sym) { return true }
+    if str.starts_with(name, str.concat(sym, ".")) { return true }
+    if str.eq(kind, "method") && !sym.contains(".") {
+        let parts = str.split(name, ".")
+        if parts.len() > 1 && str.eq(parts.get(parts.len() - 1), sym) { return true }
+    }
+    false
+}
+
+fn api_extract(
+    src: str, rel: str,
+    mut kinds: StrVec, mut names: StrVec, mut sigs: StrVec, mut docs: StrVec
+) -> str {
+    var effs = StrVec.with_capacity(32)
+    var flags = Vec.with_capacity(32)
+    var lines = Vec.with_capacity(32)
+    doc_extract_items(rel, src, false, mut kinds, mut names, mut sigs, mut docs, mut effs, mut flags, mut lines)
+}
+
+fn api_print_item(sig: str, doc: str, show_docs: bool) {
+    let line = str.replace_all(api_collapse_ws(sig), ", }", " }")
+    if show_docs && str.len(doc) > 0 {
+        println(str.concat(line, str.concat("  — ", doc_first_summary(doc))))
+    } else {
+        println(line)
+    }
+}
+
+fn api_print_group(
+    kinds: StrVec, names: StrVec, sigs: StrVec, docs: StrVec,
+    label: str, sym: str, show_docs: bool
+) -> i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < kinds.len() {
+        if str.eq(api_kind_group(kinds.get(i)), label) && api_item_matches(names.get(i), kinds.get(i), sym) { count += 1 }
+        i += 1
+    }
+    if count == 0 { return 0 }
+    println("")
+    println(str.concat("## ", label))
+    i = 0
+    while i < kinds.len() {
+        if str.eq(api_kind_group(kinds.get(i)), label) && api_item_matches(names.get(i), kinds.get(i), sym) {
+            api_print_item(sigs.get(i), docs.get(i), show_docs)
+        }
+        i += 1
+    }
+    count
+}
+
+fn api_print_methods(
+    kinds: StrVec, names: StrVec, sigs: StrVec, docs: StrVec,
+    sym: str, show_docs: bool
+) -> i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < kinds.len() {
+        if str.eq(kinds.get(i), "method") && api_item_matches(names.get(i), "method", sym) { count += 1 }
+        i += 1
+    }
+    if count == 0 { return 0 }
+    println("")
+    println("## methods")
+    var seen = StrVec.with_capacity(8)
+    i = 0
+    while i < kinds.len() {
+        if str.eq(kinds.get(i), "method") && api_item_matches(names.get(i), "method", sym) {
+            let parts = str.split(names.get(i), ".")
+            let ty = parts.get(0)
+            var is_seen = false
+            var s: i64 = 0
+            while s < seen.len() {
+                if str.eq(seen.get(s), ty) { is_seen = true; break }
+                s += 1
+            }
+            if !is_seen {
+                seen.push(ty)
+                println(str.concat("### ", ty))
+                let pfx = str.concat(ty, ".")
+                var j: i64 = 0
+                while j < kinds.len() {
+                    if str.eq(kinds.get(j), "method") && api_item_matches(names.get(j), "method", sym) && str.starts_with(names.get(j), pfx) {
+                        api_print_item(sigs.get(j), docs.get(j), show_docs)
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+fn api_print_items(
+    kinds: StrVec, names: StrVec, sigs: StrVec, docs: StrVec,
+    sym: str, show_docs: bool
+) -> i64 {
+    var printed: i64 = api_print_group(kinds, names, sigs, docs, "effects", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "traits", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "structs", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "enums", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "types", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "constants", sym, show_docs)
+    printed += api_print_group(kinds, names, sigs, docs, "functions", sym, show_docs)
+    printed += api_print_methods(kinds, names, sigs, docs, sym, show_docs)
+    printed
+}
+
+fn api_print_module(src: str, path_label: str, display: str, sym: str, show_docs: bool) -> i64 {
+    var kinds = StrVec.with_capacity(32)
+    var names = StrVec.with_capacity(32)
+    var sigs = StrVec.with_capacity(32)
+    var docs = StrVec.with_capacity(32)
+    let mdoc = api_extract(src, path_label, mut kinds, mut names, mut sigs, mut docs)
+    let summary = doc_first_summary(mdoc)
+    var matched: i64 = 0
+    var i: i64 = 0
+    while i < names.len() {
+        if api_item_matches(names.get(i), kinds.get(i), sym) { matched += 1 }
+        i += 1
+    }
+    if matched == 0 {
+        io.eprintln(str.concat("error: no public item `", str.concat(sym, str.concat("` in ", path_label))))
+        return 1
+    }
+    var head = StringBuilder.with_capacity(128)
+    head.push_str(display)
+    if str.len(summary) > 0 {
+        head.push_str(" — ")
+        head.push_str(summary)
+    }
+    println(head.finish())
+    var meta = StringBuilder.with_capacity(96)
+    meta.push_str(path_label)
+    meta.push_str(" · ")
+    meta.push_i64(names.len())
+    meta.push_str(" public items")
+    if matched != names.len() {
+        meta.push_str(" · ")
+        meta.push_i64(matched)
+        meta.push_str(" matching")
+    }
+    println(meta.finish())
+    let printed = api_print_items(kinds, names, sigs, docs, sym, show_docs)
+    if printed == 0 { return 1 }
+    0
+}
+
+fn api_list_modules() -> i64 {
+    let all = embedded_std_names()
+    var mods = StrVec.with_capacity(all.len())
+    var i: i64 = 0
+    while i < all.len() {
+        let n = all.get(i)
+        if !str.starts_with(n, "rt_") && !str.ends_with(n, "_pure") { mods.push(n) }
+        i += 1
+    }
+    sort.sort_str_asc(mut mods)
+    println(str.concat(str.from_i64(mods.len()), " standard library modules (run `grace api <module>` for signatures):"))
+    println("")
+    i = 0
+    while i < mods.len() {
+        let n = mods.get(i)
+        let rel = str.concat("std/", str.concat(n, ".grace"))
+        var kinds = StrVec.with_capacity(16)
+        var names = StrVec.with_capacity(16)
+        var sigs = StrVec.with_capacity(16)
+        var docs = StrVec.with_capacity(16)
+        let mdoc = api_extract(embedded_std_source(n), rel, mut kinds, mut names, mut sigs, mut docs)
+        let summary = doc_first_summary(mdoc)
+        var line = str.concat("std.", str.concat(n, str.concat(" (", str.concat(str.from_i64(names.len()), " items)"))))
+        if str.len(summary) > 0 {
+            line = str.concat(line, str.concat(" — ", summary))
+        }
+        println(line)
+        i += 1
+    }
+    0
+}
+
+pub fn cmd_api(argc: i64) -> i64 with fs.Read {
+    var show_docs = false
+    var targets = StrVec.with_capacity(4)
+    var i: i64 = 2
+    while i < argc {
+        let a = sys.arg(i)
+        if str.eq(a, "--help") || str.eq(a, "-h") {
+            println("usage: grace api [module | module.symbol | file.grace]... [flags]")
+            println("")
+            println("Print compact public signatures for a standard library module, one symbol, or a Grace file.")
+            println("With no arguments, list the public standard library modules.")
+            println("")
+            println("    --docs, -d               Append the first doc line to each signature")
+            println("    --help, -h               Print this help")
+            return 0
+        } else if str.eq(a, "--docs") || str.eq(a, "-d") {
+            show_docs = true
+        } else if str.starts_with(a, "-") {
+            io.eprintln(str.concat("error: unexpected api argument `", str.concat(a, "` (run `grace api --help`)")))
+            return 1
+        } else {
+            targets.push(a)
+        }
+        i += 1
+    }
+    if targets.len() == 0 { return api_list_modules() }
+    var rc: i64 = 0
+    var t: i64 = 0
+    while t < targets.len() {
+        let arg = targets.get(t)
+        if str.ends_with(arg, ".grace") && fs.is_file(arg) {
+            if t > 0 { println("") }
+            let disp = fs.path_stem(arg)
+            if api_print_module(fs.read_text(arg), arg, disp, "", show_docs) != 0 { rc = 1 }
+            t += 1
+            continue
+        }
+        let direct = api_strip_std(arg)
+        var mname = ""
+        var sym = ""
+        if embedded_has_std(direct) {
+            mname = direct
+        } else {
+            let parts = str.split(arg, ".")
+            var p = parts.len() - 1
+            while p >= 1 {
+                var pre = StringBuilder.with_capacity(32)
+                var k: i64 = 0
+                while k < p {
+                    if k > 0 { pre.push_byte(46) }
+                    pre.push_str(parts.get(k))
+                    k += 1
+                }
+                let cand = api_strip_std(pre.finish())
+                if embedded_has_std(cand) {
+                    mname = cand
+                    var suf = StringBuilder.with_capacity(32)
+                    var q: i64 = p
+                    while q < parts.len() {
+                        if q > p { suf.push_byte(46) }
+                        suf.push_str(parts.get(q))
+                        q += 1
+                    }
+                    sym = suf.finish()
+                    break
+                }
+                p -= 1
+            }
+        }
+        if str.len(mname) == 0 {
+            io.eprintln(str.concat("error: unknown module `", str.concat(arg, "` (run `grace api` to list standard library modules)")))
+            rc = 1
+            t += 1
+            continue
+        }
+        if t > 0 { println("") }
+        let src = embedded_std_source(mname)
+        let rel = str.concat("std/", str.concat(mname, ".grace"))
+        let disp = str.concat("std.", mname)
+        if api_print_module(src, rel, disp, sym, show_docs) != 0 { rc = 1 }
+        t += 1
+    }
+    rc
+}

@@ -1048,6 +1048,122 @@ test "grace doc extracts //! and /// docs into HTML, Markdown, and JSON with eff
     assert(json.validate(fs.read_text(fs.path_join(json_out, "docs.json"))))
 }
 
+test "grace api prints compact signatures, filters symbols, and reports errors" {
+    let base = fs.path_join(sys.temp_dir(), "grace_api_test_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    assert(fs.mkdir_all(base))
+    let sample = fs.path_join(base, "store.grace")
+    assert(fs.write_text(sample,
+        "//! Storage helpers.\n\n" +
+        "/// Holds a path.\n" +
+        "pub struct Config {\n" +
+        "    /// Field docs must not leak into compact signatures.\n" +
+        "    pub path: str,\n" +
+        "}\n\n" +
+        "impl Config {\n" +
+        "    /// Creates a config.\n" +
+        "    pub fn new(path: str) -> Config { Config { path: path } }\n" +
+        "}\n\n" +
+        "fn private_helper() -> i64 { 1 }\n\n" +
+        "/// Reads a config path.\n" +
+        "pub fn load(cfg: Config) -> str with fs.Read {\n" +
+        "    cfg.path\n" +
+        "}\n"
+    ))
+    let grace_bin = sys.env("GRACE_TEST_BIN") ?? "./build/grace"
+
+    // 1. Standard library module: signatures collapse to one line without doc comments.
+    var m_argv = StrVec.new()
+    m_argv.push(grace_bin)
+    m_argv.push("api")
+    m_argv.push("std.fs")
+    assert(sys.exec_capture(m_argv) == 0)
+    let m_out = sys.last_stdout()
+    assert(m_out.contains("std.fs — "))
+    assert(m_out.contains("std/fs.grace · "))
+    assert(m_out.contains("pub fn read_text(path: str) -> str with fs.Read"))
+    assert(!m_out.contains("///"))
+
+    // 2. Symbol lookup with --docs appends the first doc line for fns and methods.
+    var s_argv = StrVec.new()
+    s_argv.push(grace_bin)
+    s_argv.push("api")
+    s_argv.push("std.fs.read_text")
+    s_argv.push("--docs")
+    assert(sys.exec_capture(s_argv) == 0)
+    let s_out = sys.last_stdout()
+    assert(s_out.contains("pub fn read_text(path: str) -> str with fs.Read  — "))
+    assert(s_out.contains("### DirCap"))
+
+    // 3. Type symbol shows the struct and its methods.
+    var t_argv = StrVec.new()
+    t_argv.push(grace_bin)
+    t_argv.push("api")
+    t_argv.push("std.http.HttpServer")
+    assert(sys.exec_capture(t_argv) == 0)
+    let t_out = sys.last_stdout()
+    assert(t_out.contains("pub struct HttpServer"))
+    assert(t_out.contains("### HttpServer"))
+    assert(t_out.contains("pub fn new() -> HttpServer"))
+
+    // 4. Local file: private items are hidden and struct bodies collapse to one line.
+    var f_argv = StrVec.new()
+    f_argv.push(grace_bin)
+    f_argv.push("api")
+    f_argv.push(sample)
+    f_argv.push("-d")
+    assert(sys.exec_capture(f_argv) == 0)
+    let f_out = sys.last_stdout()
+    assert(f_out.contains("store — Storage helpers."))
+    assert(f_out.contains("pub struct Config { pub path: str }  — Holds a path."))
+    assert(f_out.contains("pub fn load(cfg: Config) -> str with fs.Read  — Reads a config path."))
+    assert(f_out.contains("### Config"))
+    assert(f_out.contains("pub fn new(path: str) -> Config  — Creates a config."))
+    assert(!f_out.contains("private_helper"))
+    assert(!f_out.contains("Field docs must not leak"))
+
+    // 5. No-argument list covers public modules and omits runtime-only modules.
+    var l_argv = StrVec.new()
+    l_argv.push(grace_bin)
+    l_argv.push("api")
+    assert(sys.exec_capture(l_argv) == 0)
+    let l_out = sys.last_stdout()
+    assert(l_out.contains("standard library modules"))
+    assert(l_out.contains("std.fs ("))
+    assert(!l_out.contains("std.rt_"))
+    assert(!l_out.contains("_pure"))
+
+    // 6. Unknown modules, unknown items and unknown flags fail closed.
+    var e1 = StrVec.new()
+    e1.push(grace_bin)
+    e1.push("api")
+    e1.push("std.nope")
+    assert(sys.exec_capture(e1) == 1)
+    assert(sys.last_stderr().contains("error: unknown module `std.nope`"))
+    var e2 = StrVec.new()
+    e2.push(grace_bin)
+    e2.push("api")
+    e2.push("std.fs.nope")
+    assert(sys.exec_capture(e2) == 1)
+    assert(sys.last_stderr().contains("error: no public item `nope` in std/fs.grace"))
+    var e3 = StrVec.new()
+    e3.push(grace_bin)
+    e3.push("api")
+    e3.push("--bogus")
+    assert(sys.exec_capture(e3) == 1)
+    assert(sys.last_stderr().contains("error: unexpected api argument `--bogus`"))
+
+    // 7. Help succeeds and documents both flags.
+    var h_argv = StrVec.new()
+    h_argv.push(grace_bin)
+    h_argv.push("api")
+    h_argv.push("--help")
+    assert(sys.exec_capture(h_argv) == 0)
+    let h_out = sys.last_stdout()
+    assert(h_out.contains("usage: grace api "))
+    assert(h_out.contains("--docs"))
+}
+
 test "module-owned stdlib types support selective, aliased, and module-qualified access" {
     // Module-qualified static constructors & type annotations
     var d: collections.Dict = collections.Dict.new()
