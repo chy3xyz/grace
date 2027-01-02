@@ -169,6 +169,9 @@ AttrArgList  ::= AttrArg { ',' AttrArg } [ ',' ]
 AttrArg      ::= IDENT ':' Expr
                | Expr
 
+(* v0.5.7 implemented deprecation attribute; reason <= 256 bytes, plain STR_LIT *)
+DeprecatedAttr ::= '@deprecated' [ '(' STR_LIT ')' ]
+
 Item         ::= { Attr } ( ImportDecl
                           | VisItem
                           | ImplDecl
@@ -588,7 +591,7 @@ ThrowExpr    ::= 'throw' Expr
 ResumeExpr   ::= 'resume' '(' [ Expr ] ')'                  (* linear one-shot resume inside ctl handler arm *)
 ```
 
-> **v0.5.7 Parser Status:** `compiler/parser.grace` parses the core grammar including one-shot `ctl fn` / `resume(val)` / `return x => expr`, `[T, effect e]` / `[origin a]` generic parameters, structural error unions (`throws E1 | E2`, `try expr`, exhaustive `catch { ... }`, `??`), storable callable qualifiers (`own fn`, `ref fn of(x)`, `once fn`), consuming `for take x in v`, two-tier FFI (`extern (sandbox: wasm)` and `extern (trusted: native)`), `@tag_literal`, `@budget`, `@overflow(wrap|trap)`, unified View DSL (`html { ... }` and `ui { ... }`), `include_str("path")` / `include_bytes("path")`, `sizeof(T)` / `alignof(T)`, `move ||` closures, `let pat = expr else { ... }`, `mut self.{f1, f2}` split-borrow projections, `pub`/`pub(read)`/private struct field visibility, `must struct` / `must enum`, checked `use [mut] f = expr [on_close { ... }]` scopes, and `use __mem` / `__cpu` / `__atomic` intrinsics. Post-v0.5 EBNF forms not yet active include `for ... else`, `[expr; N]` repeat arrays, `type T = U where expr`, and list comprehensions / map literals / `union` bodies / `bench` blocks.
+> **v0.5.7 Parser Status:** `compiler/parser.grace` parses the core grammar including one-shot `ctl fn` / `resume(val)` / `return x => expr`, `[T, effect e]` / `[origin a]` generic parameters, structural error unions (`throws E1 | E2`, `try expr`, exhaustive `catch { ... }`, `??`), storable callable qualifiers (`own fn`, `ref fn of(x)`, `once fn`), consuming `for take x in v`, two-tier FFI (`extern (sandbox: wasm)` and `extern (trusted: native)`), `@tag_literal`, `@budget`, `@deprecated` / `@deprecated("reason")` (checked by `compiler/checker.grace` as `warning[deprecated]` at use sites and `error[deprecated_attr]` on invalid placement/format; see [docs/api-stability.md](docs/api-stability.md) §3), `@overflow(wrap|trap)`, unified View DSL (`html { ... }` and `ui { ... }`), `include_str("path")` / `include_bytes("path")`, `sizeof(T)` / `alignof(T)`, `move ||` closures, `let pat = expr else { ... }`, `mut self.{f1, f2}` split-borrow projections, `pub`/`pub(read)`/private struct field visibility, `must struct` / `must enum`, checked `use [mut] f = expr [on_close { ... }]` scopes, and `use __mem` / `__cpu` / `__atomic` intrinsics. Post-v0.5 EBNF forms not yet active include `for ... else`, `[expr; N]` repeat arrays, `type T = U where expr`, and list comprehensions / map literals / `union` bodies / `bench` blocks.
 
 ### 3.10 Manifest Grammar (`package.grace` & `workspace.grace`)
 
