@@ -80,7 +80,7 @@ Run the smallest command that answers the current question. Diagnostics go to st
 | Debug/sanitize facts | `grace debug capabilities [--out <file>]` | Canonical JSON matrix of implemented debug/sanitize support and manifest posture; never assume DWARF or sanitizers exist |
 | Cross-package LSP | `grace lsp --semantic` | Opt-in AST/import-graph index for canonical `module.name` definition, references, rename and tier-aware workspace symbols |
 
-A diagnostic has the form `error[kind]: message`, a `--> file:line:col` location, a source excerpt with carets, and usually one `= help:` line. Fix the first error and re-run; later errors are often consequences of the first one.
+A diagnostic has the form `error[kind]: message`, a `--> file:line:col` location, a source excerpt with carets, and usually one `= help:` line. When an unresolved name is close to one in scope (a local, top-level declaration, `use` alias, glob-imported item, field, enum variant, `impl` method or builtin), the `= help:` line names it directly: `= help: did you mean \`read_text\`?`. Fix the first error and re-run; later errors are often consequences of the first one.
 
 Tests are ordinary functions with `assert`:
 
