@@ -9,6 +9,9 @@ use std.rt_common.*
 use std.rt_os.*
 use std.rt_calendar.*
 use std.rt_core
+// Explicit Win32 ABI helpers in addition to the `std.rt_os` platform alias so
+// this file also type-checks when linted on a non-Windows host.
+use std.rt_windows.{win_u32, win_wcslen, win_utf8_to_utf16, win_utf16_to_utf8, os_console_utf8}
 
 extern "C" {
     fn CreateFileW(path: i64, access: i64, sharing: i64, security: i64, creation: i64, flags: i64, template: i64) -> i64

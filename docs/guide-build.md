@@ -208,3 +208,23 @@ grace pkg verify
 sh tools/security_baseline.sh
 ```
 
+## Static audit of platform runtimes (`std/rt_*.grace`)
+
+The 43 trusted host-ABI modules under `std/rt_*.grace` declare raw `extern "C"` symbols and a small number of `with` effects. Instead of excluding the whole directory from static checks, `sh tools/ci_check.sh` applies a **layered, explicit baseline**:
+
+- `grace lint` runs on every `compiler/*.grace` and `std/*.grace` file, including all `std/rt_*.grace`; `grace audit --strict-ffi` still runs on every non-`rt_*` file.
+- `python3 tools/rt_ffi_audit.py` checks all 43 files against `tools/rt_ffi_baseline.json` (`grace-rt-ffi-baseline/v1`): per-file `extern` block headers (ABI / tier / library), every allowed `extern "C"` symbol with its declaration line, C-ABI exported function definitions, `extern struct` names, and every `with` effect term (`allowed_effect_terms`). Added, removed, or changed entries, unknown effects, and unbaselined `std/rt_*.grace` files fail closed with `file:line` diagnostics.
+- `python3 tools/rt_ffi_audit.py selftest` verifies the gate itself against tampered baselines, added/removed symbols, unknown effects, and extern header drift.
+
+```sh
+python3 tools/rt_ffi_audit.py            # verify current sources against baseline
+python3 tools/rt_ffi_audit.py selftest   # verify the gate's fail-closed behavior
+python3 tools/rt_ffi_audit.py update-baseline   # explicit maintainer-only regeneration
+```
+
+**Maintaining the baseline:** when a change intentionally adds, removes, or edits a C symbol or `with` effect in `std/rt_*.grace`, run `update-baseline`, review the JSON diff, and commit the baseline in the same change. CI never regenerates the baseline automatically.
+
+**Host-target exception:** `grace lint` resolves virtual modules for the current host platform. For `std/rt_ui_browser.grace` (the browser implementation of `std.rt_ui_ssr`), a native host therefore produces two known `type_mismatch` diagnostics for `NuiServer` / `NuiFetch`. `ci_check.sh` attests that exact diagnostic output (any change fails the gate) and additionally runs `grace check std/rt_ui_browser.grace --target web`, which checks the file under its real target.
+
+**Limitations:** this baseline is a reproducible regression gate over Grace's own runtime sources, **not** a third-party external audit and **not** a proof of memory safety for `extern "C"` calls. It checks syntactic declarations and effect terms only; it does not sandbox native FFI, verify C libraries, or analyze dynamic symbol resolution. The checks run in CI or on explicit invocation and add zero default build/runtime cost. See [SECURITY.md](../SECURITY.md) for the security policy context.
+

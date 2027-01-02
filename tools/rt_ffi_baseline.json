@@ -1,0 +1,745 @@
+{
+  "allowed_effect_terms": [
+    "Arena.new()",
+    "fs.Read",
+    "fs.Write"
+  ],
+  "files": {
+    "std/rt_alloc.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_android_arm64.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 96,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "freeaddrinfo": 98,
+        "getaddrinfo": 97
+      },
+      "extern_structs": {}
+    },
+    "std/rt_arch_arm64.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_arch_wasm.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_arch_x64.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_calendar.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_common.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_core.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_darwin.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 7,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "__error": 13,
+        "__ulock_wait": 19,
+        "__ulock_wake": 20,
+        "_exit": 15,
+        "arc4random_buf": 14,
+        "clock_gettime_nsec_np": 16,
+        "madvise": 10,
+        "mmap": 8,
+        "mprotect": 11,
+        "munmap": 9,
+        "nanosleep": 17,
+        "pthread_attr_destroy": 24,
+        "pthread_attr_init": 22,
+        "pthread_attr_setstacksize": 23,
+        "pthread_create": 25,
+        "pthread_getspecific": 29,
+        "pthread_join": 26,
+        "pthread_key_create": 27,
+        "pthread_setspecific": 28,
+        "pthread_threadid_np": 21,
+        "sched_yield": 18,
+        "write": 12
+      },
+      "extern_structs": {}
+    },
+    "std/rt_darwin_abi.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_darwin_fs.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 15,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "_NSGetEnviron": 54,
+        "_NSGetExecutablePath": 69,
+        "__error": 16,
+        "__fcntl": 27,
+        "__openat": 26,
+        "access": 32,
+        "chdir": 47,
+        "chmod": 37,
+        "clock_gettime_nsec_np": 55,
+        "close": 22,
+        "closedir": 44,
+        "dup": 70,
+        "dup2": 71,
+        "execve": 68,
+        "fdopendir": 42,
+        "fstat": 29,
+        "fstatat": 30,
+        "fsync": 21,
+        "ftruncate": 31,
+        "getcwd": 46,
+        "getenv": 51,
+        "geteuid": 49,
+        "getpid": 48,
+        "ioctl": 76,
+        "isatty": 72,
+        "kill": 66,
+        "link": 34,
+        "mkdir": 40,
+        "mkdirat": 39,
+        "mkdtemp": 41,
+        "pipe": 57,
+        "poll": 58,
+        "posix_spawn": 64,
+        "posix_spawn_file_actions_addchdir_np": 63,
+        "posix_spawn_file_actions_adddup2": 61,
+        "posix_spawn_file_actions_addopen": 62,
+        "posix_spawn_file_actions_destroy": 60,
+        "posix_spawn_file_actions_init": 59,
+        "posix_spawnattr_destroy": 79,
+        "posix_spawnattr_init": 78,
+        "posix_spawnattr_setflags": 80,
+        "pread": 19,
+        "pwrite": 20,
+        "read": 17,
+        "readdir": 43,
+        "readlink": 36,
+        "realpath": 45,
+        "rename": 33,
+        "setenv": 52,
+        "setsid": 67,
+        "signal": 77,
+        "symlink": 35,
+        "sysconf": 50,
+        "tcgetattr": 74,
+        "tcsetattr": 75,
+        "ttyname_r": 73,
+        "unlinkat": 38,
+        "unsetenv": 53,
+        "waitpid": 65,
+        "write": 18
+      },
+      "extern_structs": {}
+    },
+    "std/rt_darwin_ios.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 5,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "freeaddrinfo": 7,
+        "getaddrinfo": 6
+      },
+      "extern_structs": {}
+    },
+    "std/rt_entropy.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_fs_sys_time.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_island.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 10,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "grace_env_canvas_alpha_rect": 25,
+        "grace_env_canvas_circle": 23,
+        "grace_env_canvas_clear": 19,
+        "grace_env_canvas_glow": 24,
+        "grace_env_canvas_line": 26,
+        "grace_env_canvas_rect": 20,
+        "grace_env_canvas_round_rect": 21,
+        "grace_env_canvas_stroke_rect": 22,
+        "grace_env_canvas_text": 27,
+        "grace_env_canvas_text_i64": 29,
+        "grace_env_canvas_text_right": 28,
+        "grace_env_dom_set_attr": 15,
+        "grace_env_dom_set_class": 18,
+        "grace_env_dom_set_fixed1": 14,
+        "grace_env_dom_set_html": 12,
+        "grace_env_dom_set_i64": 13,
+        "grace_env_dom_set_style": 16,
+        "grace_env_dom_set_text": 11,
+        "grace_env_dom_set_width_pct": 17,
+        "grace_env_log_i64": 30,
+        "grace_env_now_ms": 31,
+        "grace_wasm_slots": 33
+      },
+      "extern_structs": {}
+    },
+    "std/rt_json_write.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_linux.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_linux_arm64.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_linux_x64.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_net_darwin.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 11,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "__error": 12,
+        "__fcntl": 15,
+        "__openat": 16,
+        "accept": 29,
+        "bind": 27,
+        "close": 17,
+        "connect": 26,
+        "fstat": 19,
+        "getpeername": 31,
+        "getsockname": 30,
+        "getsockopt": 25,
+        "if_nametoindex": 23,
+        "kevent": 38,
+        "kqueue": 37,
+        "listen": 28,
+        "lseek": 20,
+        "poll": 36,
+        "read": 18,
+        "recvfrom": 33,
+        "sendfile": 34,
+        "sendto": 32,
+        "setsockopt": 24,
+        "shutdown": 35,
+        "socket": 22,
+        "unlink": 21
+      },
+      "extern_structs": {}
+    },
+    "std/rt_net_http.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_net_linux.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_net_web.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_net_windows.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 11,
+          "tier": "default"
+        },
+        {
+          "abi": "C",
+          "library": null,
+          "line": 569,
+          "tier": "default"
+        },
+        {
+          "abi": "C",
+          "library": null,
+          "line": 794,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "CertCloseStore": 799,
+        "CertEnumCertificatesInStore": 798,
+        "CertOpenSystemStoreA": 797,
+        "CloseHandle": 578,
+        "CreateFileW": 571,
+        "CryptBinaryToStringA": 800,
+        "DeleteFileW": 570,
+        "GetFileInformationByHandle": 575,
+        "GetFileType": 574,
+        "GetNetworkParams": 796,
+        "GetSystemDirectoryW": 795,
+        "NtCreateFile": 572,
+        "ReadFile": 576,
+        "SetFilePointerEx": 577,
+        "WSAGetLastError": 13,
+        "WSAPoll": 31,
+        "WSASocketW": 15,
+        "WSAStartup": 12,
+        "accept": 23,
+        "bind": 21,
+        "closesocket": 19,
+        "connect": 24,
+        "getpeername": 26,
+        "getsockname": 25,
+        "getsockopt": 18,
+        "if_nametoindex": 14,
+        "ioctlsocket": 16,
+        "listen": 22,
+        "recv": 28,
+        "recvfrom": 30,
+        "select": 32,
+        "send": 27,
+        "sendto": 29,
+        "setsockopt": 17,
+        "shutdown": 20
+      },
+      "extern_structs": {}
+    },
+    "std/rt_posix_paths.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_sqlite_pager.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_sqlite_wal.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_str.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_swisstable.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_ui_appkit.grace": {
+      "effect_terms": {
+        "Arena.new()": 684
+      },
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 20,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "dlopen": 21,
+        "dlsym": 22
+      },
+      "extern_structs": {}
+    },
+    "std/rt_ui_browser.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 12,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "grace_js_dark": 14,
+        "grace_js_fetch": 13
+      },
+      "extern_structs": {}
+    },
+    "std/rt_ui_core.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_ui_gtk.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 14,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "dlopen": 15,
+        "dlsym": 16
+      },
+      "extern_structs": {}
+    },
+    "std/rt_ui_html.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_ui_platform.grace": {
+      "effect_terms": {
+        "fs.Read": 66,
+        "fs.Write": 66
+      },
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_ui_reactive.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_ui_router.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_ui_rpc.grace": {
+      "effect_terms": {},
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_ui_ssr.grace": {
+      "effect_terms": {
+        "fs.Write": 110
+      },
+      "extern_blocks": [],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {},
+      "extern_structs": {}
+    },
+    "std/rt_ui_web.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 18,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "grace_js_clipboard_set": 24,
+        "grace_js_commit": 20,
+        "grace_js_focus": 23,
+        "grace_js_history": 22,
+        "grace_js_meta": 21,
+        "grace_js_open_url": 25,
+        "grace_js_viewport": 19,
+        "grace_js_webview_cmd": 26
+      },
+      "extern_structs": {}
+    },
+    "std/rt_web.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 9,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "grace_js_exit": 15,
+        "grace_js_monotonic_ns": 16,
+        "grace_js_random": 13,
+        "grace_js_read": 18,
+        "grace_js_unix_ms": 17,
+        "grace_js_write": 14,
+        "grace_wasm_memory_grow": 12,
+        "grace_wasm_memory_size": 11
+      },
+      "extern_structs": {}
+    },
+    "std/rt_windows.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 7,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {},
+      "extern_c_symbols": {
+        "BCryptGenRandom": 19,
+        "CloseHandle": 31,
+        "CommandLineToArgvW": 37,
+        "CreateThread": 29,
+        "DiscardVirtualMemory": 10,
+        "ExitProcess": 20,
+        "FreeEnvironmentStringsW": 40,
+        "GetCommandLineW": 36,
+        "GetConsoleMode": 15,
+        "GetConsoleOutputCP": 17,
+        "GetCurrentThreadId": 27,
+        "GetEnvironmentStringsW": 39,
+        "GetLastError": 14,
+        "GetStdHandle": 12,
+        "LocalFree": 38,
+        "MultiByteToWideChar": 34,
+        "QueryPerformanceCounter": 21,
+        "QueryPerformanceFrequency": 22,
+        "SetConsoleMode": 16,
+        "SetConsoleOutputCP": 18,
+        "Sleep": 23,
+        "SwitchToThread": 28,
+        "VirtualAlloc": 8,
+        "VirtualFree": 9,
+        "VirtualProtect": 11,
+        "WaitForSingleObject": 30,
+        "WaitOnAddress": 24,
+        "WakeByAddressAll": 26,
+        "WakeByAddressSingle": 25,
+        "WideCharToMultiByte": 35,
+        "WriteFile": 13,
+        "grace_win_thread_start": 32
+      },
+      "extern_structs": {}
+    },
+    "std/rt_windows_fs.grace": {
+      "effect_terms": {},
+      "extern_blocks": [
+        {
+          "abi": "C",
+          "library": null,
+          "line": 16,
+          "tier": "default"
+        },
+        {
+          "abi": "C",
+          "kind": "fn_def",
+          "library": null,
+          "line": 1653,
+          "tier": "default"
+        },
+        {
+          "abi": "C",
+          "kind": "fn_def",
+          "library": null,
+          "line": 1818,
+          "tier": "default"
+        }
+      ],
+      "extern_c_fn_defs": {
+        "console_close_handler": 1653,
+        "console_ctrl_handler": 1818
+      },
+      "extern_c_symbols": {
+        "AssignProcessToJobObject": 74,
+        "CloseHandle": 26,
+        "CopyFileW": 35,
+        "CreateDirectoryW": 34,
+        "CreateFileW": 17,
+        "CreateHardLinkW": 37,
+        "CreateJobObjectW": 73,
+        "CreatePipe": 63,
+        "CreateProcessW": 69,
+        "DeleteFileW": 32,
+        "DeleteProcThreadAttributeList": 68,
+        "DuplicateHandle": 65,
+        "FindClose": 40,
+        "FindFirstFileW": 38,
+        "FindNextFileW": 39,
+        "FlushFileBuffers": 22,
+        "FreeEnvironmentStringsW": 45,
+        "GetActiveProcessorCount": 48,
+        "GetConsoleMode": 53,
+        "GetConsoleOutputCP": 55,
+        "GetConsoleScreenBufferInfo": 61,
+        "GetCurrentDirectoryW": 49,
+        "GetCurrentProcessId": 47,
+        "GetEnvironmentStringsW": 44,
+        "GetEnvironmentVariableW": 42,
+        "GetExitCodeProcess": 78,
+        "GetFileAttributesExW": 28,
+        "GetFileAttributesW": 27,
+        "GetFileInformationByHandle": 29,
+        "GetFileSizeEx": 25,
+        "GetFileType": 24,
+        "GetFinalPathNameByHandleW": 31,
+        "GetFullPathNameW": 30,
+        "GetLastError": 41,
+        "GetModuleFileNameW": 46,
+        "GetNumberOfConsoleInputEvents": 59,
+        "GetStdHandle": 52,
+        "GetSystemTimeAsFileTime": 79,
+        "GetTempPathW": 51,
+        "InitializeProcThreadAttributeList": 66,
+        "LockFileEx": 20,
+        "MoveFileExW": 36,
+        "OpenProcess": 70,
+        "PeekNamedPipe": 64,
+        "ReadConsoleInputW": 58,
+        "ReadConsoleW": 62,
+        "ReadFile": 18,
+        "RemoveDirectoryW": 33,
+        "ResumeThread": 72,
+        "SetConsoleCtrlHandler": 60,
+        "SetConsoleMode": 54,
+        "SetConsoleOutputCP": 56,
+        "SetCurrentDirectoryW": 50,
+        "SetEnvironmentVariableW": 43,
+        "SetFileInformationByHandle": 23,
+        "SetStdHandle": 57,
+        "TerminateJobObject": 75,
+        "TerminateProcess": 71,
+        "UnlockFileEx": 21,
+        "UpdateProcThreadAttribute": 67,
+        "WaitForMultipleObjects": 77,
+        "WaitForSingleObject": 76,
+        "WriteFile": 19
+      },
+      "extern_structs": {}
+    }
+  },
+  "schema": "grace-rt-ffi-baseline/v1",
+  "version": 1
+}
