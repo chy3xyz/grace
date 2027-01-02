@@ -146,8 +146,21 @@ fn binary_has_symtab(dir: str) -> bool with fs.Read {
     let data = fs.read_bytes(bin)
     let magic = 0x3154424543415247 // "GRACEBT1" little-endian
     var off = data.find_byte(71, 0)
-    while off >= 0 && off + 8 <= data.len() {
-        if data.read_u64_le(off) == magic { return true }
+    while off >= 0 && off + 40 <= data.len() {
+        if data.read_u64_le(off) == magic {
+            // The bare magic also appears as an immediate in `rt_bt_symtab`
+            // code on every target. Require the structural invariants of a real
+            // 48-byte header so targets without symbolized backtraces (e.g. PE)
+            // are not misreported as carrying a symbol table.
+            let count = data.read_u64_le(off + 16) & 0xFFFFFFFF
+            let esz = data.read_u64_le(off + 20) & 0xFFFFFFFF
+            let eoff = data.read_u64_le(off + 24)
+            let soff = data.read_u64_le(off + 32)
+            if count >= 1 && count <= 100000 && esz == 16 && eoff == 48 &&
+               soff >= 48 + count * 16 && soff <= 268435456 {
+                return true
+            }
+        }
         off = data.find_byte(71, off + 1)
     }
     false
