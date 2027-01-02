@@ -10,9 +10,12 @@
 //!   SAN/CN wildcard hostname matching, and Ed25519 / ECDSA P-256 / ECDSA P-384 /
 //!   RSA-PKCS1v15 / RSA-PSS signature verification
 //! - Native SNI, ALPN (`h2`, `http/1.1`), `KeyUpdate`, `NewSessionTicket`, `close_notify`
-//! - Explicit, zero-default-cost TLS 1.3 OCSP stapling revocation policy (`RevocationPolicy`):
-//!   `.None` (default, no network I/O) and `.OCSPStapling` (RFC 6960 response stapled in the
-//!   Certificate entry via RFC 6066 `status_request`, verified fail-closed: no implicit live lookup)
+//! - Explicit, zero-default-cost TLS 1.3 revocation policy (`RevocationPolicy`): `.None` (default,
+//!   no revocation work or network I/O), `.OCSPStapling` (RFC 6960 response stapled in the
+//!   Certificate entry via RFC 6066 `status_request`), and `.OCSPStaplingCRL` (stapled OCSP plus
+//!   caller-provided RFC 5280 CRL DER). All modes verify fail-closed with explicit clock-skew
+//!   tolerance (default 0) and **no implicit live OCSP/CRL lookup or global cache**; caching,
+//!   refresh and transport of OCSP/CRL DER are entirely the caller's responsibility.
 
 use std.str
 use std.bits
@@ -106,14 +109,24 @@ const OCSP_CERT_REVOKED: i64 = 1
 const OCSP_CERT_UNKNOWN: i64 = 2
 const OCSP_CERT_NONE: i64    = -1
 
+// Explicit revocation input bounds (fail-closed DoS guards; zero implicit caching).
+const REVOCATION_MAX_SKEW_SECS: i64 = 86400
+const CRL_MAX_DER_LEN: i64 = 1048576
+const CRL_MAX_ENTRIES: i64 = 65536
+
 /// Explicit TLS certificate revocation policy.
 /// `.None` (default) performs zero revocation work and adds zero network I/O.
 /// `.OCSPStapling` accepts only a valid, fresh RFC 6960 OCSP response stapled by the
 /// server in the TLS 1.3 Certificate entry; it fails closed and never falls back to
 /// an implicit live OCSP/CRL lookup.
+/// `.OCSPStaplingCRL` requires both a valid stapled OCSP response and a valid
+/// caller-provided RFC 5280 CRL DER (`TlsConfig.with_crl_der`); no CRL is fetched or
+/// cached implicitly. Caller-provided prefetched OCSP DER may replace the staple via
+/// `TlsConfig.with_prefetched_ocsp_der` (explicit caller-owned caching only).
 pub enum RevocationPolicy {
     None,
     OCSPStapling,
+    OCSPStaplingCRL,
 }
 
 // ===========================================================================
@@ -284,6 +297,7 @@ pub struct X509Cert {
     pub not_after: i64,
     pub is_ca: bool,
     pub ocsp_signing: bool,  // EKU contains id-kp-OCSPSigning (RFC 6960 §4.2.2.2)
+    pub subject_key_id: Bytes, // SubjectKeyIdentifier (2.5.29.14) for RFC 5280 CRL AKI
     pub pubkey_kind: i64,
     pub pubkey_a: Bytes, // RSA modulus `n`, or EC uncompressed point, or Ed25519 32B pub
     pub pubkey_b: Bytes, // RSA exponent `e`
@@ -308,6 +322,7 @@ fn x509_empty_cert() -> X509Cert {
         not_after: 0,
         is_ca: false,
         ocsp_signing: false,
+        subject_key_id: Bytes.new(),
         pubkey_kind: PUBKEY_UNKNOWN,
         pubkey_a: Bytes.new(),
         pubkey_b: Bytes.new(),
@@ -606,7 +621,12 @@ pub fn parse_x509(der: Bytes) -> X509Cert {
                     if t[0] != 0x04 { continue } // extnValue OCTET STRING
                     let ov_off = t[1]; let ov_end = t[1] + t[2]
 
-                    if oid_eq(der, eoid_off, eoid_len, "551d13") {
+                    if oid_eq(der, eoid_off, eoid_len, "551d0e") {
+                        // SubjectKeyIdentifier (2.5.29.14): OCTET STRING inside extnValue OCTET STRING
+                        if der_read(der, ov_off, ov_end, mut t) && t[0] == 0x04 {
+                            cert.subject_key_id = der.slice_copy(t[1], t[2])
+                        }
+                    } else if oid_eq(der, eoid_off, eoid_len, "551d13") {
                         // BasicConstraints (2.5.29.19): SEQUENCE { cA BOOLEAN OPTIONAL }
                         if der_read(der, ov_off, ov_end, mut t) && t[0] == 0x30 && t[2] > 0 {
                             if der_read(der, t[1], t[1] + t[2], mut t) && t[0] == 0x01 && t[2] == 1 {
@@ -1143,16 +1163,27 @@ fn ocsp_check_extensions(buf: Bytes, off: i64, end: i64) -> str {
     ""
 }
 
-/// Verifies an RFC 6960 `OCSPResponse` DER for `subject` issued by `issuer` at `now` (Unix seconds).
-/// Rejects (never silently accepts) malformed DER, non-successful status, unknown responseType,
-/// unsupported hash/signature algorithms, untrusted responders, invalid signatures, mismatched
-/// CertIDs, unrecognized critical extensions, missing `nextUpdate`, out-of-window times,
-/// `revoked` and `unknown` statuses.
+/// Verifies an RFC 6960 `OCSPResponse` DER for `subject` issued by `issuer` at `now` (Unix seconds)
+/// with zero clock-skew tolerance (identical to `verify_ocsp_response_with_skew(..., 0)`).
 pub fn verify_ocsp_response(ocsp_der: Bytes, issuer: X509Cert, subject: X509Cert, now: i64) -> OcspResult {
+    verify_ocsp_response_with_skew(ocsp_der, issuer, subject, now, 0)
+}
+
+/// Verifies an RFC 6960 `OCSPResponse` DER with an explicit clock-skew tolerance `skew_secs`
+/// (0 = strict, must be in `0..=REVOCATION_MAX_SKEW_SECS`; negative or excessive skew fails closed).
+/// Skew applies to OCSP `thisUpdate` / `nextUpdate` / `producedAt` only, never to certificate
+/// validity windows. Rejects (never silently accepts) malformed DER, non-successful status,
+/// unknown responseType, unsupported hash/signature algorithms, untrusted responders, invalid
+/// signatures, mismatched CertIDs, unrecognized critical extensions, missing `nextUpdate`,
+/// out-of-window times, `revoked` and `unknown` statuses.
+pub fn verify_ocsp_response_with_skew(ocsp_der: Bytes, issuer: X509Cert, subject: X509Cert, now: i64, skew_secs: i64) -> OcspResult {
     if !issuer.valid || !subject.valid || subject.serial_raw.len() == 0 {
         return ocsp_fail("ocsp_invalid_inputs", OCSP_CERT_NONE)
     }
     if now <= 0 { return ocsp_fail("ocsp_bad_time", OCSP_CERT_NONE) }
+    if skew_secs < 0 || skew_secs > REVOCATION_MAX_SKEW_SECS {
+        return ocsp_fail("ocsp_bad_skew", OCSP_CERT_NONE)
+    }
     if ocsp_der.len() < 8 { return ocsp_fail("ocsp_malformed_response", OCSP_CERT_NONE) }
     var t = Vec.zeroed(4)
 
@@ -1373,9 +1404,9 @@ pub fn verify_ocsp_response(ocsp_der: Bytes, issuer: X509Cert, subject: X509Cert
             // Stapled OCSP requires nextUpdate: no unbounded freshness.
             if !has_next_up || next_up <= 0 { return ocsp_fail("ocsp_missing_next_update", status) }
             if next_up < this_up { return ocsp_fail("ocsp_bad_time", status) }
-            if now < this_up { return ocsp_fail("ocsp_not_yet_valid", status) }
-            if now > next_up { return ocsp_fail("ocsp_expired", status) }
-            if produced_at > now { return ocsp_fail("ocsp_bad_time", status) }
+            if now + skew_secs < this_up { return ocsp_fail("ocsp_not_yet_valid", status) }
+            if now - skew_secs > next_up { return ocsp_fail("ocsp_expired", status) }
+            if produced_at > now + skew_secs { return ocsp_fail("ocsp_bad_time", status) }
             if status == OCSP_CERT_REVOKED { return ocsp_fail("ocsp_cert_revoked", OCSP_CERT_REVOKED) }
             if status == OCSP_CERT_UNKNOWN { return ocsp_fail("ocsp_cert_unknown", OCSP_CERT_UNKNOWN) }
             return OcspResult {
@@ -1386,6 +1417,258 @@ pub fn verify_ocsp_response(ocsp_der: Bytes, issuer: X509Cert, subject: X509Cert
         sp = single_end
     }
     ocsp_fail("ocsp_no_matching_cert_id", OCSP_CERT_NONE)
+}
+
+// ===========================================================================
+// 3-ter. RFC 5280 CRL Parsing & Verification (caller-provided DER only)
+// ===========================================================================
+
+/// Result of verifying an RFC 5280 `CertificateList` (CRL) DER.
+/// `valid` is true only when signature, issuer binding, validity window and serial status
+/// all verify; `revoked` is true iff `subject.serial_raw` appears in `revokedCertificates`.
+pub struct CrlResult {
+    pub valid: bool,
+    pub revoked: bool,
+    pub err: str,
+    pub this_update: i64,
+    pub next_update: i64,
+}
+
+fn crl_fail(take code: str, revoked: bool) -> CrlResult {
+    CrlResult {
+        valid: false,
+        revoked: revoked,
+        err: code,
+        this_update: -1,
+        next_update: -1,
+    }
+}
+
+// Validates RFC 5280 `Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension` used by
+// `crlExtensions [0]` and `crlEntryExtensions`. Rejects malformed DER and any
+// unrecognized or forbidden critical extension; enforces AuthorityKeyIdentifier
+// binding on CRL extensions when present.
+fn crl_check_extensions(buf: Bytes, off: i64, end: i64, issuer: X509Cert, is_crl_ext: bool) -> str {
+    var t = Vec.zeroed(4)
+    if !der_read(buf, off, end, mut t) || t[0] != 0x30 || t[3] != end {
+        return "crl_malformed_extensions"
+    }
+    var ep = t[1]
+    let exts_end = t[1] + t[2]
+    if ep == exts_end { return "crl_malformed_extensions" }
+    while ep < exts_end {
+        if !der_read(buf, ep, exts_end, mut t) || t[0] != 0x30 { return "crl_malformed_extensions" }
+        let ex_off = t[1]; let ex_end = t[1] + t[2]; ep = t[3]
+        if !der_read(buf, ex_off, ex_end, mut t) || t[0] != 0x06 || t[2] == 0 {
+            return "crl_malformed_extensions"
+        }
+        let oid_off = t[1]; let oid_len = t[2]
+        var vp = t[3]
+        var critical = false
+        if !der_read(buf, vp, ex_end, mut t) { return "crl_malformed_extensions" }
+        if t[0] == 0x01 {
+            if t[2] != 1 { return "crl_malformed_extensions" }
+            critical = buf[t[1]] != 0
+            vp = t[3]
+            if !der_read(buf, vp, ex_end, mut t) { return "crl_malformed_extensions" }
+        }
+        if t[0] != 0x04 || t[3] != ex_end { return "crl_malformed_extensions" }
+        let v_off = t[1]; let v_end = t[1] + t[2]
+
+        // RFC 5280 extensions that require scope this implementation does not support.
+        if oid_eq(buf, oid_off, oid_len, "551d1c") || // IssuingDistributionPoint
+           oid_eq(buf, oid_off, oid_len, "551d27") || // DeltaCRLIndicator
+           oid_eq(buf, oid_off, oid_len, "551d1d") {  // CertificateIssuer (indirect CRL)
+            return "crl_unsupported_critical_ext"
+        }
+        if is_crl_ext && oid_eq(buf, oid_off, oid_len, "551d23") {
+            // AuthorityKeyIdentifier (2.5.29.35): [0] keyIdentifier OCTET STRING
+            var found_keyid = false
+            if der_read(buf, v_off, v_end, mut t) && t[0] == 0x30 {
+                let ak_end = t[1] + t[2]
+                var ap = t[1]
+                while ap < ak_end {
+                    if !der_read(buf, ap, ak_end, mut t) { return "crl_malformed_extensions" }
+                    if t[0] == 0x80 {
+                        let kid = buf.slice_copy(t[1], t[2])
+                        var expected = issuer.subject_key_id
+                        if expected.len() == 0 { expected = crypto.sha1_raw(issuer.pubkey_bits) }
+                        if !bytes_eq_bytes(kid, expected) { return "crl_issuer_mismatch" }
+                        found_keyid = true
+                    }
+                    ap = t[3]
+                }
+                if ap != ak_end { return "crl_malformed_extensions" }
+            } else {
+                return "crl_malformed_extensions"
+            }
+            if critical && !found_keyid { return "crl_unsupported_critical_ext" }
+        } else if is_crl_ext && oid_eq(buf, oid_off, oid_len, "551d14") {
+            // CRLNumber (2.5.29.20): MUST be non-critical, DER INTEGER
+            if critical { return "crl_unsupported_critical_ext" }
+            if !der_read(buf, v_off, v_end, mut t) || t[0] != 0x02 || t[3] != v_end {
+                return "crl_malformed_extensions"
+            }
+        } else if is_crl_ext && oid_eq(buf, oid_off, oid_len, "2b06010505070101") {
+            // AuthorityInfoAccess (1.3.6.1.5.5.7.1.1)
+            if critical { return "crl_unsupported_critical_ext" }
+            if !der_read(buf, v_off, v_end, mut t) || t[0] != 0x30 || t[3] != v_end {
+                return "crl_malformed_extensions"
+            }
+        } else if !is_crl_ext && oid_eq(buf, oid_off, oid_len, "551d15") {
+            // CRLReason (2.5.29.21): MUST be non-critical, ENUMERATED
+            if critical { return "crl_unsupported_critical_ext" }
+            if !der_read(buf, v_off, v_end, mut t) || t[0] != 0x0a || t[3] != v_end {
+                return "crl_malformed_extensions"
+            }
+        } else if !is_crl_ext && oid_eq(buf, oid_off, oid_len, "551d04") {
+            // InvalidityDate (2.5.29.24): MUST be non-critical, GeneralizedTime
+            if critical { return "crl_unsupported_critical_ext" }
+            if !der_read(buf, v_off, v_end, mut t) || t[0] != 0x18 || t[3] != v_end {
+                return "crl_malformed_extensions"
+            }
+        } else if critical {
+            return "crl_unsupported_critical_ext"
+        }
+    }
+    ""
+}
+
+/// Verifies an RFC 5280 `CertificateList` (CRL) DER against `issuer` and checks whether
+/// `subject.serial_raw` is revoked at `now` (Unix seconds), with explicit `skew_secs`
+/// tolerance applied to `thisUpdate` and `nextUpdate` (0 = strict; negative or >
+/// `REVOCATION_MAX_SKEW_SECS` fails closed). The CRL DER must be supplied by the caller
+/// (e.g. from a caller-held cache): this function performs zero network I/O and no caching.
+/// Enforces CRL signature, TBSCertList/CertificateList algorithm agreement, issuer Name
+/// match, AuthorityKeyIdentifier binding when present, required `nextUpdate`, validity
+/// window, revoked serial lookup, and rejection of unsupported critical extensions.
+pub fn verify_crl(crl_der: Bytes, issuer: X509Cert, subject: X509Cert, now: i64, skew_secs: i64) -> CrlResult {
+    if !issuer.valid || !subject.valid || !issuer.is_ca || subject.serial_raw.len() == 0 {
+        return crl_fail("crl_invalid_inputs", false)
+    }
+    if now <= 0 { return crl_fail("crl_bad_time", false) }
+    if skew_secs < 0 || skew_secs > REVOCATION_MAX_SKEW_SECS { return crl_fail("crl_bad_skew", false) }
+    if crl_der.len() > CRL_MAX_DER_LEN { return crl_fail("crl_too_large", false) }
+    if crl_der.len() < 8 { return crl_fail("crl_malformed_crl", false) }
+    var t = Vec.zeroed(4)
+
+    // CertificateList ::= SEQUENCE { tbsCertList, signatureAlgorithm, signatureValue BIT STRING }
+    if !der_read(crl_der, 0, crl_der.len(), mut t) || t[0] != 0x30 { return crl_fail("crl_malformed_crl", false) }
+    let c_end = t[1] + t[2]
+    if t[3] != crl_der.len() { return crl_fail("crl_trailing_data", false) }
+    var p = t[1]
+    let tbs_start = p
+    if !der_read(crl_der, p, c_end, mut t) || t[0] != 0x30 { return crl_fail("crl_malformed_tbs", false) }
+    let tbs_off = t[1]; let tbs_end = t[1] + t[2]; let after_tbs = t[3]
+    let tbs = crl_der.slice_copy(tbs_start, after_tbs - tbs_start)
+    p = after_tbs
+    if !der_read(crl_der, p, c_end, mut t) || t[0] != 0x30 { return crl_fail("crl_malformed_sig_alg", false) }
+    let outer_alg = parse_sig_alg_id(crl_der, t[1], t[2])
+    p = t[3]
+    if !der_read(crl_der, p, c_end, mut t) || t[0] != 0x03 || t[2] < 2 || crl_der[t[1]] != 0 {
+        return crl_fail("crl_malformed_signature", false)
+    }
+    let sig = crl_der.slice_copy(t[1] + 1, t[2] - 1)
+    p = t[3]
+    if p != c_end { return crl_fail("crl_trailing_data", false) }
+
+    // TBSCertList ::= SEQUENCE { version INTEGER OPTIONAL (v2 = 1), signature AlgId,
+    //   issuer Name, thisUpdate Time, nextUpdate Time OPTIONAL, revokedCertificates OPTIONAL,
+    //   crlExtensions [0] EXPLICIT Extensions OPTIONAL }
+    var tp = tbs_off
+    if !der_read(crl_der, tp, tbs_end, mut t) { return crl_fail("crl_malformed_tbs", false) }
+    if t[0] == 0x02 {
+        let v = der_norm_uint(crl_der.slice_copy(t[1], t[2]))
+        if v.len() != 1 || v[0] != 1 { return crl_fail("crl_unsupported_version", false) }
+        tp = t[3]
+        if !der_read(crl_der, tp, tbs_end, mut t) { return crl_fail("crl_malformed_tbs", false) }
+    }
+    if t[0] != 0x30 { return crl_fail("crl_malformed_sig_alg", false) }
+    let tbs_alg = parse_sig_alg_id(crl_der, t[1], t[2])
+    tp = t[3]
+    if tbs_alg != outer_alg { return crl_fail("crl_sig_alg_mismatch", false) }
+    if outer_alg == SIGALG_UNKNOWN || outer_alg == SIGALG_MD5_OR_SHA1 {
+        return crl_fail("crl_unsupported_sig_alg", false)
+    }
+
+    let iss_start = tp
+    if !der_read(crl_der, tp, tbs_end, mut t) || t[0] != 0x30 { return crl_fail("crl_malformed_tbs", false) }
+    let issuer_raw = crl_der.slice_copy(iss_start, t[3] - iss_start)
+    tp = t[3]
+    if !bytes_eq_bytes(issuer_raw, issuer.subject_raw) { return crl_fail("crl_issuer_mismatch", false) }
+    if !verify_sig_with_pubkey(outer_alg, issuer.pubkey_kind, issuer.pubkey_a, issuer.pubkey_b, tbs, sig) {
+        return crl_fail("crl_bad_signature", false)
+    }
+
+    if !der_read(crl_der, tp, tbs_end, mut t) { return crl_fail("crl_malformed_tbs", false) }
+    let this_up = parse_asn1_time(crl_der, t[0], t[1], t[2])
+    if this_up <= 0 { return crl_fail("crl_bad_time", false) }
+    tp = t[3]
+    var next_up: i64 = -1
+    if tp < tbs_end && (crl_der[tp] == 0x17 || crl_der[tp] == 0x18) {
+        if !der_read(crl_der, tp, tbs_end, mut t) { return crl_fail("crl_malformed_tbs", false) }
+        next_up = parse_asn1_time(crl_der, t[0], t[1], t[2])
+        if next_up <= 0 { return crl_fail("crl_bad_time", false) }
+        tp = t[3]
+    }
+    if next_up <= 0 { return crl_fail("crl_missing_next_update", false) }
+    if next_up < this_up { return crl_fail("crl_bad_time", false) }
+    if now + skew_secs < this_up { return crl_fail("crl_not_yet_valid", false) }
+    if now - skew_secs > next_up { return crl_fail("crl_expired", false) }
+
+    var rev_p: i64 = -1
+    var rev_end: i64 = -1
+    if tp < tbs_end && crl_der[tp] == 0x30 {
+        if !der_read(crl_der, tp, tbs_end, mut t) || t[0] != 0x30 { return crl_fail("crl_malformed_revoked_certs", false) }
+        rev_p = t[1]
+        rev_end = t[1] + t[2]
+        tp = t[3]
+    }
+    if tp < tbs_end {
+        if !der_read(crl_der, tp, tbs_end, mut t) || t[0] != 0xa0 || t[3] != tbs_end {
+            return crl_fail("crl_malformed_tbs", false)
+        }
+        let ext_err = crl_check_extensions(crl_der, t[1], t[1] + t[2], issuer, true)
+        if str.len(ext_err) > 0 { return crl_fail(ext_err, false) }
+        tp = t[3]
+    }
+    if tp != tbs_end { return crl_fail("crl_trailing_data", false) }
+
+    var entry_count: i64 = 0
+    while rev_p >= 0 && rev_p < rev_end {
+        entry_count += 1
+        if entry_count > CRL_MAX_ENTRIES { return crl_fail("crl_too_many_entries", false) }
+        if !der_read(crl_der, rev_p, rev_end, mut t) || t[0] != 0x30 {
+            return crl_fail("crl_malformed_revoked_certs", false)
+        }
+        let e_off = t[1]; let e_end = t[1] + t[2]; rev_p = t[3]
+        var q = e_off
+        if !der_read(crl_der, q, e_end, mut t) || t[0] != 0x02 || t[2] == 0 {
+            return crl_fail("crl_malformed_revoked_certs", false)
+        }
+        let serial = der_norm_uint(crl_der.slice_copy(t[1], t[2]))
+        if serial.len() == 0 { return crl_fail("crl_malformed_revoked_certs", false) }
+        q = t[3]
+        if !der_read(crl_der, q, e_end, mut t) { return crl_fail("crl_malformed_revoked_certs", false) }
+        let rev_date = parse_asn1_time(crl_der, t[0], t[1], t[2])
+        if rev_date <= 0 { return crl_fail("crl_bad_time", false) }
+        q = t[3]
+        let matches = bytes_eq_bytes(serial, subject.serial_raw)
+        if q < e_end {
+            let ee_err = crl_check_extensions(crl_der, q, e_end, issuer, false)
+            if str.len(ee_err) > 0 { return crl_fail(ee_err, matches) }
+            q = e_end
+        }
+        if q != e_end { return crl_fail("crl_malformed_revoked_certs", false) }
+        if matches { return crl_fail("crl_cert_revoked", true) }
+    }
+    CrlResult {
+        valid: true,
+        revoked: false,
+        err: "",
+        this_update: this_up,
+        next_update: next_up,
+    }
 }
 
 // Finds the verified issuer certificate of the leaf for OCSP CertID / responder checks.
@@ -1435,7 +1718,7 @@ fn tls_leaf_issuer(chain_der: Bytes, chain_offs: Vec, chain_lens: Vec, custom_ca
 // Verifies the RFC 6066 §8 / RFC 8446 §4.4.2.1 CertificateStatus extension carried
 // in a TLS 1.3 leaf CertificateEntry:
 //   CertificateStatus { status_type = ocsp(1), opaque OCSPResponse<1..2^24-1> }
-fn tls_verify_stapled_ocsp(ext_data: Bytes, issuer: X509Cert, subject: X509Cert) -> OcspResult {
+fn tls_verify_stapled_ocsp(ext_data: Bytes, issuer: X509Cert, subject: X509Cert, skew_secs: i64) -> OcspResult {
     if ext_data.len() == 0 || ext_data[0] != 1 {
         return ocsp_fail("ocsp_unsupported_status_type", OCSP_CERT_NONE)
     }
@@ -1446,7 +1729,59 @@ fn tls_verify_stapled_ocsp(ext_data: Bytes, issuer: X509Cert, subject: X509Cert)
     if resp_len <= 0 || ext_data.len() != 4 + resp_len {
         return ocsp_fail("ocsp_malformed_response", OCSP_CERT_NONE)
     }
-    verify_ocsp_response(ext_data.slice_copy(4, resp_len), issuer, subject, time.unix_sec())
+    verify_ocsp_response_with_skew(ext_data.slice_copy(4, resp_len), issuer, subject, time.unix_sec(), skew_secs)
+}
+
+// Extracts the leaf CertificateEntry's status_request (5) CertificateStatus payload.
+// Returns the raw CertificateStatus bytes, or empty Bytes with `err_out` set on failure.
+fn tls_extract_cert_status(hs: Bytes, ext_off: i64, ext_len: i64, mut err_out: StrVec) -> Bytes {
+    if ext_off < 0 || ext_len <= 0 || ext_off + ext_len > hs.len() {
+        err_out.push("ocsp_no_response")
+        return Bytes.new()
+    }
+    var saw_status = false
+    var status = Bytes.new()
+    var ep = ext_off
+    let eend = ext_off + ext_len
+    while ep < eend {
+        if ep + 4 > eend { err_out.push("ocsp_malformed_response"); return Bytes.new() }
+        let et = hs.read_u16_be(ep)
+        let el = hs.read_u16_be(ep + 2)
+        ep += 4
+        if ep + el > eend { err_out.push("ocsp_malformed_response"); return Bytes.new() }
+        if et == EXT_STATUS_REQUEST {
+            if saw_status { err_out.push("ocsp_malformed_response"); return Bytes.new() }
+            saw_status = true
+            status = hs.slice_copy(ep, el)
+        }
+        ep += el
+    }
+    if !saw_status { err_out.push("ocsp_no_response"); return Bytes.new() }
+    status
+}
+
+// Verifies either the caller's explicit prefetched OCSP DER or the server-stapled
+// CertificateStatus extension against the verified leaf issuer.
+fn tls_check_ocsp_revocation(cfg: TlsConfig, hs: Bytes, leaf_ext_off: i64, leaf_ext_len: i64,
+                             chain_der: Bytes, chain_offs: Vec, chain_lens: Vec) -> OcspResult {
+    let olen = cfg.ocsp_der.len()
+    var status = Bytes.new()
+    if olen > 0 {
+        if olen > 0xffffff { return ocsp_fail("ocsp_malformed_response", OCSP_CERT_NONE) }
+        status = Bytes.with_capacity(4 + olen)
+        status.push(1)
+        status.push((olen >> 16) & 0xff)
+        status.push((olen >> 8) & 0xff)
+        status.push(olen & 0xff)
+        status.push_bytes(cfg.ocsp_der)
+    } else {
+        var errs = StrVec.new()
+        status = tls_extract_cert_status(hs, leaf_ext_off, leaf_ext_len, mut errs)
+        if errs.len() > 0 { return ocsp_fail(errs.get(0), OCSP_CERT_NONE) }
+    }
+    let issuer = tls_leaf_issuer(chain_der, chain_offs, chain_lens, cfg.ca_pem)
+    let leaf = parse_x509(chain_der.slice_copy(chain_offs[0], chain_lens[0]))
+    tls_verify_stapled_ocsp(status, issuer, leaf, cfg.revocation_skew_secs)
 }
 
 // ===========================================================================
@@ -1454,7 +1789,9 @@ fn tls_verify_stapled_ocsp(ext_data: Bytes, issuer: X509Cert, subject: X509Cert)
 // ===========================================================================
 
 /// Client TLS 1.3 configuration (CA verification, hostname verification, client certificates, ALPN, timeouts, revocation).
-/// `revocation` defaults to `RevocationPolicy.None`: zero revocation work and zero extra network I/O.
+/// `revocation` defaults to `RevocationPolicy.None` and `revocation_skew_secs` to `0`: zero
+/// revocation work and zero extra network I/O. `crl_der` / `ocsp_der` hold only explicit
+/// caller-supplied DER snapshots; `std.tls` never fetches, shares or caches revocation data.
 pub struct TlsConfig {
     pub verify_peer: bool,
     pub verify_hostname: bool,
@@ -1464,6 +1801,9 @@ pub struct TlsConfig {
     pub client_cert_pem: str,
     pub client_key_pem: str,
     pub revocation: RevocationPolicy,
+    pub revocation_skew_secs: i64,
+    pub crl_der: Bytes,
+    pub ocsp_der: Bytes,
     client_cert_err: str,
 }
 
@@ -1479,6 +1819,9 @@ impl TlsConfig {
             client_cert_pem: "",
             client_key_pem: "",
             revocation: RevocationPolicy.None,
+            revocation_skew_secs: 0,
+            crl_der: Bytes.new(),
+            ocsp_der: Bytes.new(),
             client_cert_err: "",
         }
     }
@@ -1494,6 +1837,9 @@ impl TlsConfig {
             client_cert_pem: "",
             client_key_pem: "",
             revocation: RevocationPolicy.None,
+            revocation_skew_secs: 0,
+            crl_der: Bytes.new(),
+            ocsp_der: Bytes.new(),
             client_cert_err: "",
         }
     }
@@ -1509,6 +1855,9 @@ impl TlsConfig {
             client_cert_pem: "",
             client_key_pem: "",
             revocation: RevocationPolicy.None,
+            revocation_skew_secs: 0,
+            crl_der: Bytes.new(),
+            ocsp_der: Bytes.new(),
             client_cert_err: "",
         }
     }
@@ -1524,6 +1873,9 @@ impl TlsConfig {
             client_cert_pem: "",
             client_key_pem: "",
             revocation: RevocationPolicy.None,
+            revocation_skew_secs: 0,
+            crl_der: Bytes.new(),
+            ocsp_der: Bytes.new(),
             client_cert_err: "",
         }
     }
@@ -1539,15 +1891,43 @@ impl TlsConfig {
             client_cert_pem: str.concat(self.client_cert_pem, ""),
             client_key_pem: str.concat(self.client_key_pem, ""),
             revocation: self.revocation,
+            revocation_skew_secs: self.revocation_skew_secs,
+            crl_der: self.crl_der.slice_copy(0, self.crl_der.len()),
+            ocsp_der: self.ocsp_der.slice_copy(0, self.ocsp_der.len()),
             client_cert_err: str.concat(self.client_cert_err, ""),
         }
     }
 
-    /// Sets the explicit revocation policy. `.None` is the default (zero cost);
-    /// `.OCSPStapling` requires a valid stapled RFC 6960 response and fails closed otherwise.
-    /// Enabling `.OCSPStapling` on an insecure config is rejected (no verification to bind to).
+    /// Sets the explicit revocation policy with zero clock-skew tolerance (equivalent to
+    /// `with_revocation_skew(policy, 0)`). Enabling revocation on an insecure config is
+    /// rejected (no verification to bind to).
     pub fn with_revocation(take self, policy: RevocationPolicy) -> TlsConfig {
+        self.with_revocation_skew(policy, 0)
+    }
+
+    /// Sets the explicit revocation policy and clock-skew tolerance `skew_secs` in seconds
+    /// (`0` = strict/zero tolerance; must be within `0..=REVOCATION_MAX_SKEW_SECS` or the
+    /// handshake fails closed with `revocation_bad_skew`). Skew applies only to OCSP
+    /// `thisUpdate`/`nextUpdate`/`producedAt` and CRL `thisUpdate`/`nextUpdate`.
+    /// `.OCSPStaplingCRL` additionally requires `with_crl_der(...)`; no CRL is fetched implicitly.
+    pub fn with_revocation_skew(take self, policy: RevocationPolicy, skew_secs: i64) -> TlsConfig {
         self.revocation = policy
+        self.revocation_skew_secs = skew_secs
+        self
+    }
+
+    /// Supplies prefetched RFC 5280 CRL DER owned/fetched by the caller (e.g. from a
+    /// caller-owned TTL cache). No implicit fetch or global cache is ever performed;
+    /// refreshing and validating CRL freshness remain the caller's responsibility.
+    pub fn with_crl_der(take self, der: Bytes) -> TlsConfig {
+        self.crl_der = if der.len() > 0 { der.slice_copy(0, der.len()) } else { Bytes.new() }
+        self
+    }
+
+    /// Supplies prefetched RFC 6960 OCSPResponse DER owned/fetched by the caller, replacing
+    /// the server staple in certificate verification. No implicit fetch or global cache is used.
+    pub fn with_prefetched_ocsp_der(take self, der: Bytes) -> TlsConfig {
+        self.ocsp_der = if der.len() > 0 { der.slice_copy(0, der.len()) } else { Bytes.new() }
         self
     }
 
@@ -2553,9 +2933,14 @@ fn tls_client_handshake(mut st: TlsStream, host: str, cfg: TlsConfig, bind: bool
     match cfg.revocation {
         .None => send_ocsp = false,
         .OCSPStapling => send_ocsp = true,
+        .OCSPStaplingCRL => send_ocsp = true,
     }
     if send_ocsp && !cfg.verify_peer {
         st.err = "ocsp_requires_verify_peer"
+        return false
+    }
+    if send_ocsp && (cfg.revocation_skew_secs < 0 || cfg.revocation_skew_secs > REVOCATION_MAX_SKEW_SECS) {
+        st.err = "revocation_bad_skew"
         return false
     }
 
@@ -2793,33 +3178,26 @@ fn tls_client_handshake(mut st: TlsStream, host: str, cfg: TlsConfig, bind: bool
     match cfg.revocation {
         .None => {},
         .OCSPStapling => {
-            var staple = Bytes.new()
-            var saw_staple = false
-            if leaf_ext_off >= 0 && leaf_ext_len > 0 && leaf_ext_off + leaf_ext_len <= hs.len() {
-                var ep = leaf_ext_off
-                let eend = leaf_ext_off + leaf_ext_len
-                while ep < eend {
-                    if ep + 4 > eend { st.err = "ocsp_malformed_response"; return false }
-                    let et = hs.read_u16_be(ep)
-                    let el = hs.read_u16_be(ep + 2)
-                    ep += 4
-                    if ep + el > eend { st.err = "ocsp_malformed_response"; return false }
-                    if et == EXT_STATUS_REQUEST {
-                        if saw_staple { st.err = "ocsp_malformed_response"; return false }
-                        saw_staple = true
-                        staple = hs.slice_copy(ep, el)
-                    }
-                    ep += el
-                }
+            let ores = tls_check_ocsp_revocation(cfg, hs, leaf_ext_off, leaf_ext_len, chain_der, chain_offs, chain_lens)
+            if !ores.valid {
+                st.err = ores.err
+                return false
             }
-            if !saw_staple {
-                st.err = "ocsp_no_response"
+        },
+        .OCSPStaplingCRL => {
+            let ores = tls_check_ocsp_revocation(cfg, hs, leaf_ext_off, leaf_ext_len, chain_der, chain_offs, chain_lens)
+            if !ores.valid {
+                st.err = ores.err
+                return false
+            }
+            if cfg.crl_der.len() == 0 {
+                st.err = "crl_no_input"
                 return false
             }
             let issuer = tls_leaf_issuer(chain_der, chain_offs, chain_lens, cfg.ca_pem)
-            let ores = tls_verify_stapled_ocsp(staple, issuer, leaf)
-            if !ores.valid {
-                st.err = ores.err
+            let cres = verify_crl(cfg.crl_der, issuer, leaf, time.unix_sec(), cfg.revocation_skew_secs)
+            if !cres.valid {
+                st.err = cres.err
                 return false
             }
         },
