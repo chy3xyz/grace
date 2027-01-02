@@ -294,7 +294,16 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
             if lgaps.len() > 0 {
                 io.eprintln("hint[grant_lock_attestation]: run `grace pkg lock` to content-pin every Grant.via hop (sha256 digest + 40-character git SHA) in grace.lock, then re-run `grace audit --strict-prod`")
             }
-            if gaps.len() > 0 || lgaps.len() > 0 { return 1 }
+            let ggaps = pkg_ast_grant_graph_gaps_ex(pkg_ast, pkg_root, false)
+            var ggi: i64 = 0
+            while ggi < ggaps.len() {
+                io.eprintln(str.concat("error[grant_graph_mismatch]: ", ggaps.get(ggi)))
+                ggi += 1
+            }
+            if ggaps.len() > 0 {
+                io.eprintln("hint[grant_graph_mismatch]: every actual cross-package transitive `use` import must be covered by an exact-chain Grant.via; add the missing grant or remove the import, then run `grace pkg lock`. Use `grace pkg verify --grant-graph` to also reject declared-but-unused grants")
+            }
+            if gaps.len() > 0 || lgaps.len() > 0 || ggaps.len() > 0 { return 1 }
         }
     } else if strict_prod {
         io.eprintln("error[strict_prod]: no package.grace found for production audit")
