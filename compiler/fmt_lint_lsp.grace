@@ -269,14 +269,17 @@ pub fn cmd_audit(path: str, strict_ffi: bool, strict_prod: bool) -> i64 with fs.
         else if rpol == PKG_REVOCATION_OCSP_STAPLING { println("  [MANIFEST] revocation: .OCSPStapling") }
         else { println("  [MANIFEST] revocation: .None") }
         if strict_prod {
+            let uses_tls = g_mod_by_key.contains("std.tls") || g_mod_by_key.contains("std.http")
             if rpol == PKG_REVOCATION_OCSP_STAPLING_CRL {
                 io.eprintln("hint[revocation_policy]: `.OCSPStaplingCRL` requires explicit `TlsConfig.with_revocation_skew` plus caller-provided CRL/OCSP DER (`with_crl_der` / `with_prefetched_ocsp_der`); std.tls performs zero implicit fetches or caching")
             } else if rpol == PKG_REVOCATION_OCSP_STAPLING {
                 io.eprintln("hint[revocation_policy]: `.OCSPStapling` requires explicit `TlsConfig.with_revocation_skew` and a server-stapled RFC 6960 response (or caller-provided `with_prefetched_ocsp_der`); no implicit live lookup")
+            } else if uses_tls {
+                io.eprintln("hint[revocation_policy]: program uses std.tls/std.http with `revocation: .None` (revoked-but-unexpired certs are accepted); set `revocation: .OCSPStapling | .OCSPStaplingCRL` and opt in explicitly in `TlsConfig`")
             } else {
-                io.eprintln("hint[revocation_policy]: revocation defaults to `.None` (zero cost; revoked-but-unexpired certs are accepted); set `revocation: .OCSPStapling | .OCSPStaplingCRL` and opt in explicitly in `TlsConfig` to enforce revocation")
+                io.eprintln("hint[revocation_policy]: revocation defaults to `.None` (zero cost; no std.tls/std.http import detected); set `revocation: .OCSPStapling | .OCSPStaplingCRL` when enabling TLS")
             }
-            let gaps = pkg_ast_prod_gaps(pkg_root, pkg_ast)
+            let gaps = pkg_ast_prod_gaps_for(pkg_root, pkg_ast, uses_tls)
             var pi: i64 = 0
             while pi < gaps.len() {
                 io.eprintln(str.concat("error[strict_prod]: missing production guardrail: ", gaps.get(pi)))

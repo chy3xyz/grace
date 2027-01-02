@@ -1090,7 +1090,12 @@ pub fn pkg_read_revocation_policy(pkg_root: str) -> i64 with fs.Read {
 
 /// Returns the list of missing production guardrails for a parsed `package.grace`.
 /// An empty list means the manifest passes `grace audit --strict-prod`.
-pub fn pkg_ast_prod_gaps(pkg_root: str, ast: PkgAst) -> StrVec {
+/// When `uses_tls` is true (the audited program transitively imports `std.tls`
+/// or `std.http`), an explicit `revocation: .OCSPStapling | .OCSPStaplingCRL`
+/// policy is required (both omitted `revocation:` and explicit `.None` fail
+/// closed). When `uses_tls` is false, omitted and explicit `.None` are treated
+/// identically (zero default cost).
+pub fn pkg_ast_prod_gaps_for(pkg_root: str, ast: PkgAst, uses_tls: bool) -> StrVec {
     var gaps = StrVec.new()
     if str.len(pkg_root) == 0 {
         gaps.push("no package.grace found")
@@ -1116,12 +1121,11 @@ pub fn pkg_ast_prod_gaps(pkg_root: str, ast: PkgAst) -> StrVec {
     if !str.eq(h, "Secure") {
         gaps.push("`hash: .Secure` (keyed HashDoS-resistant maps)")
     }
-    // Explicit `.None` is an auditable opt-out gap under `--strict-prod` (same tier as
-    // `arith: .Wrap` / `hash: .Fast`): revoked-but-unexpired certificates remain accepted.
-    // An omitted field stays v0.5.7-compatible (default `.None`, zero cost, non-fatal hint).
-    let r = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "revocation")))
-    if str.eq(r, "None") {
-        gaps.push("`revocation: .OCSPStapling | .OCSPStaplingCRL` (explicit certificate revocation policy)")
+    if uses_tls {
+        let r = pkg_ast_read_revocation_policy(ast)
+        if r == PKG_REVOCATION_NONE {
+            gaps.push("`revocation: .OCSPStapling | .OCSPStaplingCRL` (explicit TLS certificate revocation policy)")
+        }
     }
     let deps = pkg_ast_field(ast, root, "deps")
     if deps >= 0 {
@@ -1142,6 +1146,10 @@ pub fn pkg_ast_prod_gaps(pkg_root: str, ast: PkgAst) -> StrVec {
         }
     }
     gaps
+}
+
+pub fn pkg_ast_prod_gaps(pkg_root: str, ast: PkgAst) -> StrVec {
+    pkg_ast_prod_gaps_for(pkg_root, ast, false)
 }
 
 pub fn pkg_prod_gaps(pkg_root: str) -> StrVec with fs.Read {
