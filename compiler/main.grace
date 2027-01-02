@@ -333,7 +333,7 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
         let _ = sys.unset_env("GRACE_TEST_FILTER")
         if !had_nocache { let _ = sys.unset_env("GRACE_NO_CACHE") }
     }
-    if rc != 0 && str.len(seed_str) > 0 {
+    if rc != 0 && diag_error_count() == 0 && str.len(seed_str) > 0 {
         io.eprintln(str.concat("replay failing seed with: grace test ", str.concat(path, str.concat(" --replay ", seed_str))))
     }
     if str.len(seed_str) > 0 { let _ = sys.unset_env("GRACE_TEST_SEED") }

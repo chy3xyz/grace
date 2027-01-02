@@ -2957,18 +2957,55 @@ pub fn diag_render_all(src: str, file_path: str) -> str {
     sb.finish()
 }
 
+/// Returns the byte length (1..4) of a well-formed RFC 3629 UTF-8 sequence
+/// starting at `s[i]` within `s[0..n)`, or `0` if `s[i]` is invalid (rejecting
+/// overlong encodings, UTF-16 surrogates U+D800..U+DFFF, truncated sequences,
+/// stray continuations, and codepoints > U+10FFFF).
+fn diag_utf8_seq_len(s: str, i: i64, n: i64) -> i64 {
+    if i < 0 || i >= n { return 0 }
+    let c = str.byte_at(s, i)
+    if c < 0 { return 0 }
+    if c < 0x80 { return 1 }
+    if (c & 0xE0) == 0xC0 {
+        if c < 0xC2 || i + 1 >= n { return 0 }
+        let b1 = str.byte_at(s, i + 1)
+        if (b1 & 0xC0) != 0x80 { return 0 }
+        return 2
+    }
+    if (c & 0xF0) == 0xE0 {
+        if i + 2 >= n { return 0 }
+        let b1 = str.byte_at(s, i + 1)
+        let b2 = str.byte_at(s, i + 2)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return 0 }
+        if c == 0xE0 && b1 < 0xA0 { return 0 }
+        if c == 0xED && b1 >= 0xA0 { return 0 }
+        return 3
+    }
+    if (c & 0xF8) == 0xF0 {
+        if i + 3 >= n { return 0 }
+        let b1 = str.byte_at(s, i + 1)
+        let b2 = str.byte_at(s, i + 2)
+        let b3 = str.byte_at(s, i + 3)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return 0 }
+        if c == 0xF0 && b1 < 0x90 { return 0 }
+        if c > 0xF4 || (c == 0xF4 && b1 > 0x8F) { return 0 }
+        return 4
+    }
+    0
+}
+
 fn diag_json_escape(s: str) -> str {
     let n = str.len(s)
     var sb = StringBuilder.with_capacity(n + 16)
     var i: i64 = 0
     while i < n {
         let c = str.byte_at(s, i)
-        if c == 34 { sb.push_str("\\\"") }
-        else if c == 92 { sb.push_str("\\\\") }
-        else if c == 10 { sb.push_str("\\n") }
-        else if c == 13 { sb.push_str("\\r") }
-        else if c == 9 { sb.push_str("\\t") }
-        else if c < 32 {
+        if c == 34 { sb.push_str("\\\""); i += 1 }
+        else if c == 92 { sb.push_str("\\\\"); i += 1 }
+        else if c == 10 { sb.push_str("\\n"); i += 1 }
+        else if c == 13 { sb.push_str("\\r"); i += 1 }
+        else if c == 9 { sb.push_str("\\t"); i += 1 }
+        else if c >= 0 && c < 32 {
             sb.push_str("\\u00")
             let hi = c >> 4
             let lo = c & 15
@@ -2978,8 +3015,28 @@ fn diag_json_escape(s: str) -> str {
             if lo < 10 { lc = 48 + lo } else { lc = 87 + lo }
             sb.push_byte(hc)
             sb.push_byte(lc)
-        } else { sb.push_byte(c) }
-        i += 1
+            i += 1
+        } else if c < 0x80 {
+            sb.push_byte(c)
+            i += 1
+        } else {
+            let seq = diag_utf8_seq_len(s, i, n)
+            if seq >= 2 {
+                var k: i64 = 0
+                while k < seq {
+                    sb.push_byte(str.byte_at(s, i + k))
+                    k += 1
+                }
+                i += seq
+            } else {
+                // Sanitize invalid UTF-8 bytes to U+FFFD (UTF-8: 0xEF 0xBF 0xBD),
+                // matching `std.rt_json_write.json_utf8_lossy`.
+                sb.push_byte(0xEF)
+                sb.push_byte(0xBF)
+                sb.push_byte(0xBD)
+                i += 1
+            }
+        }
     }
     sb.finish()
 }
@@ -2999,9 +3056,15 @@ fn diag_json_snippet(use_src: str, line_st: i64, line_en: i64) -> str {
         if ch == 10 || ch == 13 || ch == 32 || ch == 9 { end -= 1 } else { break }
     }
     if end - st > 200 {
-        var ce = st + 200
-        while ce > st && (str.byte_at(use_src, ce) & 0xC0) == 0x80 { ce -= 1 }
-        end = ce
+        let lim = st + 200
+        var pos = st
+        while pos < lim {
+            let seq = diag_utf8_seq_len(use_src, pos, end)
+            let step = if seq > 0 { seq } else { 1 }
+            if pos + step > lim { break }
+            pos += step
+        }
+        end = pos
     }
     if end <= st { return "" }
     str.slice(use_src, st, end)

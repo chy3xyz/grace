@@ -105,3 +105,5 @@ The entire [Grace Standard Library API Reference](../std/index.html) (58 modules
 | `grace check file.grace` | Fast parse + type/borrow/effect/DBM verification with exact source spans |
 | `grace repl` | Interactive native-compiled Grace REPL |
 | `grace lsp` | JSON-RPC 2.0 Language Server (v0.4.0): package-policy-aware diagnostics, incremental `textDocumentSync: 2`, full-document formatting, document symbols, go-to-definition, hover, prefix completion, single-document rename (skipping comments/strings), `textDocument/references` (honoring `includeDeclaration` and skipping comments/strings) and `workspace/symbol` over open documents |
+
+Pass `--message-format=json` (or `--message-format json`) to `grace check`, `grace lint`, or `grace test` to print `grace-diagnostic-v1` JSON Lines on stderr while keeping stdout (`ok:` and test output) unchanged. See [the build guide](./guide-build.md).

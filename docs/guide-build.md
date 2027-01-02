@@ -58,7 +58,21 @@ Every native build parses the reachable sources and runs semantic checks. The co
 
 The executable key also includes the target triple, optimization level, checked arithmetic, proof verification and test mode. Editing a private function body or replacing an `include_str` file with different text of the same length invalidates both kinds of entry. Changing only `-o` allows executable reuse.
 
-### Machine-readable diagnostics (`--message-format=json`)
+| Variable | Use |
+| --- | --- |
+| `GRACE_CACHE_DIR` | Choose a private cache directory. Common defaults are `$XDG_CACHE_HOME/grace` and `$HOME/.cache/grace`. |
+| `GRACE_CACHE_TRACE=1` | Print `check cache hit` or `native cache hit` and the entry path to standard error on successful reuse. |
+| `GRACE_NO_CACHE=1` | Bypass the check and executable caches. Unset the variable to restore caching. |
+
+```sh
+GRACE_CACHE_DIR="$PWD/build/cache" grace build main.grace -o build/app
+GRACE_CACHE_DIR="$PWD/build/cache" GRACE_CACHE_TRACE=1 grace build main.grace -o build/copy
+GRACE_NO_CACHE=1 grace build main.grace -o build/fresh
+```
+
+An unreadable or damaged entry causes Grace to repeat the check or build. Keep the directory writable only by trusted users because it contains executable code. MIR dumps, supercompilation, REPL evaluations and browser output bypass the executable cache.
+
+## Machine-readable diagnostics (`--message-format=json`)
 
 Pass `--message-format=json` (or `--message-format json`) to `grace check`, `build`, `run`, `test`, `lint` or `opt-check` to print diagnostics as JSON Lines on stderr. `stdout` and exit codes keep their usual meaning, so programs and test runners are unaffected. Each stderr line is one self-contained record:
 
@@ -79,21 +93,7 @@ Pass `--message-format=json` (or `--message-format json`) to `grace check`, `bui
 | `snippet` | The `line` source text with trailing whitespace trimmed and leading indentation kept, capped at 200 bytes on a UTF-8 boundary |
 | `help` | The `= help:` text, or `""` |
 
-Lines on stderr that are not valid JSON are non-diagnostic failures (usage errors, unreadable files, traps). `--message-format=human` (the default) keeps the annotated source output. An unknown value exits `1` with `error: unknown message format`.
-
-| Variable | Use |
-| --- | --- |
-| `GRACE_CACHE_DIR` | Choose a private cache directory. Common defaults are `$XDG_CACHE_HOME/grace` and `$HOME/.cache/grace`. |
-| `GRACE_CACHE_TRACE=1` | Print `check cache hit` or `native cache hit` and the entry path to standard error on successful reuse. |
-| `GRACE_NO_CACHE=1` | Bypass the check and executable caches. Unset the variable to restore caching. |
-
-```sh
-GRACE_CACHE_DIR="$PWD/build/cache" grace build main.grace -o build/app
-GRACE_CACHE_DIR="$PWD/build/cache" GRACE_CACHE_TRACE=1 grace build main.grace -o build/copy
-GRACE_NO_CACHE=1 grace build main.grace -o build/fresh
-```
-
-An unreadable or damaged entry causes Grace to repeat the check or build. Keep the directory writable only by trusted users because it contains executable code. MIR dumps, supercompilation, REPL evaluations and browser output bypass the executable cache.
+Lines on stderr that are not valid JSON are non-diagnostic failures (usage errors, unreadable files, manifest load failures, traps). `--message-format=human` (the default) keeps the annotated source output. An unknown value exits `1` with `error: unknown message format`.
 
 ## Native targets
 

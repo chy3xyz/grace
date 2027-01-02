@@ -671,6 +671,114 @@ test "grace check --message-format=json emits grace-diagnostic-v1 JSON Lines on 
     assert(sys.exec_capture(a7) == 1)
     assert(sys.last_stderr().contains("error[type_mismatch]: type mismatch"))
     assert(!sys.last_stderr().contains("grace-diagnostic-v1"))
+
+    // 6. Multi-file JSON spans point `file` to the imported `sub.grace` for both warning and error.
+    let mf_dir = fs.path_join(base, "mf")
+    assert(fs.mkdir_all(mf_dir))
+    let sub_f = fs.path_join(mf_dir, "sub.grace")
+    let entry_f = fs.path_join(mf_dir, "entry.grace")
+    assert(fs.write_text(sub_f, "@deprecated(\"avoid sub_old\")\npub fn sub_old() -> i64 { 1 }\npub fn sub_run() -> i64 {\n    let v = sub_old()\n    let bad: str = v\n    v\n}\n"))
+    assert(fs.write_text(entry_f, "use sub\nfn main() { println(sub.sub_run()) }\n"))
+    var a8 = StrVec.new()
+    a8.push(grace_bin); a8.push("check"); a8.push(entry_f); a8.push("--message-format=json")
+    assert(sys.exec_capture(a8) == 1)
+    let err_mf = sys.last_stderr()
+    assert(str.is_valid_utf8(err_mf))
+    let mf_lines = str.split(str.trim(err_mf), "\n")
+    assert(mf_lines.len() >= 2)
+    var saw_sub_warn = false
+    var saw_sub_err = false
+    var mfi: i64 = 0
+    while mfi < mf_lines.len() {
+        let ln = mf_lines.get(mfi)
+        assert(json.validate(ln))
+        if ln.contains("\"severity\":\"warning\"") && ln.contains("\"code\":\"deprecated\"") && ln.contains("sub.grace\"") && ln.contains("\"line\":4") {
+            saw_sub_warn = true
+        }
+        if ln.contains("\"severity\":\"error\"") && ln.contains("\"code\":\"type_mismatch\"") && ln.contains("sub.grace\"") && ln.contains("\"line\":5") {
+            saw_sub_err = true
+        }
+        mfi += 1
+    }
+    assert(saw_sub_warn)
+    assert(saw_sub_err)
+
+    // 7. JSON escaping of `"`, `\`, `\t`, control chars < 0x20, valid 2/3/4-byte UTF-8,
+    //    raw invalid UTF-8 bytes (0xFF 0xFE 0x80, overlong, surrogate, >U+10FFFF),
+    //    and 200-byte UTF-8 boundary snippet truncation all yield strictly valid UTF-8 JSON.
+    let esc_f = fs.path_join(base, "esc.grace")
+    var esc_b = Bytes.from_str("fn main() {\n\tlet x: str = 1 // quote \" slash \\ ctrl ")
+    esc_b.push(1)
+    esc_b.push(27)
+    esc_b.push_str(" utf8 caf\xC3\xA9 \xE4\xB8\xAD \xF0\x9F\x9A\x80 raw ")
+    esc_b.push(0xFF); esc_b.push(0xFE); esc_b.push(0x80)
+    esc_b.push(0xC0); esc_b.push(0xAF)
+    esc_b.push(0xED); esc_b.push(0xA0); esc_b.push(0x80)
+    esc_b.push(0xF4); esc_b.push(0x90); esc_b.push(0x80); esc_b.push(0x80)
+    esc_b.push_str("\n    println(x)\n}\n")
+    assert(fs.write_bytes(esc_f, esc_b))
+    var a9 = StrVec.new()
+    a9.push(grace_bin); a9.push("check"); a9.push(esc_f); a9.push("--message-format=json")
+    assert(sys.exec_capture(a9) == 1)
+    let err_esc = sys.last_stderr()
+    assert(str.is_valid_utf8(err_esc))
+    assert(json.validate(err_esc))
+    assert(err_esc.contains("\"snippet\":\"\\tlet x: str = 1 // quote \\\" slash \\\\ ctrl \\u0001\\u001b utf8 caf\xC3\xA9 \xE4\xB8\xAD \xF0\x9F\x9A\x80 raw \xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\""))
+
+    // 200-byte snippet cap with a 4-byte UTF-8 sequence straddling byte 200 (198..202).
+    let long_f = fs.path_join(base, "long_utf8.grace")
+    var long_sb = StringBuilder.with_capacity(280)
+    long_sb.push_str("fn main() {\n    let x: str = 1 // ")
+    var pad: i64 = 0
+    while pad < 176 { long_sb.push_byte(97); pad += 1 }
+    long_sb.push_str("\xF0\x9F\x9A\x80tail\n    println(x)\n}\n")
+    assert(fs.write_text(long_f, long_sb.finish()))
+    var a9b = StrVec.new()
+    a9b.push(grace_bin); a9b.push("check"); a9b.push(long_f); a9b.push("--message-format=json")
+    assert(sys.exec_capture(a9b) == 1)
+    let err_long = sys.last_stderr()
+    assert(str.is_valid_utf8(err_long))
+    assert(json.validate(err_long))
+    assert(!err_long.contains("tail"))
+    assert(!err_long.contains("\xF0\x9F\x9A\x80"))
+    assert(!err_long.contains("\xEF\xBF\xBD"))
+    assert(err_long.contains("aaaa\",\"help\":\"\""))
+
+    // 8. Repeated cached warning runs produce identical JSON Lines.
+    let cache_dir = fs.path_join(base, "cache")
+    assert(fs.mkdir_all(cache_dir))
+    let had_cache_dir = sys.has_env("GRACE_CACHE_DIR")
+    let prev_cache_dir = sys.env("GRACE_CACHE_DIR") ?? ""
+    let had_no_cache = sys.has_env("GRACE_NO_CACHE")
+    let prev_no_cache = sys.env("GRACE_NO_CACHE") ?? ""
+    defer {
+        if had_cache_dir { let _ = sys.set_env("GRACE_CACHE_DIR", prev_cache_dir) }
+        else { let _ = sys.unset_env("GRACE_CACHE_DIR") }
+        if had_no_cache { let _ = sys.set_env("GRACE_NO_CACHE", prev_no_cache) }
+        else { let _ = sys.unset_env("GRACE_NO_CACHE") }
+    }
+    let _ = sys.set_env("GRACE_CACHE_DIR", cache_dir)
+    let _ = sys.unset_env("GRACE_NO_CACHE")
+    var a10 = StrVec.new()
+    a10.push(grace_bin); a10.push("check"); a10.push(warn_f); a10.push("--message-format=json")
+    assert(sys.exec_capture(a10) == 0)
+    let warn_run1 = sys.last_stderr()
+    assert(str.is_valid_utf8(warn_run1))
+    assert(json.validate(warn_run1))
+    assert(sys.exec_capture(a10) == 0)
+    let warn_run2 = sys.last_stderr()
+    assert(str.eq(warn_run1, warn_run2))
+
+    // 9. `grace test err.grace --seed 42 --message-format=json` emits pure JSON Lines
+    //    without a trailing `replay failing seed` line on compile errors.
+    var a11 = StrVec.new()
+    a11.push(grace_bin); a11.push("test"); a11.push(bad_f); a11.push("--seed"); a11.push("42"); a11.push("--message-format=json")
+    assert(sys.exec_capture(a11) == 1)
+    let err_t = sys.last_stderr()
+    assert(str.is_valid_utf8(err_t))
+    assert(json.validate(err_t))
+    assert(err_t.contains("\"schema\":\"grace-diagnostic-v1\""))
+    assert(!err_t.contains("replay failing seed"))
 }
 
 struct Author {
