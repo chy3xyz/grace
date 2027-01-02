@@ -213,7 +213,7 @@ fn pk_ast_field_allowed(struct_name: str, key: str) -> bool {
             str.eq(key, "test_caps") || str.eq(key, "capabilities") || str.eq(key, "ffi") ||
             str.eq(key, "deps") || str.eq(key, "test_deps") || str.eq(key, "grants") ||
             str.eq(key, "arith") || str.eq(key, "hash") || str.eq(key, "backtrace") ||
-            str.eq(key, "revocation")
+            str.eq(key, "revocation") || str.eq(key, "debug") || str.eq(key, "sanitize")
     }
     if str.eq(struct_name, "Workspace") || str.eq(struct_name, "workspace") {
         return str.eq(key, "name") || str.eq(key, "members") || str.eq(key, "shared_lock")
@@ -728,6 +728,31 @@ fn pk_ast_validate_package(mut p: PkgAstParser, node: i64) {
                 pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `revocation` policy `", str.concat(vt, "`; expected `.None`, `.OCSPStapling`, or `.OCSPStaplingCRL`")))
                 return
             }
+        } else if str.eq(key, "debug") {
+            let vt = p.texts.get(vn)
+            let vs = pkg_ast_enum_short(vt)
+            if p.kinds[vn] != PKG_AST_ENUM || !(str.eq(vs, "None") || str.eq(vs, "LineTables")) {
+                pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `debug` policy `", str.concat(vt, "`; expected `.None` or `.LineTables`")))
+                return
+            }
+            if str.eq(vs, "LineTables") {
+                pk_ast_fail_at(mut p, p.lines[vn],
+                    "unsupported `debug: .LineTables`: DWARF `.debug_line`/`.debug_info` emission is not implemented; see docs/guide-build.md and run `grace debug capabilities`")
+                return
+            }
+        } else if str.eq(key, "sanitize") {
+            let vt = p.texts.get(vn)
+            let vs = pkg_ast_enum_short(vt)
+            if p.kinds[vn] != PKG_AST_ENUM || !(str.eq(vs, "None") || str.eq(vs, "Address") || str.eq(vs, "Undefined") || str.eq(vs, "Thread")) {
+                pk_ast_fail_at(mut p, p.lines[vn], str.concat("invalid `sanitize` policy `", str.concat(vt, "`; expected `.None`, `.Address`, `.Undefined`, or `.Thread`")))
+                return
+            }
+            if !str.eq(vs, "None") {
+                pk_ast_fail_at(mut p, p.lines[vn],
+                    str.concat("unsupported `sanitize: .", str.concat(vs,
+                        "`: ASan/UBSan/TSan instrumentation is not implemented; use `arith: .Trap` for checked arithmetic and run `grace debug capabilities`")))
+                return
+            }
         } else if str.eq(key, "deps") {
             pk_ast_validate_deps_map(mut p, vn, "deps")
         } else if str.eq(key, "test_deps") {
@@ -1086,6 +1111,33 @@ pub fn pkg_ast_read_revocation_policy(ast: PkgAst) -> i64 {
 
 pub fn pkg_read_revocation_policy(pkg_root: str) -> i64 with fs.Read {
     pkg_ast_read_revocation_policy(pkg_ast_load(pkg_root))
+}
+
+// Explicit debug/sanitize manifest posture (Zero Silent Cost: both default `.None`).
+// Unsupported values fail closed in the strict manifest AST parser.
+pub const PKG_DEBUG_NONE: i64        = 0
+pub const PKG_DEBUG_LINE_TABLES: i64 = 1
+pub const PKG_SANITIZE_NONE: i64     = 0
+pub const PKG_SANITIZE_ADDRESS: i64  = 1
+pub const PKG_SANITIZE_UNDEFINED: i64 = 2
+pub const PKG_SANITIZE_THREAD: i64   = 3
+
+pub fn pkg_ast_read_debug_policy(ast: PkgAst) -> i64 {
+    let root = pkg_ast_root(ast)
+    if root < 0 { return PKG_DEBUG_NONE }
+    let name = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "debug")))
+    if str.eq(name, "LineTables") { return PKG_DEBUG_LINE_TABLES }
+    PKG_DEBUG_NONE
+}
+
+pub fn pkg_ast_read_sanitize_policy(ast: PkgAst) -> i64 {
+    let root = pkg_ast_root(ast)
+    if root < 0 { return PKG_SANITIZE_NONE }
+    let name = pkg_ast_enum_short(pkg_ast_text(ast, pkg_ast_field(ast, root, "sanitize")))
+    if str.eq(name, "Address") { return PKG_SANITIZE_ADDRESS }
+    if str.eq(name, "Undefined") { return PKG_SANITIZE_UNDEFINED }
+    if str.eq(name, "Thread") { return PKG_SANITIZE_THREAD }
+    PKG_SANITIZE_NONE
 }
 
 /// Returns the list of missing production guardrails for a parsed `package.grace`.

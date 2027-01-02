@@ -200,11 +200,27 @@ fn doc_anchor_id(kind: str, name: str) -> str {
     str.concat(kind, str.concat("-", clean))
 }
 
-fn doc_extract_items(
+pub fn doc_extract_items(
     path: str, src: str, include_private: bool,
     mut kinds: StrVec, mut names: StrVec,
     mut sigs: StrVec, mut docs: StrVec, mut effs: StrVec,
     mut flags: Vec, mut lines: Vec
+) -> str {
+    var tiers = StrVec.with_capacity(kinds.len() + 16)
+    var deps = StrVec.with_capacity(kinds.len() + 16)
+    doc_extract_items_with_contract(path, src, include_private,
+        mut kinds, mut names, mut sigs, mut docs, mut effs, mut flags, mut lines,
+        mut tiers, mut deps)
+}
+
+// Same as `doc_extract_items`, plus one `@stable`/`@experimental`/`@internal`
+// tier string and one `"0"`/`"1"` deprecation flag per extracted item.
+pub fn doc_extract_items_with_contract(
+    path: str, src: str, include_private: bool,
+    mut kinds: StrVec, mut names: StrVec,
+    mut sigs: StrVec, mut docs: StrVec, mut effs: StrVec,
+    mut flags: Vec, mut lines: Vec,
+    mut tiers: StrVec, mut deps: StrVec
 ) -> str {
     let root = parse_single_file(path, src)
     let buf = Bytes.from_str(src)
@@ -229,6 +245,8 @@ fn doc_extract_items(
                     doc_record_source(buf, starts, mf, mut sigs, mut docs, mut lines)
                     effs.push(doc_collect_fn_effs_and_flags(mf, mpub))
                     flags.push(doc_fn_flags(mf, mpub))
+                    tiers.push(ast_api_tier(mf))
+                    deps.push(if ast_is_deprecated(mf) { "1" } else { "0" })
                 }
                 mi += 1
             }
@@ -244,6 +262,8 @@ fn doc_extract_items(
             doc_record_source(buf, starts, it, mut sigs, mut docs, mut lines)
             effs.push(doc_collect_fn_effs_and_flags(it, is_pub))
             flags.push(doc_fn_flags(it, is_pub))
+            tiers.push(ast_api_tier(it))
+            deps.push(if ast_is_deprecated(it) { "1" } else { "0" })
         } else if k == NK_EFFECT || k == NK_TRAIT || k == NK_STRUCT || k == NK_ENUM ||
             k == NK_CONST || k == NK_STATIC || k == NK_TYPE_ALIAS
         {
@@ -261,6 +281,8 @@ fn doc_extract_items(
             var fl: i64 = 0
             if is_pub { fl = DF_PUB }
             flags.push(fl)
+            tiers.push(ast_api_tier(it))
+            deps.push(if ast_is_deprecated(it) { "1" } else { "0" })
         }
         i += 1
     }
@@ -930,7 +952,7 @@ fn doc_strip_root(root_dir: str, full_path: str) -> str {
     str.concat(full_path, "")
 }
 
-fn doc_collect_dir(target_path: str, include_private: bool, mut files: StrVec, mut rels: StrVec) with fs.Read {
+pub fn doc_collect_dir(target_path: str, include_private: bool, mut files: StrVec, mut rels: StrVec) with fs.Read {
     // The std directory contains runtime modules and private implementations
     // alongside the public APIs. These filename conventions are local to std.
     // Explicit file requests and --private still allow inspecting them.

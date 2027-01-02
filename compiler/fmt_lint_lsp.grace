@@ -16,6 +16,7 @@ use compiler.checker.*
 use compiler.build_pipe.*
 use compiler.native.*
 use compiler.pkg.*
+use compiler.lsp_semantic.*
 
 fn fl_apply_pkg_ast(ast: PkgAst) {
     var caps = StrVec.new()
@@ -2004,7 +2005,476 @@ fn lsp_workspace_symbols(id: i64, query: str) with fs.Read {
     lsp_send(sb.finish())
 }
 
-pub fn cmd_lsp() -> i64 with fs.Read {
+
+// ---------------------------------------------------------------------------
+// Cross-package semantic LSP layer (AST declarations + `use` import graph)
+// ---------------------------------------------------------------------------
+
+static mut g_sem_syms: StrVec = 0
+static mut g_sem_imports: StrVec = 0
+static mut g_sem_files: StrVec = 0    // uri \t module
+static mut g_sem_canonical: StrVec = 0 // realpath \t uri
+static mut g_sem_init: i64 = 0
+static mut g_sem_active_uri: str = ""
+static mut g_sem_enabled: i64 = 0
+
+fn lsp_sem_ensure() {
+    if g_sem_init == 0 {
+        g_sem_syms = StrVec.with_capacity(256)
+        g_sem_imports = StrVec.with_capacity(64)
+        g_sem_files = StrVec.with_capacity(64)
+        g_sem_canonical = StrVec.with_capacity(64)
+        g_sem_init = 1
+    }
+}
+
+fn lsp_sem_module_for_uri(uri: str) -> str with fs.Read {
+    let path = lsp_uri_to_path(uri)
+    if str.len(path) == 0 { return "" }
+    let norm = str.replace_all(fs.realpath(path), "\\", "/")
+    let root = pkg_find_root(norm)
+    var rel = norm
+    if str.len(root) > 0 {
+        let rnorm = str.replace_all(fs.realpath(root), "\\", "/")
+        if str.starts_with(norm, rnorm) {
+            rel = str.slice(norm, str.len(rnorm) + 1, str.len(norm))
+        }
+    }
+    if str.ends_with(rel, ".grace") { rel = str.slice(rel, 0, str.len(rel) - 6) }
+    str.replace_all(rel, "/", ".")
+}
+
+/// Rebuilds the bounded semantic index from open buffers and package files.
+/// Deduplicates by canonical realpath while preserving the first-seen client
+/// URI spelling. Deterministic; never reads the environment or spawns threads.
+fn lsp_sem_build(active_uri: str) with fs.Read {
+    lsp_sem_ensure()
+    g_sem_syms.clear()
+    g_sem_imports.clear()
+    g_sem_files.clear()
+    g_sem_canonical.clear()
+    let uris = lsp_ref_doc_uris(active_uri)
+    var ui: i64 = 0
+    while ui < uris.len() && ui < 260 && g_sem_syms.len() < 12000 {
+        let u = uris.get(ui)
+        let path = lsp_uri_to_path(u)
+        let real = if str.len(path) > 0 { fs.realpath(path) } else { u }
+        var dup = false
+        var ci: i64 = 0
+        while ci < g_sem_canonical.len() {
+            if str.eq(lsp_sem_field(g_sem_canonical.get(ci), 0), real) { dup = true; break }
+            ci += 1
+        }
+        if !dup {
+            let dr = lsp_doc_get(u)
+            if dr.0 {
+                let module = lsp_sem_module_for_uri(u)
+                if str.len(module) > 0 {
+                    g_sem_canonical.push(str.concat(real, str.concat("\t", u)))
+                    g_sem_files.push(str.concat(u, str.concat("\t", module)))
+                    sem_index_file(u, module, dr.1, mut g_sem_syms, mut g_sem_imports)
+                }
+            }
+        }
+        ui += 1
+    }
+    g_sem_imports = sem_normalize_imports(mut g_sem_syms, mut g_sem_imports)
+}
+
+fn lsp_sem_file_module(uri: str) -> str {
+    var i: i64 = 0
+    while i < g_sem_files.len() {
+        let rec = g_sem_files.get(i)
+        let u = str.slice(rec, 0, str.find(rec, "\t"))
+        if str.eq(u, uri) { return str.slice(rec, str.find(rec, "\t") + 1, str.len(rec)) }
+        i += 1
+    }
+    ""
+}
+
+fn lsp_sem_field(rec: str, idx: i64) -> str {
+    let parts = str.split(rec, "\t")
+    if idx < 0 || idx >= parts.len() { return "" }
+    parts.get(idx)
+}
+
+/// Extracts the identifier at a UTF-16 column plus its immediate `.` qualifier.
+fn lsp_sem_word_at(src: str, line: i64, col: i64) -> (str, str, i64) {
+    let b = lsp_line_bounds(src, line)
+    if b.0 < 0 { return ("", "", 0) }
+    let raw = str.slice(src, b.0, b.1)
+    let bc = lsp_utf16_to_byte_col(raw, col)
+    let n = str.len(raw)
+    if bc < 0 || bc > n { return ("", "", 0) }
+    var st = bc
+    if st == n || !lsp_is_ident_char(str.byte_at(raw, st)) {
+        if st > 0 && lsp_is_ident_char(str.byte_at(raw, st - 1)) { st -= 1 }
+        else { return ("", "", 0) }
+    }
+    var s = st
+    while s > 0 && lsp_is_ident_char(str.byte_at(raw, s - 1)) { s -= 1 }
+    var e = st
+    while e < n && lsp_is_ident_char(str.byte_at(raw, e)) { e += 1 }
+    let word = str.slice(raw, s, e)
+    var qual = ""
+    if s > 1 && str.byte_at(raw, s - 1) == 46 {
+        var qe = s - 1
+        var qs = qe
+        while qs > 0 && lsp_is_ident_char(str.byte_at(raw, qs - 1)) { qs -= 1 }
+        if qs < qe { qual = str.slice(raw, qs, qe) }
+    }
+    (word, qual, s)
+}
+
+fn lsp_sem_valid_word(src: str, line: i64, col: i64) -> (str, str) {
+    let (word, qual, _) = lsp_sem_word_at(src, line, col)
+    if str.len(word) == 0 || !lsp_valid_rename_name(word) || lsp_is_keyword(word) { return ("", "") }
+    (word, qual)
+}
+
+fn lsp_sem_resolve_at(uri: str, src: str, line: i64, col: i64) -> str {
+    let (word, qual) = lsp_sem_valid_word(src, line, col)
+    if str.len(word) == 0 { return "" }
+    let module = lsp_sem_file_module(uri)
+    sem_resolve(uri, module, word, qual, mut g_sem_syms, mut g_sem_imports)
+}
+
+fn lsp_sem_ambiguous_at(uri: str, src: str, line: i64, col: i64) -> bool {
+    let (word, qual) = lsp_sem_valid_word(src, line, col)
+    if str.len(word) == 0 { return false }
+    let module = lsp_sem_file_module(uri)
+    sem_is_ambiguous(uri, module, word, qual, mut g_sem_syms, mut g_sem_imports)
+}
+
+fn lsp_sem_null_result(id: i64) {
+    var sb = StringBuilder.with_capacity(64)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":null}")
+    lsp_send(sb.finish())
+}
+
+/// Emits a `Location` JSON object for a canonical semantic symbol key.
+/// Returns true only if the key resolves to a real declaration in the index.
+fn lsp_sem_definition(id: i64, uri: str, src: str, line: i64, col: i64) -> bool with fs.Read {
+    if lsp_sem_ambiguous_at(uri, src, line, col) {
+        lsp_sem_null_result(id)
+        return true
+    }
+    let key = lsp_sem_resolve_at(uri, src, line, col)
+    if str.len(key) == 0 { return false }
+    let rec = sem_decl_record(mut g_sem_syms, key)
+    if str.len(rec) == 0 { return false }
+    let duri = lsp_sem_field(rec, 0)
+    let dline = str.parse_i64_or(lsp_sem_field(rec, 5), 0)
+    let dcol = str.parse_i64_or(lsp_sem_field(rec, 6), 0)
+    let dr = lsp_doc_get(duri)
+    let wlen = str.len(lsp_sem_field(rec, 3))
+    var sb = StringBuilder.with_capacity(256)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":{\"uri\":\"")
+    sb.push_str(lsp_json_escape(duri))
+    sb.push_str("\",\"range\":{\"start\":{\"line\":")
+    sb.push_i64(dline)
+    sb.push_str(",\"character\":")
+    sb.push_i64(dcol)
+    sb.push_str("},\"end\":{\"line\":")
+    sb.push_i64(dline)
+    sb.push_str(",\"character\":")
+    sb.push_i64(dcol + wlen)
+    sb.push_str("}}}}")
+    lsp_send(sb.finish())
+    true
+}
+
+// Returns tab-separated `line\tutf16_col\tword\tqualifier` for every identifier
+// outside comments and strings on one line (bounded to 2000 bytes).
+fn lsp_sem_line_tokens(raw: str, take st: LspScanState) -> (StrVec, LspScanState) {
+    var s = st
+    var toks = StrVec.with_capacity(16)
+    let n = str.len(raw)
+    if n > 2000 { return (toks, s) }
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(raw, i)
+        if s.comment_depth > 0 {
+            if c == 47 && i + 1 < n && str.byte_at(raw, i + 1) == 42 { s.comment_depth += 1; i += 2; continue }
+            if c == 42 && i + 1 < n && str.byte_at(raw, i + 1) == 47 { s.comment_depth -= 1; i += 2; continue }
+            i += 1; continue
+        }
+        if s.in_triple_str {
+            if c == 34 && i + 2 < n && str.byte_at(raw, i + 1) == 34 && str.byte_at(raw, i + 2) == 34 {
+                s.in_triple_str = false; i += 3; continue
+            }
+            i += 1; continue
+        }
+        if s.in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { s.in_str = false }
+            i += 1; continue
+        }
+        if c == 47 && i + 1 < n {
+            let nx = str.byte_at(raw, i + 1)
+            if nx == 47 { break }
+            if nx == 42 { s.comment_depth += 1; i += 2; continue }
+        }
+        if c == 34 {
+            if i + 2 < n && str.byte_at(raw, i + 1) == 34 && str.byte_at(raw, i + 2) == 34 {
+                s.in_triple_str = true; i += 3; continue
+            }
+            s.in_str = true; i += 1; continue
+        }
+        if c == 39 {
+            if i + 1 < n && str.byte_at(raw, i + 1) == 92 {
+                if i + 3 < n && str.byte_at(raw, i + 3) == 39 { i += 4; continue }
+            } else if i + 2 < n && str.byte_at(raw, i + 2) == 39 { i += 3; continue }
+        }
+        if lsp_is_ident_char(c) {
+            let s = i
+            while i < n && lsp_is_ident_char(str.byte_at(raw, i)) { i += 1 }
+            let word = str.slice(raw, s, i)
+            let qual = if s > 1 && str.byte_at(raw, s - 1) == 46 {
+                var qe = s - 1
+                var qs = qe
+                while qs > 0 && lsp_is_ident_char(str.byte_at(raw, qs - 1)) { qs -= 1 }
+                if qs < qe { str.slice(raw, qs, qe) } else { "" }
+            } else { "" }
+            toks.push(str.concat(str.from_i64(lsp_byte_to_utf16_col(raw, s)),
+                str.concat("\t", str.concat(word, str.concat("\t", qual)))))
+            continue
+        }
+        i += 1
+    }
+    (toks, s)
+}
+
+/// Collects all canonical references to `key` across the semantic index.
+/// Returns `line\tutf16_col\turi\tword_len` records; bounded to 500 hits.
+fn lsp_sem_collect_refs(key: str, include_decl: bool) -> StrVec with fs.Read {
+    var hits = StrVec.with_capacity(32)
+    var fi: i64 = 0
+    while fi < g_sem_files.len() && hits.len() < 500 {
+        let frec = g_sem_files.get(fi)
+        let tab = str.find(frec, "\t")
+        let u = str.slice(frec, 0, tab)
+        let module = str.slice(frec, tab + 1, str.len(frec))
+        let dr = lsp_doc_get(u)
+        if dr.0 {
+            let lines = str.split(dr.1, "\n")
+            var st = lsp_scan_state_new()
+            var li: i64 = 0
+            while li < lines.len() && hits.len() < 500 {
+                let raw = lines.get(li)
+                let (toks, next_st) = lsp_sem_line_tokens(raw, take st)
+                st = next_st
+                var ti: i64 = 0
+                while ti < toks.len() && hits.len() < 500 {
+                    let parts = str.split(toks.get(ti), "\t")
+                    let col = str.parse_i64_or(parts.get(0), 0)
+                    let word = parts.get(1)
+                    let qual = parts.get(2)
+                    let resolved = sem_resolve(u, module, word, qual, mut g_sem_syms, mut g_sem_imports)
+                    if str.eq(resolved, key) {
+                        let drec = sem_decl_record(mut g_sem_syms, key)
+                        let is_decl = str.eq(lsp_sem_field(drec, 0), u) &&
+                            str.eq(lsp_sem_field(drec, 5), str.from_i64(li)) &&
+                            str.eq(lsp_sem_field(drec, 6), str.from_i64(col))
+                        if include_decl || !is_decl {
+                            let wlen = str.len(word)
+                            hits.push(str.concat(str.from_i64(li), str.concat("\t", str.concat(str.from_i64(col),
+                                str.concat("\t", str.concat(u, str.concat("\t", str.from_i64(wlen))))))))
+                        }
+                    }
+                    ti += 1
+                }
+                li += 1
+            }
+        }
+        fi += 1
+    }
+    hits
+}
+
+/// Semantic `textDocument/references`: resolves the canonical cross-package
+/// symbol key instead of matching bare words. Returns false to allow lexical
+/// fallback when the cursor cannot be resolved semantically.
+fn lsp_sem_references(id: i64, uri: str, src: str, line: i64, col: i64,
+                      include_decl: bool) -> bool with fs.Read {
+    if lsp_sem_ambiguous_at(uri, src, line, col) {
+        var sb = StringBuilder.with_capacity(64)
+        sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        sb.push_i64(id)
+        sb.push_str(",\"result\":[]}")
+        lsp_send(sb.finish())
+        return true
+    }
+    let key = lsp_sem_resolve_at(uri, src, line, col)
+    if str.len(key) == 0 { return false }
+    let hits = lsp_sem_collect_refs(key, include_decl)
+    var sb = StringBuilder.with_capacity(512)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":[")
+    var i: i64 = 0
+    while i < hits.len() {
+        if i > 0 { sb.push_byte(44) }
+        let h = str.split(hits.get(i), "\t")
+        let hline = h.get(0)
+        let hcol = h.get(1)
+        let huri = h.get(2)
+        let hend = str.from_i64(str.parse_i64_or(h.get(1), 0) + str.parse_i64_or(h.get(3), 0))
+        sb.push_str("{\"uri\":\"")
+        sb.push_str(lsp_json_escape(huri))
+        sb.push_str("\",\"range\":{\"start\":{\"line\":")
+        sb.push_str(hline)
+        sb.push_str(",\"character\":")
+        sb.push_str(hcol)
+        sb.push_str("},\"end\":{\"line\":")
+        sb.push_str(hline)
+        sb.push_str(",\"character\":")
+        sb.push_str(hend)
+        sb.push_str("}}}")
+        i += 1
+    }
+    sb.push_str("]}")
+    lsp_send(sb.finish())
+    true
+}
+
+/// Semantic `textDocument/rename`: rewrites every canonical reference across
+/// indexed open and package files; never fabricates edits on ambiguity.
+fn lsp_sem_rename(id: i64, uri: str, src: str, line: i64, col: i64,
+                  new_name: str) -> bool with fs.Read {
+    if !lsp_valid_rename_name(new_name) || lsp_is_keyword(new_name) { return false }
+    if lsp_sem_ambiguous_at(uri, src, line, col) {
+        var sb = StringBuilder.with_capacity(80)
+        sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        sb.push_i64(id)
+        sb.push_str(",\"result\":{\"changes\":{}}}")
+        lsp_send(sb.finish())
+        return true
+    }
+    let key = lsp_sem_resolve_at(uri, src, line, col)
+    if str.len(key) == 0 { return false }
+    let hits = lsp_sem_collect_refs(key, true)
+    if hits.len() == 0 { return false }
+    var sb = StringBuilder.with_capacity(512)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":{\"changes\":{")
+    var emitted = 0
+    var fi: i64 = 0
+    while fi < g_sem_files.len() {
+        let frec = g_sem_files.get(fi)
+        let tab = str.find(frec, "\t")
+        let u = str.slice(frec, 0, tab)
+        var edits = StrVec.with_capacity(16)
+        var hi: i64 = 0
+        while hi < hits.len() {
+            let h = str.split(hits.get(hi), "\t")
+            if str.eq(h.get(2), u) { edits.push(hits.get(hi)) }
+            hi += 1
+        }
+        if edits.len() > 0 {
+            if emitted > 0 { sb.push_byte(44) }
+            sb.push_str("\"")
+            sb.push_str(lsp_json_escape(u))
+            sb.push_str("\":[")
+            var ei: i64 = 0
+            while ei < edits.len() {
+                if ei > 0 { sb.push_byte(44) }
+                let h = str.split(edits.get(ei), "\t")
+                let hend = str.from_i64(str.parse_i64_or(h.get(1), 0) + str.parse_i64_or(h.get(3), 0))
+                sb.push_str("{\"range\":{\"start\":{\"line\":")
+                sb.push_str(h.get(0))
+                sb.push_str(",\"character\":")
+                sb.push_str(h.get(1))
+                sb.push_str("},\"end\":{\"line\":")
+                sb.push_str(h.get(0))
+                sb.push_str(",\"character\":")
+                sb.push_str(hend)
+                sb.push_str("}},\"newText\":\"")
+                sb.push_str(lsp_json_escape(new_name))
+                sb.push_str("\"}")
+                ei += 1
+            }
+            sb.push_str("]")
+            emitted += 1
+        }
+        fi += 1
+    }
+    sb.push_str("}}}")
+    lsp_send(sb.finish())
+    true
+}
+
+/// Semantic `workspace/symbol`: searches canonical `module.name` declarations
+/// including tier and deprecation metadata, deduped and capped at 120.
+fn lsp_sem_workspace_symbols(id: i64, query: str) -> bool {
+    if g_sem_syms.len() == 0 { return false }
+    var sb = StringBuilder.with_capacity(1024)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":[")
+    var seen = StrVec.with_capacity(128)
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < g_sem_syms.len() && count < 120 {
+        let rec = g_sem_syms.get(i)
+        let key = lsp_sem_field(rec, 1)
+        let module = lsp_sem_field(rec, 2)
+        let name = lsp_sem_field(rec, 3)
+        let kind = lsp_sem_field(rec, 4)
+        let tier = lsp_sem_field(rec, 7)
+        let dep = str.eq(lsp_sem_field(rec, 8), "1")
+        if lsp_ws_symbol_match(module, query) || lsp_ws_symbol_match(name, query) ||
+           lsp_ws_symbol_match(key, query) {
+            var dup = false
+            var j: i64 = 0
+            while j < seen.len() {
+                if str.eq(seen.get(j), key) { dup = true; break }
+                j += 1
+            }
+            if !dup {
+                seen.push(key)
+                if count > 0 { sb.push_byte(44) }
+                sb.push_str("{\"name\":\"")
+                sb.push_str(lsp_json_escape(key))
+                sb.push_str("\",\"kind\":")
+                sb.push_i64(lsp_sym_kind(kind))
+                sb.push_str(",\"location\":{\"uri\":\"")
+                sb.push_str(lsp_json_escape(lsp_sem_field(rec, 0)))
+                sb.push_str("\",\"range\":{\"start\":{\"line\":")
+                sb.push_str(lsp_sem_field(rec, 5))
+                sb.push_str(",\"character\":")
+                sb.push_str(lsp_sem_field(rec, 6))
+                sb.push_str("},\"end\":{\"line\":")
+                sb.push_str(lsp_sem_field(rec, 5))
+                sb.push_str(",\"character\":")
+                sb.push_str(lsp_sem_field(rec, 6))
+                sb.push_str("}}},\"detail\":\"[")
+                sb.push_str(lsp_json_escape(tier))
+                sb.push_str("] ")
+                sb.push_str(lsp_json_escape(module))
+                if dep { sb.push_str(" (deprecated)") }
+                sb.push_str("\"}")
+                count += 1
+            }
+        }
+        i += 1
+    }
+    sb.push_str("]}")
+    lsp_send(sb.finish())
+    true
+}
+
+pub fn cmd_lsp(argc: i64) -> i64 with fs.Read {
+    var ai: i64 = 2
+    while ai < argc {
+        if str.eq(sys.arg(ai), "--semantic") { g_sem_enabled = 1 }
+        ai += 1
+    }
     loop {
         var content_len: i64 = 0
         loop {
@@ -2027,7 +2497,9 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             var resp = StringBuilder.with_capacity(256)
             resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             resp.push_i64(id)
-            resp.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"renameProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true,\"referencesProvider\":true,\"workspaceSymbolProvider\":true},\"serverInfo\":{\"name\":\"grace-lsp\",\"version\":\"0.4.0\"}}}")
+            resp.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"renameProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true,\"referencesProvider\":true,\"workspaceSymbolProvider\":true,\"experimental\":{\"semanticCrossPackage\":")
+            if g_sem_enabled == 1 { resp.push_str("true") } else { resp.push_str("false") }
+            resp.push_str("}},\"serverInfo\":{\"name\":\"grace-lsp\",\"version\":\"0.5.0\"}}}")
             lsp_send(resp.finish())
         } else if str.eq(method, "shutdown") {
             let id = doc.get_i64("id")
@@ -2043,6 +2515,7 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             if str.len(uri) > 0 {
                 let unesc = doc.get_path("params.textDocument.text")
                 lsp_doc_set(uri, unesc)
+                g_sem_active_uri = uri
                 lsp_publish_diags(uri, unesc)
             }
         } else if str.eq(method, "textDocument/didChange") {
@@ -2051,6 +2524,7 @@ pub fn cmd_lsp() -> i64 with fs.Read {
                 let prev = lsp_doc_get(uri)
                 let unesc = lsp_apply_content_changes(if prev.0 { prev.1 } else { "" }, doc)
                 lsp_doc_set(uri, unesc)
+                g_sem_active_uri = uri
                 lsp_publish_diags(uri, unesc)
             }
         } else if str.eq(method, "textDocument/didClose") {
@@ -2064,9 +2538,16 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             let uri = doc.get_path("params.textDocument.uri")
             let doc_res = lsp_doc_get(uri)
             let src = if doc_res.0 { doc_res.1 } else { "" }
-            lsp_symbol_result(method, doc.get_i64("id"), uri, src,
-                doc.get_path_i64("params.position.line"),
-                doc.get_path_i64("params.position.character"))
+            let line = doc.get_path_i64("params.position.line")
+            let col = doc.get_path_i64("params.position.character")
+            var done = false
+            if str.eq(method, "textDocument/definition") && g_sem_enabled == 1 {
+                lsp_sem_build(uri)
+                done = lsp_sem_definition(doc.get_i64("id"), uri, src, line, col)
+            }
+            if !done {
+                lsp_symbol_result(method, doc.get_i64("id"), uri, src, line, col)
+            }
         } else if str.eq(method, "textDocument/completion") {
             let uri = doc.get_path("params.textDocument.uri")
             let doc_res = lsp_doc_get(uri)
@@ -2078,21 +2559,42 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             let uri = doc.get_path("params.textDocument.uri")
             let doc_res = lsp_doc_get(uri)
             let src = if doc_res.0 { doc_res.1 } else { "" }
-            lsp_rename(doc.get_i64("id"), uri, src,
-                doc.get_path_i64("params.position.line"),
-                doc.get_path_i64("params.position.character"),
-                doc.get_path("params.newName"))
+            let line = doc.get_path_i64("params.position.line")
+            let col = doc.get_path_i64("params.position.character")
+            let new_name = doc.get_path("params.newName")
+            var done = false
+            if g_sem_enabled == 1 {
+                lsp_sem_build(uri)
+                done = lsp_sem_rename(doc.get_i64("id"), uri, src, line, col, new_name)
+            }
+            if !done {
+                lsp_rename(doc.get_i64("id"), uri, src, line, col, new_name)
+            }
         } else if str.eq(method, "textDocument/references") {
             let uri = doc.get_path("params.textDocument.uri")
             let doc_res = lsp_doc_get(uri)
             let src = if doc_res.0 { doc_res.1 } else { "" }
+            let line = doc.get_path_i64("params.position.line")
+            let col = doc.get_path_i64("params.position.character")
             let inc = doc.has_path("params.context.includeDeclaration") &&
                       doc.get_path_bool("params.context.includeDeclaration")
-            lsp_references(doc.get_i64("id"), uri, src,
-                doc.get_path_i64("params.position.line"),
-                doc.get_path_i64("params.position.character"), inc)
+            var done = false
+            if g_sem_enabled == 1 {
+                lsp_sem_build(uri)
+                done = lsp_sem_references(doc.get_i64("id"), uri, src, line, col, inc)
+            }
+            if !done {
+                lsp_references(doc.get_i64("id"), uri, src, line, col, inc)
+            }
         } else if str.eq(method, "workspace/symbol") {
-            lsp_workspace_symbols(doc.get_i64("id"), doc.get_path("params.query"))
+            var done = false
+            if g_sem_enabled == 1 {
+                lsp_sem_build(g_sem_active_uri)
+                done = lsp_sem_workspace_symbols(doc.get_i64("id"), doc.get_path("params.query"))
+            }
+            if !done {
+                lsp_workspace_symbols(doc.get_i64("id"), doc.get_path("params.query"))
+            }
         }
     }
     0

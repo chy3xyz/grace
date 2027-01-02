@@ -1249,17 +1249,19 @@ fn chk_warn_unused_value(mut c: ChkCtx, e: i64, ty: i64, tnode: i64, tup: i64, i
     c_diag_warn(mut c, "unused_value", msg, g_n_start[e], g_n_end[e], help)
 }
 
-// Emit `warning[deprecated]` at a reference site for a declaration annotated
-// with `@deprecated`. Warnings are non-fatal (`unused_value` parity), only
-// reported for user project modules, and suppressed when the enclosing
-// function/item is itself `@deprecated` or compiler-synthesized `__dyn_*` glue.
+// Emit API contract diagnostics at a reference site: `warning[deprecated]` for
+// `@deprecated` declarations, `warning[experimental_api]` for `@experimental`
+// ones, and `warning[internal_api]` for `@internal` ones. Warnings are
+// non-fatal (`unused_value` parity), only reported for user project modules,
+// and suppressed when the enclosing function/item is itself `@deprecated` or
+// compiler-synthesized `__dyn_*` glue.
 fn chk_warn_deprecated(mut c: ChkCtx, decl: i64, site: i64, fallback_name: str) {
-    if decl < 0 || site < 0 || g_ast_has_deprecated == 0 { return }
+    if decl < 0 || site < 0 { return }
+    if g_ast_has_deprecated == 0 && g_ast_has_api_tier == 0 { return }
     if c.cur_dep_suppress != 0 { return }
     if c.cur_fn_node >= 0 && ast_is_deprecated(c.cur_fn_node) { return }
     if !chk_is_user_project_mod(c.cur_mod) { return }
-    if !ast_is_deprecated(decl) { return }
-    let dname = ast_deprecated_name(decl)
+    let dname = if g_ast_has_deprecated != 0 { ast_deprecated_name(decl) } else { "" }
     let name = if str.len(dname) > 0 {
         dname
     } else if g_n_sym0[decl] > 0 {
@@ -1267,17 +1269,27 @@ fn chk_warn_deprecated(mut c: ChkCtx, decl: i64, site: i64, fallback_name: str) 
     } else {
         fallback_name
     }
-    let reason = ast_deprecated_reason(decl)
-    let help = if str.len(reason) > 0 {
-        reason
-    } else {
-        str.concat("replace this use of deprecated `", str.concat(name, "`"))
+    if g_ast_has_deprecated != 0 && ast_is_deprecated(decl) {
+        let reason = ast_deprecated_reason(decl)
+        let help = if str.len(reason) > 0 {
+            reason
+        } else {
+            str.concat("replace this use of deprecated `", str.concat(name, "`"))
+        }
+        c_diag_warn(mut c, "deprecated", str.concat(name, " is deprecated"), g_n_start[site], g_n_end[site], help)
     }
-    c_diag_warn(mut c, "deprecated", str.concat(name, " is deprecated"), g_n_start[site], g_n_end[site], help)
+    if g_ast_has_api_tier != 0 {
+        let tier = ast_api_tier(decl)
+        if str.eq(tier, "experimental") {
+            c_diag_warn(mut c, "experimental_api", str.concat(name, " is @experimental"), g_n_start[site], g_n_end[site], "experimental APIs may change in any minor release; do not build production contracts on them")
+        } else if str.eq(tier, "internal") {
+            c_diag_warn(mut c, "internal_api", str.concat(name, " is @internal"), g_n_start[site], g_n_end[site], "internal APIs carry no compatibility promise; use a @stable public API instead")
+        }
+    }
 }
 
 fn chk_warn_deprecated_impl_trait(mut c: ChkCtx, impl_node: i64) {
-    if g_ast_has_deprecated == 0 { return }
+    if g_ast_has_deprecated == 0 && g_ast_has_api_tier == 0 { return }
     let tty = g_impl_trait_ty.get_or(impl_node, -1)
     if tty < 0 || g_n_kind[tty] != NK_TY_PATH { return }
     let saved_mod = c.cur_mod
