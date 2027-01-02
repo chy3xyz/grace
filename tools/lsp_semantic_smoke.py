@@ -243,6 +243,205 @@ def main():
         assert (norm_uri(utf16_uri), 2, 24, 37) in loc_tuples(u16_refs), loc_tuples(u16_refs)
         print("ok: UTF-16 semantic reference columns handled CJK + emoji")
 
+        # --- C2: Comment/string/char-literal cursor guard ---
+        # Line 4 of main.grace is `    // 注释 shared_helper` (comment),
+        # Line 5 is `    let s = "shared_helper"` (string).
+        assert definition(21, uris["main"], {"line": 4, "character": 12}) is None, "comment cursor def must be null"
+        assert references(22, uris["main"], {"line": 4, "character": 12}, True) == [], "comment cursor refs must be []"
+        send({"jsonrpc": "2.0", "id": 23, "method": "textDocument/rename",
+              "params": {"textDocument": {"uri": uris["main"]}, "position": {"line": 4, "character": 12}, "newName": "x"}})
+        r_cmt = next_response(23)
+        assert r_cmt.get("error", {}).get("code") == -32602, f"comment rename must return -32602: {r_cmt}"
+        assert definition(24, uris["main"], {"line": 5, "character": 16}) is None, "string cursor def must be null"
+        assert references(25, uris["main"], {"line": 5, "character": 16}, True) == [], "string cursor refs must be []"
+        send({"jsonrpc": "2.0", "id": 26, "method": "textDocument/rename",
+              "params": {"textDocument": {"uri": uris["main"]}, "position": {"line": 5, "character": 16}, "newName": "x"}})
+        r_str = next_response(26)
+        assert r_str.get("error", {}).get("code") == -32602, f"string rename must return -32602: {r_str}"
+        print("ok: C2 comment and string cursors rejected on definition/references/rename")
+
+        # --- C2: Shadowed local non-corruption & explicit `as` alias preservation ---
+        shadow_f = pkg / "shadow.grace"
+        shadow_src = (
+            "pub fn touch_local(shared_helper: i64) -> i64 {\n"
+            "    let old_helper = shared_helper + 1\n"
+            "    old_helper\n"
+            "}\n"
+        )
+        shadow_f.write_text(shadow_src)
+        shadow_uri = shadow_f.as_uri()
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": shadow_uri, "languageId": "grace",
+                                        "version": 1, "text": shadow_src}},
+        })
+        for msg in messages:
+            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == shadow_uri:
+                break
+        # Renaming lib.shared_helper must NOT touch shadowed param/use in unrelated shadow.grace.
+        ren_sh = rename(27, uris["lib"], {"line": 1, "character": 10}, "shared_v3")
+        sh_changes = {norm_uri(k): v for k, v in (ren_sh.get("changes", {}) if ren_sh else {}).items()}
+        assert shadow_uri not in sh_changes, f"shadowed local in unrelated file must never be renamed: {sh_changes}"
+        # Cursor on shadowed local in shadow.grace must fail closed.
+        assert definition(28, shadow_uri, {"line": 2, "character": 6}) is None, "shadowed local def must be null"
+        assert references(29, shadow_uri, {"line": 2, "character": 6}, True) == [], "shadowed local refs must be []"
+        # Renaming lib.old_helper must update ONLY lib.grace decl and `old_helper` in `use lib.{old_helper as legacy_helper}`,
+        # leaving `legacy_helper` and `legacy_helper(2)` untouched!
+        ren_alias = rename(30, uris["lib"], {"line": 3, "character": 10}, "renamed_old")
+        al_changes = {norm_uri(k): v for k, v in (ren_alias.get("changes", {}) if ren_alias else {}).items()}
+        assert shadow_uri not in al_changes, f"shadowed local old_helper must not be renamed: {al_changes}"
+        assert set(al_changes) == {uris["lib"], uris["main"]}, al_changes
+        assert len(al_changes[uris["main"]]) == 1, f"only imported name old_helper in use clause may be edited (not legacy_helper): {al_changes[uris['main']]}"
+        assert al_changes[uris["main"]][0]["range"]["start"] == {"line": 1, "character": 9}, al_changes[uris["main"]]
+        print("ok: C2 shadowed locals protected and explicit `as` alias preserved on rename")
+
+        # --- H5: `use lib.shared_fn` local name & `use sub2.util` strict module binding ---
+        (pkg / "sub1").mkdir()
+        (pkg / "sub2").mkdir()
+        sub1_u = pkg / "sub1" / "util.grace"
+        sub2_u = pkg / "sub2" / "util.grace"
+        sub1_src = "pub fn ping() -> i64 { 1 }\npub fn shared_helper(x: i64) -> i64 { x }\n"
+        sub2_src = "pub fn ping() -> i64 { 2 }\n"
+        sub1_u.write_text(sub1_src)
+        sub2_u.write_text(sub2_src)
+        caller_sub = pkg / "caller_sub.grace"
+        caller_sub_src = (
+            "use sub2.util\n"
+            "use lib.shared_helper\n"
+            "fn run() -> i64 {\n"
+            "    util.ping() + shared_helper(4) + bogus.shared_helper(5)\n"
+            "}\n"
+        )
+        caller_sub.write_text(caller_sub_src)
+        for pth, txt in ((sub1_u, sub1_src), (sub2_u, sub2_src), (caller_sub, caller_sub_src)):
+            u = pth.as_uri()
+            send({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": u, "languageId": "grace", "version": 1, "text": txt}},
+            })
+            for msg in messages:
+                if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == u:
+                    break
+        # `util.ping()` must resolve strictly to sub2/util.grace (NOT sub1/util.grace!).
+        d_sub2 = definition(31, caller_sub.as_uri(), {"line": 3, "character": 10})
+        assert d_sub2 and norm_uri(d_sub2["uri"]) == norm_uri(sub2_u.as_uri()), f"use sub2.util must bind to sub2.util: {d_sub2}"
+        # `shared_helper(4)` with `use lib.shared_helper` must resolve to lib.grace even though sub1.util also defines shared_helper!
+        d_imp = definition(32, caller_sub.as_uri(), {"line": 3, "character": 20})
+        assert d_imp and norm_uri(d_imp["uri"]) == norm_uri(uris["lib"]), f"use lib.shared_helper must bind to lib: {d_imp}"
+        # H6: bogus qualifier must return null (NEVER lexical fallback).
+        d_bogus = definition(33, caller_sub.as_uri(), {"line": 3, "character": 46})
+        assert d_bogus is None, f"bogus.shared_helper must fail closed (null): {d_bogus}"
+        print("ok: H5 USE_AUTO normalization (sub2.util & lib.shared_helper) and H6 bogus qualifier fail-closed")
+
+        # --- M15: Double-glob ambiguity (`use ga.*; use gb.*`) ---
+        ga = pkg / "ga.grace"
+        gb = pkg / "gb.grace"
+        gcaller = pkg / "gcaller.grace"
+        ga_src = "pub fn clash() -> i64 { 1 }\n"
+        gb_src = "pub fn clash() -> i64 { 2 }\n"
+        gcaller_src = "use ga.*\nuse gb.*\nfn f() -> i64 { clash() }\n"
+        ga.write_text(ga_src)
+        gb.write_text(gb_src)
+        gcaller.write_text(gcaller_src)
+        for pth, txt in ((ga, ga_src), (gb, gb_src), (gcaller, gcaller_src)):
+            u = pth.as_uri()
+            send({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": u, "languageId": "grace", "version": 1, "text": txt}},
+            })
+            for msg in messages:
+                if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == u:
+                    break
+        assert definition(34, gcaller.as_uri(), {"line": 2, "character": 17}) is None, "double-glob def must be null"
+        assert references(35, gcaller.as_uri(), {"line": 2, "character": 17}, True) == [], "double-glob refs must be []"
+        ren_ga = rename(36, ga.as_uri(), {"line": 0, "character": 8}, "clash_a")
+        ga_changes = {norm_uri(k): v for k, v in (ren_ga.get("changes", {}) if ren_ga else {}).items()}
+        assert norm_uri(gcaller.as_uri()) not in ga_changes, f"ambiguous double-glob call must not be renamed: {ga_changes}"
+        print("ok: M15 double-glob ambiguity failed closed on definition/references/rename")
+
+        # --- M17 & L21: impl method `Point.origin` offset & workspace/symbol end range ---
+        geom = pkg / "geom.grace"
+        geom_src = (
+            "pub struct Point { pub x: i64 }\n"
+            "impl Point {\n"
+            "    pub fn origin() -> Point { Point { x: 0 } }\n"
+            "}\n"
+            "pub fn mk() -> Point { Point.origin() }\n"
+        )
+        geom.write_text(geom_src)
+        geom_uri = geom.as_uri()
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": geom_uri, "languageId": "grace", "version": 1, "text": geom_src}},
+        })
+        for msg in messages:
+            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == geom_uri:
+                break
+        d_mth = definition(37, geom_uri, {"line": 4, "character": 31})
+        assert d_mth and norm_uri(d_mth["uri"]) == norm_uri(geom_uri), d_mth
+        assert d_mth["range"]["start"] == {"line": 2, "character": 11}, f"origin col must be 11 (not fn): {d_mth}"
+        assert d_mth["range"]["end"] == {"line": 2, "character": 17}, d_mth
+        ws_orig = ws_symbols(38, "origin")
+        assert len(ws_orig) == 1, ws_orig
+        rng = ws_orig[0]["location"]["range"]
+        assert rng["start"] == {"line": 2, "character": 11} and rng["end"] == {"line": 2, "character": 17}, ws_orig
+        print("ok: M17/L21 impl method Point.origin exact column & full workspace/symbol range")
+
+        # --- M16: unknown CLI flag fails closed ---
+        bad_cli = subprocess.run([GRACE, "lsp", "--bogus-flag"], capture_output=True, text=True, cwd=ROOT)
+        assert bad_cli.returncode != 0, f"unknown lsp flag must fail: {bad_cli.returncode}"
+        help_cli = subprocess.run([GRACE, "lsp", "--help"], capture_output=True, text=True, cwd=ROOT)
+        assert help_cli.returncode == 0, f"lsp --help must exit 0: {help_cli.returncode}"
+
+        # --- C2 extra: block comment, char literal, and shadowed let/for in importing file ---
+        blk_f = pkg / "blk_shadow.grace"
+        blk_src = (
+            "use lib.shared_helper\n"
+            "fn scoped() -> i64 {\n"
+            "    /* block\n"
+            "       shared_helper\n"
+            "    */\n"
+            "    let ch = 'a'\n"
+            "    let shared_helper = shared_helper(10)\n"
+            "    let mut total = shared_helper\n"
+            "    for shared_helper in [1, 2] {\n"
+            "        total += shared_helper\n"
+            "    }\n"
+            "    total\n"
+            "}\n"
+        )
+        blk_f.write_text(blk_src)
+        blk_uri = blk_f.as_uri()
+        send({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": blk_uri, "languageId": "grace", "version": 1, "text": blk_src}},
+        })
+        for msg in messages:
+            if msg.get("method") == "textDocument/publishDiagnostics" and msg.get("params", {}).get("uri") == blk_uri:
+                break
+        # Multi-line block comment cursor must fail closed (null / [] / -32602).
+        assert definition(39, blk_uri, {"line": 3, "character": 10}) is None, "block comment def must be null"
+        assert references(40, blk_uri, {"line": 3, "character": 10}, True) == [], "block comment refs must be []"
+        send({"jsonrpc": "2.0", "id": 41, "method": "textDocument/rename",
+              "params": {"textDocument": {"uri": blk_uri}, "position": {"line": 3, "character": 10}, "newName": "x"}})
+        assert next_response(41).get("error", {}).get("code") == -32602, "block comment rename must return -32602"
+        # Char literal cursor `'a'` must reject rename with -32602.
+        send({"jsonrpc": "2.0", "id": 42, "method": "textDocument/rename",
+              "params": {"textDocument": {"uri": blk_uri}, "position": {"line": 5, "character": 14}, "newName": "x"}})
+        assert next_response(42).get("error", {}).get("code") == -32602, "char literal rename must return -32602"
+        # Renaming lib.shared_helper must edit ONLY `use lib.shared_helper` (line 0) and RHS `shared_helper(10)` (line 6 col 24),
+        # NOT LHS `let shared_helper`, NOT `total = shared_helper`, NOT `for shared_helper`, NOT loop body `shared_helper`!
+        ren_blk = rename(43, uris["lib"], {"line": 1, "character": 10}, "shared_v4")
+        blk_edits = {norm_uri(k): v for k, v in (ren_blk.get("changes", {}) if ren_blk else {}).items()}.get(norm_uri(blk_uri), [])
+        blk_positions = sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in blk_edits)
+        assert blk_positions == [(0, 8), (6, 24)], f"shadowed let/for locals must not be edited: {blk_positions}"
+        # M16: didClose of active doc + didSave invalidation still allows clean workspace/symbol.
+        send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": blk_uri}}})
+        send({"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": uris["lib"]}}})
+        ws_after_close = ws_symbols(44, "shared_helper")
+        assert len(ws_after_close) >= 1, ws_after_close
+        print("ok: C2 block-comment/char-literal/let-for-shadowing & M16 CLI/didClose/didSave")
+
     send({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None})
     assert next_response(2).get("result") is None
     send({"jsonrpc": "2.0", "method": "exit", "params": None})

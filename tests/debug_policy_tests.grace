@@ -45,7 +45,9 @@ test "grace debug capabilities emits deterministic canonical JSON" {
     assert(str.contains(out1, "\"sanitizers\":[]"), "sanitizers honestly reported empty:\n" + out1)
     assert(str.contains(out1, "\"debug\":\".None\""), "manifest debug posture:\n" + out1)
     assert(str.contains(out1, "\"sanitize\":\".None\""), "manifest sanitize posture:\n" + out1)
-    assert(str.contains(out1, "\"backtrace_symbols\":[\"linux-x64\",\"macos-arm64\",\"macos-x64\"]"), "symbolized targets:\n" + out1)
+    assert(str.contains(out1, "\"backtrace_symbols\":[\"ios-arm64\",\"ios-sim\",\"linux-x64\",\"macos-arm64\",\"macos-x64\"]"), "symbolized targets:\n" + out1)
+    let rc_h = dbg_run(["debug", "capabilities", "--help"])
+    assert(rc_h == 0 && str.contains(sys.last_stdout(), "usage: grace debug capabilities"), "capabilities --help exit 0")
     let d = dbg_work_dir("out")
     let out_file = fs.path_join(d, "caps.json")
     let rc3 = dbg_run(["debug", "capabilities", "--out", out_file])
@@ -117,4 +119,43 @@ test "explicit .None debug/sanitize with backtrace .OnTrap remains accepted" {
     assert fs.write_text(src, "fn main() -> i64 { 0 }\n")
     let rc = dbg_run(["check", src])
     assert(rc == 0, "expected check exit 0:\n" + dbg_out())
+}
+
+test "grace debug capabilities finds parent package.grace from subdir and fails closed on invalid manifest (H10)" {
+    let grace_abs = fs.abs_path(dbg_bin())
+    let saved_cwd = sys.cwd()
+    defer { let _ = sys.chdir(saved_cwd) }
+
+    // 1. Running from src/ reads parent package.grace manifest postures.
+    let d_ok = dbg_work_dir("subdir_ok")
+    let sub_ok = fs.path_join(d_ok, "src")
+    assert fs.mkdir_all(sub_ok)
+    assert fs.write_text(fs.path_join(d_ok, "package.grace"),
+        "Package {\n    name: \"subok\"\n    arith: .Trap\n    backtrace: .OnTrap\n    debug: .None\n    sanitize: .None\n}\n")
+    assert sys.chdir(sub_ok)
+    var argv1 = StrVec.new()
+    argv1.push(grace_abs)
+    argv1.push("debug")
+    argv1.push("capabilities")
+    let rc1 = sys.exec_capture(argv1)
+    let out1 = sys.last_stdout()
+    assert(rc1 == 0, "expected exit 0 from subdir:\n" + dbg_out())
+    assert(str.contains(out1, "\"arith\":\".Trap\""), "parent arith read from subdir:\n" + out1)
+    assert(str.contains(out1, "\"backtrace\":\".OnTrap\""), "parent backtrace read from subdir:\n" + out1)
+
+    // 2. Invalid/unsupported package.grace in parent fails closed with exit 1 + manifest_parse (never silently .None).
+    let d_bad = dbg_work_dir("subdir_bad")
+    let sub_bad = fs.path_join(d_bad, "src")
+    assert fs.mkdir_all(sub_bad)
+    assert fs.write_text(fs.path_join(d_bad, "package.grace"),
+        "Package {\n    name: \"subbad\"\n    debug: .LineTables\n}\n")
+    assert sys.chdir(sub_bad)
+    var argv2 = StrVec.new()
+    argv2.push(grace_abs)
+    argv2.push("debug")
+    argv2.push("capabilities")
+    let rc2 = sys.exec_capture(argv2)
+    let err2 = sys.last_stderr()
+    assert(rc2 != 0, "invalid manifest must fail closed in debug capabilities")
+    assert(str.contains(err2, "error[manifest_parse]"), "manifest_parse on stderr:\n" + err2)
 }
