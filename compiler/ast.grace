@@ -296,6 +296,7 @@ pub static mut g_deprecated_en: Vec = 0         // attribute span end
 pub static mut g_ast_has_api_tier: i64 = 0
 pub static mut g_api_tier_map: HashMap = 0      // item_node_id -> index in g_api_tier_*
 pub static mut g_api_tier_kind: StrVec = 0      // "stable" | "experimental" | "internal"
+pub static mut g_api_tier_name: StrVec = 0      // optional display name override (unmangled generic name)
 pub static mut g_api_tier_st: Vec = 0           // attribute span start
 pub static mut g_api_tier_en: Vec = 0           // attribute span end
 
@@ -1762,6 +1763,7 @@ pub fn ast_init() {
         g_ast_has_api_tier = 0
         g_api_tier_map.clear()
         g_api_tier_kind.clear()
+        g_api_tier_name.clear()
         g_api_tier_st.clear()
         g_api_tier_en.clear()
         g_deprecated_map.clear()
@@ -1921,6 +1923,7 @@ pub fn ast_init() {
     g_ast_has_api_tier     = 0
     g_api_tier_map         = HashMap.with_capacity(4)
     g_api_tier_kind        = StrVec.with_capacity(4)
+    g_api_tier_name        = StrVec.with_capacity(4)
     g_api_tier_st          = Vec.with_capacity(4)
     g_api_tier_en          = Vec.with_capacity(4)
     g_deprecated_map       = HashMap.with_capacity(4)
@@ -1986,13 +1989,29 @@ pub fn ast_attach_derives(node_id: i64, start_idx: i64, count: i64) {
 }
 
 pub fn ast_mark_api_tier(node_id: i64, kind: str, st: i64, en: i64) {
+    ast_mark_api_tier_named(node_id, kind, st, en, "")
+}
+
+pub fn ast_mark_api_tier_named(node_id: i64, kind: str, st: i64, en: i64, orig_name: str) {
     if node_id < 0 || g_api_tier_map.contains(node_id) { return }
     let idx = g_api_tier_st.len()
     g_api_tier_map.insert(node_id, idx)
     g_api_tier_kind.push(kind)
+    g_api_tier_name.push(orig_name)
     g_api_tier_st.push(st)
     g_api_tier_en.push(en)
     g_ast_has_api_tier = 1
+}
+
+pub fn ast_propagate_api_tier(src_id: i64, dst_id: i64) {
+    if src_id < 0 || dst_id < 0 || g_ast_has_api_tier == 0 { return }
+    let idx = g_api_tier_map.get_or(src_id, -1)
+    if idx < 0 { return }
+    var orig = g_api_tier_name.get(idx)
+    if str.len(orig) == 0 && g_n_sym0[src_id] > 0 {
+        orig = sym_str(g_n_sym0[src_id])
+    }
+    ast_mark_api_tier_named(dst_id, g_api_tier_kind.get(idx), g_api_tier_st[idx], g_api_tier_en[idx], orig)
 }
 
 pub fn ast_api_tier(node_id: i64) -> str {
@@ -2000,6 +2019,13 @@ pub fn ast_api_tier(node_id: i64) -> str {
     let idx = g_api_tier_map.get_or(node_id, -1)
     if idx < 0 { return "" }
     g_api_tier_kind.get(idx)
+}
+
+pub fn ast_api_tier_name(node_id: i64) -> str {
+    if g_ast_has_api_tier == 0 || node_id < 0 { return "" }
+    let idx = g_api_tier_map.get_or(node_id, -1)
+    if idx < 0 { return "" }
+    g_api_tier_name.get(idx)
 }
 
 pub fn ast_api_tier_span(node_id: i64) -> (i64, i64) {

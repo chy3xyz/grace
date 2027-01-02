@@ -140,12 +140,60 @@ fn doc_extract_sig(src: Bytes, st: i64, it: i64) -> str {
     str.trim(src.slice_str(st, en - st))
 }
 
+fn doc_item_sig_start(src: Bytes, line_st: i64, node_st: i64) -> i64 {
+    var sig_st = line_st
+    var p = line_st
+    let lim = if node_st < src.len() { node_st } else { src.len() }
+    var depth: i64 = 0
+    while p < lim {
+        let b = src[p]
+        if b == 47 && p + 1 < lim && src[p + 1] == 42 {
+            p += 2
+            var cd: i64 = 1
+            while p < lim && cd > 0 {
+                if src[p] == 47 && p + 1 < lim && src[p + 1] == 42 { cd += 1; p += 2 }
+                else if src[p] == 42 && p + 1 < lim && src[p + 1] == 47 { cd -= 1; p += 2 }
+                else { p += 1 }
+            }
+            continue
+        }
+        if b == 34 {
+            p += 1
+            while p < lim {
+                let c = src[p]
+                p += 1
+                if c == 92 && p < lim { p += 1 }
+                else if c == 34 { break }
+            }
+            continue
+        }
+        if b == 39 {
+            p += 1
+            while p < lim {
+                let c = src[p]
+                p += 1
+                if c == 92 && p < lim { p += 1 }
+                else if c == 39 { break }
+            }
+            continue
+        }
+        if b == 40 || b == 91 { depth += 1 }
+        else if (b == 41 || b == 93) && depth > 0 { depth -= 1 }
+        else if depth == 0 && (b == 123 || b == 125 || b == 59) {
+            sig_st = p + 1
+        }
+        p += 1
+    }
+    sig_st
+}
+
 fn doc_record_source(src: Bytes, starts: Vec, it: i64, mut sigs: StrVec, mut docs: StrVec, mut lines: Vec) {
     // The count of line starts at or before this offset is its 1-based line.
     let line = sort.upper_bound(starts, g_n_start[it])
     let row = line - 1
     lines.push(line)
-    sigs.push(doc_extract_sig(src, starts[row], it))
+    let sig_st = doc_item_sig_start(src, starts[row], g_n_start[it])
+    sigs.push(doc_extract_sig(src, sig_st, it))
     docs.push(doc_extract_item_doc(src, starts, row))
 }
 
@@ -233,6 +281,12 @@ pub fn doc_extract_items_with_contract(
         let is_pub = mod_item_is_pub(it) != 0
         if k == NK_IMPL {
             let target = g_n_s0.get(it)
+            let tr_name = g_n_s1.get(it)
+            let recv = if str.len(tr_name) > 0 {
+                str.concat("<", str.concat(target, str.concat(" as ", str.concat(tr_name, ">"))))
+            } else {
+                target
+            }
             let mn = ast_clen(it)
             var mi: i64 = 0
             while mi < mn {
@@ -241,7 +295,7 @@ pub fn doc_extract_items_with_contract(
                 let mname = g_n_s0.get(mf)
                 if (mpub && !str.starts_with(mname, "__")) || include_private {
                     kinds.push("method")
-                    names.push(str.concat(target, str.concat(".", mname)))
+                    names.push(str.concat(recv, str.concat(".", mname)))
                     doc_record_source(buf, starts, mf, mut sigs, mut docs, mut lines)
                     effs.push(doc_collect_fn_effs_and_flags(mf, mpub))
                     flags.push(doc_fn_flags(mf, mpub))
@@ -249,6 +303,28 @@ pub fn doc_extract_items_with_contract(
                     deps.push(if ast_is_deprecated(mf) { "1" } else { "0" })
                 }
                 mi += 1
+            }
+            i += 1
+            continue
+        }
+        if k == NK_EXTERN {
+            let en = ast_clen(it)
+            var ei: i64 = 0
+            while ei < en {
+                let ef = ast_child(it, ei)
+                if g_n_kind[ef] == NK_FN {
+                    let epub = mod_item_is_pub(ef) != 0
+                    if epub || include_private {
+                        kinds.push("fn")
+                        names.push(g_n_s0.get(ef))
+                        doc_record_source(buf, starts, ef, mut sigs, mut docs, mut lines)
+                        effs.push(doc_collect_fn_effs_and_flags(ef, epub))
+                        flags.push(doc_fn_flags(ef, epub))
+                        tiers.push(ast_api_tier(ef))
+                        deps.push(if ast_is_deprecated(ef) { "1" } else { "0" })
+                    }
+                }
+                ei += 1
             }
             i += 1
             continue
@@ -1258,7 +1334,7 @@ fn api_is_ident_cont(c: i64) -> bool {
     (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || (c >= 65 && c <= 90) || c >= 128
 }
 
-fn api_collapse_ws(s: str) -> str {
+pub fn api_collapse_ws(s: str) -> str {
     let buf = Bytes.from_str(s)
     let n = buf.len()
     var sb = StringBuilder.with_capacity(n + 1)
@@ -1450,6 +1526,7 @@ fn api_item_matches(name: str, kind: str, sym: str) -> bool {
     if str.len(sym) == 0 { return true }
     if str.eq(name, sym) { return true }
     if str.starts_with(name, str.concat(sym, ".")) { return true }
+    if str.starts_with(name, str.concat("<", str.concat(sym, " as "))) { return true }
     if str.eq(kind, "method") && !sym.contains(".") {
         let parts = str.split(name, ".")
         if parts.len() > 1 && str.eq(parts.get(parts.len() - 1), sym) { return true }

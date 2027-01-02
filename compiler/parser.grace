@@ -3072,6 +3072,21 @@ fn parse_primary(mut p: ParseCtx) -> i64 {
                 "place `@deprecated` or `@deprecated(\"reason\")` directly before a declaration")
             return p_new_sym(mut p, NK_LIT_INT, a_st, p_prev_end(p), 0, 0, 0, 0, 0, 0)
         }
+        // Fail closed on `@stable` / `@experimental` / `@internal` used outside a declaration position
+        if p_peek_kind(p, 1) == TK_IDENT {
+            let asym = p_peek_sym(p, 1)
+            if asym == SYM_STABLE || asym == SYM_EXPERIMENTAL || asym == SYM_INTERNAL {
+                let a_st = p_start(p)
+                let aname = p_sym_str(p, asym)
+                p.pos += 2
+                if p_at(p, TK_LPAREN) { p_skip_balanced(mut p, TK_LPAREN, TK_RPAREN) }
+                p_diag_error(mut p, "api_tier_attr",
+                    str.concat("`@", str.concat(aname, "` is only supported on `fn`, `struct`, `enum`, `trait`, `const`, and `pub` declarations")),
+                    a_st, p_prev_end(p),
+                    "place `@stable`, `@experimental`, or `@internal` directly before a declaration")
+                return p_new_sym(mut p, NK_LIT_INT, a_st, p_prev_end(p), 0, 0, 0, 0, 0, 0)
+            }
+        }
         // Scoped expression attributes: `@overflow(wrap) { ... }` / `@overflow(trap) { ... }`
         if p_peek_kind(p, 1) == TK_IDENT && str.eq(p_sym_str(p, p_peek_sym(p, 1)), "overflow") {
             p.pos += 2
@@ -4443,6 +4458,7 @@ fn parse_enum_item(mut p: ParseCtx, is_pub: i64) -> i64 {
 
 fn parse_item(mut p: ParseCtx) -> i64 {
     let dep_mark = p.dep_bind_stk.len()
+    let tier_mark = p.tier_bind_stk.len()
     let id = parse_item_inner(mut p)
     if p.dep_bind_stk.len() > dep_mark {
         let dep_idx = p.dep_bind_stk.pop()
@@ -4452,7 +4468,7 @@ fn parse_item(mut p: ParseCtx) -> i64 {
             p_bind_deprecated(mut p, dep_idx, id)
         }
     }
-    if p.tier_bind_stk.len() > dep_mark {
+    if p.tier_bind_stk.len() > tier_mark {
         let tier_idx = p.tier_bind_stk.pop()
         if id >= 0 && g_n_kind[id] == NK_EXTERN {
             p_bind_tier_extern(mut p, tier_idx, id)
