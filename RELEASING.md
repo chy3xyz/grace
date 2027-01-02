@@ -4,79 +4,6 @@ Grace releases are built **locally** and published directly to [GitHub Releases]
 
 Because the self-hosted Grace compiler emits x86-64 and ARM64 machine code and writes ELF, Mach-O (including ad-hoc `LC_CODE_SIGNATURE`), and PE executables directly without an external C compiler or linker, a single local machine can build and package all release binaries and bootstrap seeds in one pass.
 
-## Automated release workflow (recommended: signed & attested)
-
-[`.github/workflows/release.yml`](.github/workflows/release.yml) is the canonical release path. Triggered by `push` of `v*` tags or by `workflow_dispatch` with an explicit `tag` input, it builds on four native runners, signs every artifact, verifies the attestation in an independent job, and only then publishes the GitHub Release. There is **no unsigned mode** in this workflow (Grace's law: "Zero Silent Cost, Zero Silent Danger").
-
-### 1. Configure explicit signing secrets (once per repository)
-
-The workflow reads the signing command from `secrets.RELEASE_SIGNING_CMD` (or `vars.RELEASE_SIGNING_CMD`, or a self-hosted runner's `RELEASE_SIGNING_CMD` environment variable) and the verification command from `RELEASE_VERIFY_CMD` through the same precedence. Never commit a key or put a passphrase in the command template; `{file}`, `{sig}`, `{digest}` are substituted by `tools/release_attest.py`.
-
-```sh
-# GPG key must already be in the runner keyring, OR import it from secrets.GPG_PRIVATE_KEY.
-gh secret set RELEASE_SIGNING_CMD \
-  --body 'gpg --detach-sign --armor --batch --yes --local-user <KEY_ID> --output {sig} {file}'
-gh secret set RELEASE_VERIFY_CMD \
-  --body 'gpg --verify {sig} {file}'
-# Optional: import maintainer key at attest time instead of pre-provisioning the keyring.
-gh secret set GPG_PRIVATE_KEY < /path/to/grace-release-private.asc
-```
-
-Protect these secrets with a GitHub environment restricted to `refs/tags/v*`. The `guard` job fails immediately if either command is unset, if `{sig}` is missing from `RELEASE_SIGNING_CMD`, or if a passphrase is embedded in the command.
-
-### 2. Cut the release
-
-Complete steps 1–3 below (version bump, docs sync, bootstrap seeds, local verification), commit, then push an annotated tag:
-
-```sh
-VERSION="0.5.8"
-TAG="v${VERSION}"
-git tag -a "${TAG}" -m "Grace ${TAG}"
-git push origin "${TAG}"
-```
-
-Or trigger **Actions → Release → Run workflow** and enter the exact tag in the required `tag` field. The `guard` job validates `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`, checks out `refs/tags/<tag>`, and verifies `package.grace` version equals `<VERSION>` before any build starts.
-
-### 3. What the workflow executes
-
-| Job | Runner / permissions | Actions |
-| --- | --- | --- |
-| `guard` | `ubuntu-24.04`, `contents: read` | Validates tag, signing config, manifest version; outputs tag + commit |
-| `build` | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, `windows-2022`; `contents: read` | `sh bootstrap/build.sh --verify`, `sh tools/ci_check.sh`, builds two native/cross targets per runner into `dist/grace-<TAG>-<target>.<ext>`, uploads `release-artifacts-<os>` |
-| `attest` | `ubuntu-24.04`, `contents: read` | Merges all 8 archives into `dist/`, asserts exact archive set, runs `release_attest.py generate --dist dist --version <TAG> --commit <commit> --require-signature --sign-targets all --sign-cmd "$RELEASE_SIGNING_CMD" --verify-cmd "$RELEASE_VERIFY_CMD"`, uploads `release-attestation` |
-| `verify-attestation` | `ubuntu-24.04`, `contents: read` | Downloads `release-attestation`, runs `release_attest.py verify --dist dist --require-signature --verify-cmd "$RELEASE_VERIFY_CMD" --expected-artifacts "<8 comma-separated names>"`, then repeats verification on a simulated flat GitHub Releases asset layout (`signatures/*.sig` moved to root by consumers) |
-| `publish` | `ubuntu-24.04`, `contents: write` | Downloads `release-attestation`, asserts all assets exist, runs `gh release create` (or `gh release upload --clobber` on re-run) |
-
-`SHA256SUMS.txt.sig` signs `SHA256SUMS.txt` (which binds all 8 archive digests); `signatures/<archive>.sig` signs each archive; `sbom.spdx.json` and `PROVENANCE.json` are cross-checked against `SHA256SUMS.txt` and every signature record by `verify`.
-
-### 4. Reproduce / verify locally
-
-Given a `dist/` containing the same 8 archives:
-
-```sh
-EXPECTED="grace-${TAG}-x86_64-unknown-linux-gnu.tar.gz,grace-${TAG}-x86_64-unknown-linux-musl.tar.gz,grace-${TAG}-aarch64-unknown-linux-gnu.tar.gz,grace-${TAG}-aarch64-unknown-linux-musl.tar.gz,grace-${TAG}-aarch64-apple-darwin.tar.gz,grace-${TAG}-x86_64-apple-darwin.tar.gz,grace-${TAG}-x86_64-pc-windows-gnu.zip,grace-${TAG}-aarch64-pc-windows-gnu.zip"
-
-python3 tools/release_attest.py generate --dist "${DIST_DIR}" --version "${TAG}" \
-  --commit "$(git rev-parse HEAD)" \
-  --require-signature --sign-targets all \
-  --sign-cmd "gpg --detach-sign --armor --batch --yes --local-user <KEY_ID> --output {sig} {file}" \
-  --verify-cmd "gpg --verify {sig} {file}"
-
-python3 tools/release_attest.py verify --dist "${DIST_DIR}" --require-signature \
-  --verify-cmd "gpg --verify {sig} {file}" \
-  --expected-artifacts "${EXPECTED}"
-```
-
-### 5. No-key fail-closed behavior & rollback
-
-If `RELEASE_SIGNING_CMD` / `RELEASE_VERIFY_CMD` are not configured, `guard` exits non-zero with an actionable error naming both variables; no build, attestation, or GitHub Release asset is produced. Signing failures, missing/empty/tampered/stale `.sig` files, digest/SBOM/provenance mismatches, and missing expected archives all fail closed (no `continue-on-error`, no implicit downgrade to unsigned output).
-
-To roll back a bad release: delete the failed tag (`git push origin :refs/tags/"${TAG}" && git tag -d "${TAG}"`), fix the cause (rotate key, regenerate seeds, update config), re-tag and re-run the workflow. If `publish` already created a partial release, remove it with `gh release delete "${TAG}" --yes` (or replace assets with `gh release upload "${TAG}" ... --clobber`) before re-running. CI's `release-gate` job runs `release_attest.py selftest` and checks `.github/workflows/*.yml` syntax plus the release signing invariants on every PR to prevent regressions.
-
-## Manual release procedure (local, explicit signing only)
-
-The local procedure below is for maintainers who deliberately build and publish outside the automated workflow.
-
 ## Prerequisites
 
 - Clean `master` checkout with up-to-date commits
@@ -248,7 +175,7 @@ Verify the published release and assets:
 gh release view "${TAG}"
 ```
 
-Only for a **local manual release** with no signing key: deliberately omit `--sign-cmd`, `--sign-targets all` and `--require-signature`; `PROVENANCE.json` then records `"signature": null` and the release is explicitly unsigned. This is a deliberate decision, never a silent fallback: `--require-signature` fails closed when `--sign-cmd`, `--verify-cmd`, the signature file, or full signature coverage is missing, or when the signature is tampered/stale. **The automated `release.yml` workflow never permits this unsigned path.** Never claim a signature that was not produced. `SHA256SUMS.txt.sig` cryptographically covers `SHA256SUMS.txt` (all release archive digests); `PROVENANCE.json` and `sbom.spdx.json` are cross-checked for consistency against `SHA256SUMS.txt` and the signature record by `release_attest.py verify` (they are not separately signed). Consumers can verify any signed release with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "gpg --verify {sig} {file}" --expected-artifacts "<comma-separated archive names>"` after moving flattened `signatures/*.sig` (except `SHA256SUMS.txt.sig`) back into `signatures/` (see below).
+If no signing key is configured, deliberately omit `--sign-cmd`, `--sign-targets all`, and `--require-signature`; `PROVENANCE.json` then records `"signature": null` and the release is explicitly unsigned. This is a deliberate decision, never a silent fallback: `--require-signature` fails closed when `--sign-cmd`, `--verify-cmd`, the signature file, or full signature coverage is missing, or when the signature is tampered/stale. Never claim a signature that was not produced. `SHA256SUMS.txt.sig` cryptographically covers `SHA256SUMS.txt` (all release archive digests); `PROVENANCE.json` and `sbom.spdx.json` are cross-checked for consistency against `SHA256SUMS.txt` and the signature record by `release_attest.py verify` (they are not separately signed). Consumers can verify any signed release with `python3 tools/release_attest.py verify --dist <dir> --require-signature --verify-cmd "gpg --verify {sig} {file}" --expected-artifacts "<comma-separated archive names>"` (after moving flattened per-archive `.sig` files other than `SHA256SUMS.txt.sig` back into `signatures/` when `--sign-targets all` was used; see below).
 
 ## Explicit Code Signing & Notarization (Opt-In)
 
@@ -365,5 +292,5 @@ python3 tools/release_attest.py verify --dist "${DL_DIR}" --require-signature \
 | Checksums | `SHA256SUMS.txt` | SHA-256 digests for all 8 archives |
 | SBOM | `sbom.spdx.json` | SPDX 2.3 JSON bill of materials |
 | Provenance | `PROVENANCE.json` | Git commit, SBOM/checksum digests, signature record and reproducible build method |
-| Detached signature | `SHA256SUMS.txt.sig` | Explicit signature over `SHA256SUMS.txt` (required by `release.yml`; optional only for local manual unsigned releases) |
-| Per-archive signatures | `signatures/<archive>.sig` | Detached signatures over all 8 archives (`--sign-targets all`, required by `release.yml`; flattened to root on GitHub Releases) |
+| Detached signature | `SHA256SUMS.txt.sig` | Explicit detached signature over `SHA256SUMS.txt` (produced when `--sign-cmd` is configured; required by `--require-signature`) |
+| Per-archive signatures | `signatures/<archive>.sig` | Detached signatures over all 8 archives when `--sign-targets all` is used (flattened to root on GitHub Releases) |

@@ -66,115 +66,14 @@ jobs:
         shell: bash
         run: sh tools/verify_target_run.sh
 
-  release-gate:
-    name: Release Attestation & Workflow Gate
+  release-attest:
+    name: Release Attestation & FFI Audit
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: release_attest selftest
         run: python3 tools/release_attest.py selftest
-      - name: Validate workflow YAML syntax and release signing gates
-        shell: bash
+      - name: rt_ffi_audit check and selftest
         run: |
-          python3 - <<'PY'
-          import pathlib
-          import re
-          import sys
-
-          try:
-              import yaml
-          except ImportError:
-              yaml = None
-
-          wf = pathlib.Path(".github/workflows")
-          files = sorted(wf.glob("*.yml"))
-          assert files, "no workflow files found"
-          texts = {p: p.read_text(encoding="utf-8") for p in files}
-          parsed = {}
-          for p, text in texts.items():
-              if yaml is not None:
-                  data = yaml.safe_load(text)
-                  assert isinstance(data, dict), f"{p}: YAML root must be a mapping"
-                  parsed[p] = data
-              else:
-                  # Strict text/indent validation when PyYAML is unavailable.
-                  assert "\t" not in text, f"{p}: tabs are forbidden in YAML"
-                  block_indent = 0
-                  for lineno, line in enumerate(text.splitlines(), 1):
-                      if not line.strip() or line.lstrip().startswith("#"):
-                          continue
-                      indent = len(line) - len(line.lstrip(" "))
-                      if block_indent:
-                          if indent > block_indent:
-                              continue
-                          block_indent = 0
-                      assert indent % 2 == 0, f"{p}:{lineno}: indentation must be a multiple of 2 spaces"
-                      if line.rstrip().endswith(("|", ">")):
-                          block_indent = indent + 1
-                  print(f"note: PyYAML unavailable; used strict text/indent check for {p}")
-
-          rel = wf / "release.yml"
-          rtext = texts[rel]
-          assert rtext.strip(), "release.yml is empty"
-          # Fail-closed signing gate: no silent bypass, no embedded secrets.
-          assert "continue-on-error" not in rtext, "release.yml must not use continue-on-error"
-          for pat in (
-              r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-              r"--local-user\s+[0-9A-Fa-f]{8,}",
-              r"--passphrase[= ]",
-              r"\.pfx\b",
-              r"\.p12\b",
-          ):
-              assert not re.search(pat, rtext), f"release.yml contains hardcoded secret pattern: {pat}"
-
-          if yaml is not None:
-              data = parsed[rel]
-              on = data.get("on", data.get(True))
-              assert isinstance(on, dict), "release.yml missing 'on' triggers"
-              assert "v*" in on["push"]["tags"], "release.yml push.tags must include 'v*'"
-              dispatch = on["workflow_dispatch"]
-              assert dispatch["inputs"]["tag"]["required"] is True, "workflow_dispatch.tag must be required"
-              assert data.get("permissions") == {"contents": "read"}, "top-level permissions must be contents: read"
-              jobs = data["jobs"]
-              assert jobs["publish"]["permissions"] == {"contents": "write"}, "only publish may write contents"
-              for jid, job in jobs.items():
-                  if jid != "publish":
-                      assert job.get("permissions") == {"contents": "read"}, f"job {jid} must have contents: read"
-              matrix = jobs["build"]["strategy"]["matrix"]["include"]
-              oses = {entry["os"] for entry in matrix}
-              assert oses == {"ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2022"}, f"matrix mismatch: {oses}"
-              build_runs = "\n".join(s.get("run", "") for s in jobs["build"]["steps"])
-              assert "sh bootstrap/build.sh --verify" in build_runs, "build job must run bootstrap/build.sh --verify"
-              assert "sh tools/ci_check.sh" in build_runs, "build job must run tools/ci_check.sh"
-              gen_steps = [s for s in jobs["attest"]["steps"] if "release_attest.py generate" in s.get("run", "")]
-              assert len(gen_steps) == 1, "attest job must have exactly one attestation generate step"
-              gen_run = gen_steps[0]["run"]
-              for token in ("--sign-targets all", "--require-signature", "--verify-cmd", "--sign-cmd"):
-                  assert token in gen_run, f"attest generate step missing {token}"
-              verify_steps = [
-                  s for jid, job in jobs.items() if jid != "attest"
-                  for s in job["steps"] if "release_attest.py verify" in s.get("run", "")
-              ]
-              assert verify_steps, "missing independent attest verification job"
-              assert "attest" in jobs["verify-attestation"]["needs"]
-              assert "verify-attestation" in jobs["publish"]["needs"]
-              for vs in verify_steps:
-                  for token in ("--require-signature", "--verify-cmd", "--expected-artifacts"):
-                      assert token in vs["run"], f"independent verify step missing {token}"
-              assert "secrets.RELEASE_SIGNING_CMD" in rtext, "signing command must come from explicit configuration"
-              assert "RELEASE_SIGNING_CMD" in rtext and "RELEASE_VERIFY_CMD" in rtext
-          else:
-              for token in (
-                  "tags: ['v*']", "workflow_dispatch", "required: true",
-                  "ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2022",
-                  "sh bootstrap/build.sh --verify", "sh tools/ci_check.sh",
-                  "release_attest.py generate", "--sign-targets all",
-                  "--require-signature", "--verify-cmd", "--expected-artifacts",
-                  "secrets.RELEASE_SIGNING_CMD", "RELEASE_SIGNING_CMD", "RELEASE_VERIFY_CMD",
-                  "verify-attestation",
-              ):
-                  assert token in rtext, f"release.yml missing required gate token: {token}"
-              assert re.search(r"^\s*contents:\s*read\s*$", rtext, re.M), "missing contents: read"
-              assert re.search(r"^\s*contents:\s*write\s*$", rtext, re.M), "missing explicit contents: write"
-          print("ok: release workflow YAML syntax and attestation gate invariants")
-          PY
+          python3 tools/rt_ffi_audit.py --check
+          python3 tools/rt_ffi_audit.py --selftest
