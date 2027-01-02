@@ -66,7 +66,11 @@ pub fn cmd_debug(argc: i64) -> i64 with fs.Read + fs.Write {
     var i: i64 = 3
     while i < argc {
         let a = sys.arg(i)
-        if str.eq(a, "--out") || str.eq(a, "-o") {
+        if str.eq(a, "--help") || str.eq(a, "-h") {
+            io.println("usage: grace debug capabilities [--out <file>]")
+            io.println("       prints a canonical JSON capability matrix for debug/sanitize tooling")
+            return 0
+        } else if str.eq(a, "--out") || str.eq(a, "-o") {
             if i + 1 >= argc { io.eprintln("error: --out requires a path"); return 1 }
             i += 1
             out_path = sys.arg(i)
@@ -77,8 +81,15 @@ pub fn cmd_debug(argc: i64) -> i64 with fs.Read + fs.Write {
         i += 1
     }
 
-    let ast = pkg_ast_load(".")
+    let root = pkg_find_root(".")
+    let ast = pkg_ast_load(root)
+    if !ast.ok {
+        io.eprintln(pkg_ast_format_error(root, ast))
+        return 1
+    }
     var backtrace_symbols = StrVec.new()
+    backtrace_symbols.push("ios-arm64")
+    backtrace_symbols.push("ios-sim")
     backtrace_symbols.push("linux-x64")
     backtrace_symbols.push("macos-arm64")
     backtrace_symbols.push("macos-x64")

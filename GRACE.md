@@ -619,6 +619,8 @@ Package {
     hash: .Secure                                           // optional: .Fast (default) | .Secure (reject unkeyed hash maps)
     backtrace: .None                                        // optional: .None (default, zero cost) | .OnTrap (`GRACE_BACKTRACE=1`)
     revocation: .OCSPStaplingCRL                            // optional: .None (default, zero cost) | .OCSPStapling | .OCSPStaplingCRL
+    debug: .None                                            // optional: .None (default, zero cost; .LineTables fails closed)
+    sanitize: .None                                         // optional: .None (default, zero cost; .Address/.Undefined/.Thread fail closed)
     libs: ["m"]                                             // optional native libraries to link
     deps: {
         "std": Dep { source: .Std, caps: [] }
@@ -1047,11 +1049,14 @@ grace profile <FILE>
 grace web <build|dev> [DIR] [-o OUT] [--port N] [--server] [--help]
 grace doc [PATH] [-o DIR] [--format html|md|json] [--title T] [--prefix P] [--repo URL] [--private] [--serve [--port N]] [--help]
 grace api [MODULE | MODULE.SYMBOL | FILE.grace]... [--docs] [--help]
+grace api surface [PATH] [--out FILE] [--private] [--help]
+grace api diff <OLD> <NEW> [--strict] [--help]
+grace debug capabilities [--out FILE] [--help]
 grace fmt [--check] <FILE>
 grace lint [--fix] <FILE>
 grace audit [--strict-ffi] [--strict-prod] <FILE>
 grace repl
-grace lsp
+grace lsp [--semantic] [--help]
 ```
 
 Runtime traps (`grace_trap_at`, emitted for assertions, bounds/index checks, division-by-zero, `--checked-arith` / `arith: .Trap` / `@overflow(trap)` integer overflows, preconditions, `@budget` and let-else fallthrough) include the source `file:line | <source line>` in their stderr diagnostic (the snippet is captured at compile time, adding zero runtime cost). Opt-in trap backtraces are controlled by `backtrace: .None` (default: links zero backtrace code/strings/anchor/symbol table and never reads the environment or frame pointers) or `backtrace: .OnTrap` in `package.grace`, which preserves standard frame pointers on x86-64 and ARM64 and checks `GRACE_BACKTRACE=1` (exact `"1"`, case-insensitive key on Windows, gated by `env.allow_keys` / `grace_cap_env_check`) at trap time to emit a bounded frame-pointer chain (max 32 frames; unavailable on wasm32). Under `.OnTrap`, Linux x64 ELF (including hot/cold split `.rodata`) and macOS/iOS Mach-O linkers emit a compact read-only `GRACEBT1` function-entry symbol table anchored via an explicit `bt_anchor_ro_id` slot with a `text_end_vaddr` upper bound so matched Grace frames print `  #N 0x... module.fn (+0xN)` via thread-safe stack-local lookup while unmatched addresses stay plain hex with no fabricated names (Linux ARM64/Android ELF and Windows PE emit hex return addresses only). `grace lsp` (v0.5.0) tracks open documents in a per-URI map and provides package-policy-aware diagnostics, incremental `textDocumentSync: 2` (`contentChanges` with UTF-16-aware `range` edits), full-document `textDocument/formatting`, `documentSymbol`, `definition`, `hover`, lexical `completion` (keywords + top-level/package declarations), single-document `rename` (skipping strings and comments), `references` and `workspace/symbol`. `grace lsp --semantic` explicitly opts into a bounded canonical `module.name` AST/import-graph index enabling cross-package `definition`/`references`/`rename` and tier/deprecation-aware `workspace/symbol`; ambiguous unqualified names fail closed with `null` / `[]` / empty `changes`, and the default mode keeps zero indexing cost. Full stdlib navigation and semantic type inference remain post-v0.5. DWARF debug info (`.debug_line`/`.debug_info`), `.eh_frame`, sanitizers (ASan/UBSan/TSan) and code coverage remain post-v0.5 tooling work: manifest `debug: .None` / `sanitize: .None` are the explicit defaults, unsupported values fail closed with `error[manifest_parse]`, and `grace debug capabilities [--out <file>]` emits a deterministic JSON capability matrix (including per-target `backtrace_symbols` / `backtrace_hex`).
