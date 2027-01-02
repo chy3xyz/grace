@@ -1421,6 +1421,387 @@ fn lsp_rename(id: i64, uri: str, src: str, line: i64, col: i64, new_name: str) {
     lsp_send(resp.finish())
 }
 
+/// Fixed-width depth key so lexical scope containment is a string comparison.
+fn lsp_depth_key(depth: i64) -> str {
+    str.pad_left(str.from_i64(depth), 5, "0")
+}
+
+fn lsp_local_shadowed(locals: StrVec, name: str, depth: i64) -> bool {
+    let cur = lsp_depth_key(depth)
+    var i = locals.len() - 2
+    while i >= 0 {
+        if str.cmp(locals.get(i), cur) <= 0 && str.eq(locals.get(i + 1), name) {
+            return true
+        }
+        i -= 2
+    }
+    false
+}
+
+fn lsp_locals_pop_depth(mut locals: StrVec, depth: i64) {
+    let key = lsp_depth_key(depth)
+    while locals.len() >= 2 && str.eq(locals.get(locals.len() - 2), key) {
+        let _ = locals.pop()
+        let _ = locals.pop()
+    }
+}
+
+/// Records `NAME:` bindings inside the first parameter list of a `fn` header.
+fn lsp_add_fn_params(mut locals: StrVec, ln: str, from: i64, depth: i64) {
+    let n = str.len(ln)
+    var p = from
+    while p < n && str.byte_at(ln, p) != 40 { p += 1 }
+    if p >= n { return }
+    let close = str.find_from(ln, ")", p)
+    let end = if close >= 0 { close } else { n }
+    let key = lsp_depth_key(depth)
+    p += 1
+    while p < end {
+        let c = str.byte_at(ln, p)
+        if c == 39 {
+            if p + 1 < end && str.byte_at(ln, p + 1) == 92 {
+                if p + 3 < end && str.byte_at(ln, p + 3) == 39 { p += 4; continue }
+            } else if p + 2 < end && str.byte_at(ln, p + 2) == 39 { p += 3; continue }
+        }
+        if c == 34 {
+            p += 1
+            while p < end && str.byte_at(ln, p) != 34 {
+                if str.byte_at(ln, p) == 92 { p += 1 }
+                p += 1
+            }
+            p += 1
+            continue
+        }
+        if lsp_is_ident_char(c) {
+            let wst = p
+            while p < end && lsp_is_ident_char(str.byte_at(ln, p)) { p += 1 }
+            let w = str.slice(ln, wst, p)
+            let q = lsp_skip_ws(ln, p)
+            if q < end && str.byte_at(ln, q) == 58 && !lsp_is_keyword(w) {
+                locals.push(key)
+                locals.push(w)
+            }
+            continue
+        }
+        p += 1
+    }
+}
+
+/// Single lexical pass over one document that both verifies the cursor is in
+/// active code (not a comment/string/shadowed local) and collects exact whole-word
+/// occurrences of `name`, skipping comments, strings, char literals, other
+/// declarations and shadowed local bindings. Hits are flat
+/// `(line, u16_start, u16_end, is_target_decl)` quadruples.
+fn lsp_scan_refs(src: str, uri: str, name: str, decl_uri: str, decl_line: i64,
+                 decl_col: i64, include_decl: bool, cursor_line: i64,
+                 cursor_bcol: i64, max_hits: i64) -> (bool, StrVec) {
+    var hits = StrVec.with_capacity(32)
+    var locals = StrVec.with_capacity(32)
+    var st = lsp_scan_state_new()
+    var cursor_ok = false
+    var cursor_checked = false
+    var line: i64 = 0
+    for ln in src.lines() {
+        let n = str.len(ln)
+        let can_decl = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
+                       (st.brace_depth == 0 || (st.in_extern_block && st.brace_depth == 1))
+        let d = if can_decl { lsp_parse_decl_line(ln) } else { LspDecl { kw: "", name: "", col: 0 } }
+        let decl_word_col = if str.len(d.kw) > 0 && str.eq(d.name, name) { d.col } else { -1 }
+        var eff_depth: i64 = st.brace_depth
+        if can_decl && str.eq(d.kw, "fn") {
+            eff_depth = st.brace_depth + 1
+            lsp_add_fn_params(mut locals, ln, d.col + str.len(d.name), eff_depth)
+        }
+        var i: i64 = 0
+        while i < n {
+            if !cursor_checked && line == cursor_line && i >= cursor_bcol {
+                cursor_ok = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
+                            !lsp_local_shadowed(locals, name, eff_depth)
+                cursor_checked = true
+            }
+            let c = str.byte_at(ln, i)
+            if st.comment_depth > 0 {
+                if c == 47 && i + 1 < n && str.byte_at(ln, i + 1) == 42 { st.comment_depth += 1; i += 2; continue }
+                if c == 42 && i + 1 < n && str.byte_at(ln, i + 1) == 47 { st.comment_depth -= 1; i += 2; continue }
+                i += 1
+                continue
+            }
+            if st.in_triple_str {
+                if c == 34 && i + 2 < n && str.byte_at(ln, i + 1) == 34 && str.byte_at(ln, i + 2) == 34 {
+                    st.in_triple_str = false; i += 3; continue
+                }
+                i += 1
+                continue
+            }
+            if st.in_str {
+                if c == 92 && i + 1 < n { i += 2; continue }
+                if c == 34 { st.in_str = false }
+                i += 1
+                continue
+            }
+            if c == 47 && i + 1 < n {
+                let nx = str.byte_at(ln, i + 1)
+                if nx == 47 {
+                    if !cursor_checked && line == cursor_line && cursor_bcol >= i {
+                        cursor_ok = false
+                        cursor_checked = true
+                    }
+                    break
+                }
+                if nx == 42 { st.comment_depth += 1; i += 2; continue }
+            }
+            if c == 34 {
+                if i + 2 < n && str.byte_at(ln, i + 1) == 34 && str.byte_at(ln, i + 2) == 34 {
+                    st.in_triple_str = true; i += 3; continue
+                }
+                st.in_str = true; i += 1; continue
+            }
+            if c == 39 {
+                if i + 1 < n && str.byte_at(ln, i + 1) == 92 {
+                    if i + 3 < n && str.byte_at(ln, i + 3) == 39 { i += 4; continue }
+                } else if i + 2 < n && str.byte_at(ln, i + 2) == 39 {
+                    i += 3; continue
+                }
+            }
+            if lsp_is_ident_char(c) {
+                let wst = i
+                while i < n && lsp_is_ident_char(str.byte_at(ln, i)) { i += 1 }
+                let w = str.slice(ln, wst, i)
+                if str.eq(w, "let") || str.eq(w, "var") || str.eq(w, "for") {
+                    let lp = lsp_skip_ws(ln, i)
+                    var le = lp
+                    while le < n && lsp_is_ident_char(str.byte_at(ln, le)) { le += 1 }
+                    if le > lp {
+                        locals.push(lsp_depth_key(st.brace_depth))
+                        locals.push(str.slice(ln, lp, le))
+                    }
+                }
+                if str.eq(w, name) {
+                    let is_decl_here = wst == decl_word_col
+                    let u16_st = lsp_byte_to_utf16_col(ln, wst)
+                    let is_target_decl = is_decl_here && str.eq(uri, decl_uri) &&
+                                         line == decl_line && u16_st == decl_col
+                    if (!is_decl_here || (is_target_decl && include_decl)) &&
+                       hits.len() < max_hits * 4 &&
+                       !lsp_local_shadowed(locals, name, eff_depth)
+                    {
+                        hits.push(str.from_i64(line))
+                        hits.push(str.from_i64(u16_st))
+                        hits.push(str.from_i64(lsp_byte_to_utf16_col(ln, i)))
+                        hits.push(if is_target_decl { "1" } else { "0" })
+                    }
+                }
+                continue
+            }
+            if c == 123 { st.brace_depth += 1; i += 1; continue }
+            if c == 125 {
+                if st.brace_depth > 0 {
+                    lsp_locals_pop_depth(mut locals, st.brace_depth)
+                    st.brace_depth -= 1
+                }
+                i += 1
+                continue
+            }
+            i += 1
+        }
+        if !cursor_checked && line == cursor_line {
+            cursor_ok = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
+                        !lsp_local_shadowed(locals, name, st.brace_depth)
+            cursor_checked = true
+        }
+        line += 1
+    }
+    (cursor_ok, hits)
+}
+
+fn lsp_send_empty_locations(id: i64) {
+    var resp = StringBuilder.with_capacity(64)
+    resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    resp.push_i64(id)
+    resp.push_str(",\"result\":[]}")
+    lsp_send(resp.finish())
+}
+
+/// Candidate URIs for `textDocument/references`: active doc, other open session
+/// docs, then bounded package files on disk (each URI appears at most once).
+fn lsp_ref_doc_uris(active_uri: str) -> StrVec with fs.Read {
+    var uris = StrVec.with_capacity(32)
+    uris.push(active_uri)
+    lsp_docs_ensure()
+    let open = g_lsp_docs.keys()
+    var i: i64 = 0
+    while i < open.len() && uris.len() < 260 {
+        let u = open.get(i)
+        if str.ends_with(u, ".grace") && !str.eq(u, active_uri) { uris.push(u) }
+        i += 1
+    }
+    let self_path = lsp_uri_to_path(active_uri)
+    let root = pkg_find_root(self_path)
+    if str.len(root) > 0 {
+        var files = fs.walk_dir(root)
+        var fi: i64 = 0
+        var scanned: i64 = 0
+        while fi < files.len() && scanned < 200 && uris.len() < 260 {
+            let f = files.get(fi)
+            let norm = str.replace_all(f, "\\", "/")
+            if str.ends_with(norm, ".grace") && !lsp_should_skip_path(norm) {
+                let furi = lsp_path_to_uri(f)
+                var dup = false
+                var j: i64 = 0
+                while j < uris.len() {
+                    if str.eq(uris.get(j), furi) { dup = true; break }
+                    j += 1
+                }
+                if !dup {
+                    scanned += 1
+                    uris.push(furi)
+                }
+            }
+            fi += 1
+        }
+    }
+    uris
+}
+
+/// `textDocument/references`: exact whole-word references to the declaration
+/// resolved by the existing definition/rename rules. Returns `[]` (never
+/// fabricated symbols) when the cursor is on a comment, string, keyword or
+/// shadowed local, or when no declaration resolves.
+fn lsp_references(id: i64, uri: str, src: str, line: i64, col: i64,
+                  include_decl: bool) with fs.Read {
+    let word = lsp_word_at(src, line, col)
+    if str.len(word) == 0 || !lsp_valid_rename_name(word) || lsp_is_keyword(word) {
+        lsp_send_empty_locations(id)
+        return
+    }
+    let hit = lsp_find_decl(uri, src, word)
+    let b = lsp_line_bounds(src, line)
+    if hit.line < 0 || b.0 < 0 {
+        lsp_send_empty_locations(id)
+        return
+    }
+    let line_str = str.slice(src, b.0, b.1)
+    let bcol = if col > 0 { lsp_utf16_to_byte_col(line_str, col) } else { 0 }
+    let uris = lsp_ref_doc_uris(uri)
+    var sb = StringBuilder.with_capacity(512)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":[")
+    var count: i64 = 0
+    var ui: i64 = 0
+    while ui < uris.len() && count < 500 {
+        let u = uris.get(ui)
+        let dr = lsp_doc_get(u)
+        if dr.0 {
+            let scan = lsp_scan_refs(dr.1, u, word, hit.uri, hit.line, hit.col,
+                                     include_decl, line, bcol, 500)
+            if ui == 0 && !scan.0 {
+                lsp_send_empty_locations(id)
+                return
+            }
+            let hits = scan.1
+            var hi: i64 = 0
+            while hi + 3 < hits.len() && count < 500 {
+                if count > 0 { sb.push_byte(44) }
+                sb.push_str("{\"uri\":\"")
+                sb.push_str(lsp_json_escape(u))
+                sb.push_str("\",\"range\":{\"start\":{\"line\":")
+                sb.push_str(hits.get(hi))
+                sb.push_str(",\"character\":")
+                sb.push_str(hits.get(hi + 1))
+                sb.push_str("},\"end\":{\"line\":")
+                sb.push_str(hits.get(hi))
+                sb.push_str(",\"character\":")
+                sb.push_str(hits.get(hi + 2))
+                sb.push_str("}}}")
+                count += 1
+                hi += 4
+            }
+        }
+        ui += 1
+    }
+    sb.push_str("]}")
+    lsp_send(sb.finish())
+}
+
+fn lsp_ws_symbol_match(name: str, query: str) -> bool {
+    if str.len(query) == 0 { return true }
+    str.contains(str.to_lower(name), str.to_lower(query))
+}
+
+/// `workspace/symbol`: case-insensitive substring filter over top-level and
+/// `impl`-method declarations in currently open session documents, capped at
+/// 120 items with deduplication by (uri, line, column, name).
+fn lsp_workspace_symbols(id: i64, query: str) with fs.Read {
+    lsp_docs_ensure()
+    let uris = g_lsp_docs.keys()
+    var sb = StringBuilder.with_capacity(1024)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    sb.push_i64(id)
+    sb.push_str(",\"result\":[")
+    var seen = StrVec.with_capacity(256)
+    var count: i64 = 0
+    var ui: i64 = 0
+    while ui < uris.len() && ui < 200 && count < 120 {
+        let u = uris.get(ui)
+        let dr = lsp_doc_get(u)
+        if dr.0 && str.ends_with(u, ".grace") {
+            var st = lsp_scan_state_new()
+            var impl_depth: i64 = -1
+            var line: i64 = 0
+            for ln in dr.1.lines() {
+                let can_top = st.comment_depth == 0 && !st.in_str && !st.in_triple_str &&
+                              (st.brace_depth == 0 || (st.in_extern_block && st.brace_depth == 1))
+                let can_impl = impl_depth >= 0 && st.brace_depth == impl_depth &&
+                               st.comment_depth == 0 && !st.in_str && !st.in_triple_str
+                if can_top || can_impl {
+                    let d = lsp_parse_decl_line(ln)
+                    if can_top && str.eq(d.kw, "impl") { impl_depth = st.brace_depth + 1 }
+                    if str.len(d.kw) > 0 && str.len(d.name) > 0 && lsp_ws_symbol_match(d.name, query) {
+                        let dcol = lsp_byte_to_utf16_col(ln, d.col)
+                        let dend = lsp_byte_to_utf16_col(ln, d.col + str.len(d.name))
+                        let key = str.concat(u, str.concat("|", str.concat(str.from_i64(line),
+                                  str.concat("|", str.concat(str.from_i64(dcol), str.concat("|", d.name))))))
+                        var dup = false
+                        var si: i64 = 0
+                        while si < seen.len() {
+                            if str.eq(seen.get(si), key) { dup = true; break }
+                            si += 1
+                        }
+                        if !dup {
+                            seen.push(key)
+                            if count > 0 { sb.push_byte(44) }
+                            sb.push_str("{\"name\":\"")
+                            sb.push_str(lsp_json_escape(d.name))
+                            sb.push_str("\",\"kind\":")
+                            sb.push_i64(lsp_sym_kind(d.kw))
+                            sb.push_str(",\"location\":{\"uri\":\"")
+                            sb.push_str(lsp_json_escape(u))
+                            sb.push_str("\",\"range\":{\"start\":{\"line\":")
+                            sb.push_i64(line)
+                            sb.push_str(",\"character\":")
+                            sb.push_i64(dcol)
+                            sb.push_str("},\"end\":{\"line\":")
+                            sb.push_i64(line)
+                            sb.push_str(",\"character\":")
+                            sb.push_i64(dend)
+                            sb.push_str("}}}}")
+                            count += 1
+                        }
+                    }
+                }
+                lsp_scan_advance_line(mut st, ln)
+                if impl_depth >= 0 && st.brace_depth < impl_depth { impl_depth = -1 }
+                line += 1
+                if count >= 120 { break }
+            }
+        }
+        ui += 1
+    }
+    sb.push_str("]}")
+    lsp_send(sb.finish())
+}
+
 pub fn cmd_lsp() -> i64 with fs.Read {
     loop {
         var content_len: i64 = 0
@@ -1444,7 +1825,7 @@ pub fn cmd_lsp() -> i64 with fs.Read {
             var resp = StringBuilder.with_capacity(256)
             resp.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
             resp.push_i64(id)
-            resp.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"renameProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"grace-lsp\",\"version\":\"0.3.0\"}}}")
+            resp.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"renameProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true,\"referencesProvider\":true,\"workspaceSymbolProvider\":true},\"serverInfo\":{\"name\":\"grace-lsp\",\"version\":\"0.4.0\"}}}")
             lsp_send(resp.finish())
         } else if str.eq(method, "shutdown") {
             let id = doc.get_i64("id")
@@ -1499,6 +1880,17 @@ pub fn cmd_lsp() -> i64 with fs.Read {
                 doc.get_path_i64("params.position.line"),
                 doc.get_path_i64("params.position.character"),
                 doc.get_path("params.newName"))
+        } else if str.eq(method, "textDocument/references") {
+            let uri = doc.get_path("params.textDocument.uri")
+            let doc_res = lsp_doc_get(uri)
+            let src = if doc_res.0 { doc_res.1 } else { "" }
+            let inc = doc.has_path("params.context.includeDeclaration") &&
+                      doc.get_path_bool("params.context.includeDeclaration")
+            lsp_references(doc.get_i64("id"), uri, src,
+                doc.get_path_i64("params.position.line"),
+                doc.get_path_i64("params.position.character"), inc)
+        } else if str.eq(method, "workspace/symbol") {
+            lsp_workspace_symbols(doc.get_i64("id"), doc.get_path("params.query"))
         }
     }
     0
