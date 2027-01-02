@@ -260,10 +260,11 @@ return `false` (fail-closed, never a silent downgrade). All-zero limits make no
 OS calls and return `true` on every platform.
 
 On POSIX targets, requested values are pre-checked against the current hard
-limit via `getrlimit`, then both the soft and hard limits are lowered to the
-requested value via `setrlimit`. A lowered hard limit cannot be raised again
-without `CAP_SYS_RESOURCE`, so the call is irreversible for the lifetime of
-the process; requesting a larger value later returns `false`. `RLIMIT_CPU`
+limit (`prlimit64` on Linux/Android, `getrlimit` on macOS/iOS), then both the
+soft and hard limits are lowered to the requested value (`prlimit64` on
+Linux/Android, `setrlimit` on macOS/iOS). A lowered hard limit cannot be raised
+again without `CAP_SYS_RESOURCE`, so the call is irreversible for the lifetime
+of the process; requesting a larger value later returns `false`. `RLIMIT_CPU`
 delivers `SIGXCPU` at the soft limit and `SIGKILL` at the hard limit.
 
 | Target | `max_rss_bytes` | `max_cpu_seconds` | `max_open_files` |

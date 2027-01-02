@@ -509,8 +509,8 @@ Grace keeps Blood's definition-level query engine (`Stage<R>` + cryptographic BL
 | Definition / Hover | `definitionProvider`, `hoverProvider` | `textDocument/definition`, `textDocument/hover`: declaration header lookup through the open buffer and bounded package files |
 | Document symbols | `documentSymbolProvider: true` | `textDocument/documentSymbol`: top-level and `extern` block declarations with precise UTF-16 ranges |
 | Formatting | `documentFormattingProvider: true` | `textDocument/formatting`: canonical 4-space replacement over the full original buffer |
-| References | `referencesProvider: true` | `textDocument/references`: exact occurrences of the declaration resolved by definition/rename rules; honors `context.includeDeclaration`; skips strings, comments, char literals, other declarations and shadowed parameter/`let`/`var`/`for` bindings; `[]` when unresolved |
-| Workspace symbols | `workspaceSymbolProvider: true` | `workspace/symbol`: case-insensitive substring filter over top-level and `impl`-method declarations in currently open session documents; deduplicated by `(uri, line, column, name)`, capped at 120 items |
+| References | `referencesProvider: true` | `textDocument/references`: exact occurrences of the declaration resolved by definition/rename rules; honors `context.includeDeclaration` (including `extern` blocks); skips strings, comments, char literals, other declarations, unrelated open files that declare the same top-level name, and shadowed single/multi-line parameter/`let [mut]`/`var [mut]`/`for [take]` bindings (while scanning `let x = x()` RHS before binding); `[]` when unresolved |
+| Workspace symbols | `workspaceSymbolProvider: true` | `workspace/symbol`: case-insensitive substring filter over top-level and `impl`-method declarations (including next-line `{` `impl` blocks) in currently open session documents; deduplicated by `(uri, line, column, name)`, capped at 120 items |
 
 Cross-package semantic rename and stdlib navigation remain post-v0.5; `tools/lsp_smoke.py` is the end-to-end verification gate for all advertised capabilities.
 
