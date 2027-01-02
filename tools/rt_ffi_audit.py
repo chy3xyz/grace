@@ -120,51 +120,222 @@ def _is_ident_cont(ch: str) -> bool:
     return _is_ident_start(ch) or ("0" <= ch <= "9")
 
 
-def _scan_quoted_string(src: str, pos: int, rel_path: str, line: int) -> tuple[str, int, int]:
-    """Scan starting right AFTER the opening `"` until the closing `"`."""
+def _scan_quoted_string(
+    src: str, pos: int, rel_path: str, line: int, allow_interp: bool = True
+) -> tuple[str, int, int]:
+    """Scan starting right AFTER the opening `"` until the closing `"`.
+
+    Mirrors `compiler/lexer.grace` (`lex_string`): when `allow_interp` is True
+    (`"..."` and non-`re` tagged strings), handles `$$` escapes and `${ ... }`
+    interpolation expressions (tracking `brace_depth` across nested strings,
+    char literals, and comments inside `${ ... }`).
+    """
     n = len(src)
     out: list[str] = []
     start_line = line
+    brace_depth = 0
     while pos < n:
         ch = src[pos]
-        if ch == "\\":
-            if pos + 1 >= n:
-                raise AuditError("lex_error", "unterminated escape in string literal", f"{rel_path}:{start_line}")
-            nxt = src[pos + 1]
-            if nxt == "\n":
-                line += 1
-            esc_map = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
-            if nxt in esc_map:
-                out.append(esc_map[nxt])
-                pos += 2
-            elif nxt == "x" and pos + 3 < n:
-                hex_part = src[pos + 2 : pos + 4]
-                try:
-                    out.append(chr(int(hex_part, 16)))
-                    pos += 4
-                except ValueError:
+        if brace_depth == 0:
+            if ch == "\\":
+                if pos + 1 >= n:
+                    raise AuditError(
+                        "lex_error",
+                        "unterminated escape in string literal",
+                        f"{rel_path}:{start_line}",
+                    )
+                nxt = src[pos + 1]
+                if nxt == "\n":
+                    line += 1
+                esc_map = {
+                    "n": "\n",
+                    "r": "\r",
+                    "t": "\t",
+                    "0": "\0",
+                    "\\": "\\",
+                    '"': '"',
+                    "'": "'",
+                    "$": "$",
+                }
+                if nxt in esc_map:
+                    out.append(esc_map[nxt])
+                    pos += 2
+                elif nxt == "x" and pos + 3 < n:
+                    hex_part = src[pos + 2 : pos + 4]
+                    try:
+                        out.append(chr(int(hex_part, 16)))
+                        pos += 4
+                    except ValueError:
+                        out.append(nxt)
+                        pos += 2
+                elif nxt == "u" and pos + 2 < n and src[pos + 2] == "{":
+                    end_brace = src.find("}", pos + 3)
+                    if end_brace < 0:
+                        raise AuditError(
+                            "lex_error",
+                            "unterminated \\u{...} escape",
+                            f"{rel_path}:{line}",
+                        )
+                    hex_part = src[pos + 3 : end_brace]
+                    try:
+                        out.append(chr(int(hex_part, 16)))
+                    except ValueError:
+                        out.append(src[pos : end_brace + 1])
+                    pos = end_brace + 1
+                else:
                     out.append(nxt)
                     pos += 2
-            elif nxt == "u" and pos + 2 < n and src[pos + 2] == "{":
-                end_brace = src.find("}", pos + 3)
-                if end_brace < 0:
-                    raise AuditError("lex_error", "unterminated \\u{...} escape", f"{rel_path}:{line}")
-                hex_part = src[pos + 3 : end_brace]
-                try:
-                    out.append(chr(int(hex_part, 16)))
-                except ValueError:
-                    out.append(src[pos : end_brace + 1])
-                pos = end_brace + 1
-            else:
-                out.append(nxt)
-                pos += 2
+                continue
+            if ch == '"':
+                return "".join(out), pos + 1, line
+            if allow_interp and ch == "$" and pos + 1 < n:
+                nxt = src[pos + 1]
+                if nxt == "$":
+                    out.append("$")
+                    pos += 2
+                    continue
+                if nxt == "{":
+                    out.append("${")
+                    brace_depth = 1
+                    pos += 2
+                    continue
+            if ch == "\n":
+                line += 1
+            out.append(ch)
+            pos += 1
             continue
-        if ch == '"':
-            return "".join(out), pos + 1, line
+
+        # Inside `${ ... }` interpolation expression (`brace_depth > 0`):
         if ch == "\n":
             line += 1
+            out.append(ch)
+            pos += 1
+            continue
+
+        # Comments inside `${ ... }`
+        if ch == "/" and pos + 1 < n:
+            nxt = src[pos + 1]
+            if nxt == "/":
+                nl = src.find("\n", pos + 2)
+                if nl < 0:
+                    out.append(src[pos:])
+                    pos = n
+                else:
+                    out.append(src[pos : nl + 1])
+                    pos = nl + 1
+                    line += 1
+                continue
+            if nxt == "*":
+                cstart = pos
+                cstart_line = line
+                pos += 2
+                cdepth = 1
+                while pos < n and cdepth > 0:
+                    if src[pos] == "\n":
+                        line += 1
+                        pos += 1
+                    elif src[pos] == "/" and pos + 1 < n and src[pos + 1] == "*":
+                        cdepth += 1
+                        pos += 2
+                    elif src[pos] == "*" and pos + 1 < n and src[pos + 1] == "/":
+                        cdepth -= 1
+                        pos += 2
+                    else:
+                        pos += 1
+                if cdepth != 0:
+                    raise AuditError(
+                        "lex_error",
+                        "unterminated block comment in string interpolation",
+                        f"{rel_path}:{cstart_line}",
+                    )
+                out.append(src[cstart:pos])
+                continue
+
+        # Nested triple-quoted or quoted string inside `${ ... }`
+        if ch == '"':
+            if src.startswith('"""', pos):
+                _, end_pos, line = _scan_triple_string(src, pos, rel_path, line)
+            else:
+                _, end_pos, line = _scan_quoted_string(
+                    src, pos + 1, rel_path, line, allow_interp=True
+                )
+            out.append(src[pos:end_pos])
+            pos = end_pos
+            continue
+
+        # Nested character literal `'...'` inside `${ ... }`
+        if ch == "'":
+            end_pos, line = _scan_char_literal(src, pos + 1, rel_path, line)
+            out.append(src[pos:end_pos])
+            pos = end_pos
+            continue
+
+        # Identifiers and raw/byte/C/tagged strings inside `${ ... }`
+        if _is_ident_start(ch):
+            if ch == "r" and pos + 1 < n and src[pos + 1] in ('"', "#"):
+                cp = pos + 1
+                while cp < n and src[cp] == "#":
+                    cp += 1
+                if cp < n and src[cp] == '"':
+                    _, end_pos, line = _scan_raw_string(src, pos, rel_path, line)
+                    out.append(src[pos:end_pos])
+                    pos = end_pos
+                    continue
+            if ch == "b" and pos + 1 < n:
+                if src[pos + 1] == '"':
+                    _, end_pos, line = _scan_quoted_string(
+                        src, pos + 2, rel_path, line, allow_interp=False
+                    )
+                    out.append(src[pos:end_pos])
+                    pos = end_pos
+                    continue
+                if src[pos + 1] == "'":
+                    end_pos, line = _scan_char_literal(src, pos + 2, rel_path, line)
+                    out.append(src[pos:end_pos])
+                    pos = end_pos
+                    continue
+            if ch == "c" and pos + 1 < n and src[pos + 1] == '"':
+                _, end_pos, line = _scan_quoted_string(
+                    src, pos + 2, rel_path, line, allow_interp=False
+                )
+                out.append(src[pos:end_pos])
+                pos = end_pos
+                continue
+            end_pos = pos + 1
+            while end_pos < n and _is_ident_cont(src[end_pos]):
+                end_pos += 1
+            word = src[pos:end_pos]
+            if (
+                end_pos < n
+                and src[end_pos] == '"'
+                and len(word) >= 2
+                and "a" <= word[0] <= "z"
+                and word not in GRACE_KEYWORDS
+            ):
+                _, str_end, line = _scan_quoted_string(
+                    src, end_pos + 1, rel_path, line, allow_interp=(word != "re")
+                )
+                out.append(src[pos:str_end])
+                pos = str_end
+                continue
+            out.append(word)
+            pos = end_pos
+            continue
+
+        if ch == "{":
+            brace_depth += 1
+            out.append(ch)
+            pos += 1
+            continue
+        if ch == "}":
+            brace_depth -= 1
+            out.append(ch)
+            pos += 1
+            continue
+
         out.append(ch)
         pos += 1
+
     raise AuditError("lex_error", "unterminated string literal", f"{rel_path}:{start_line}")
 
 
@@ -293,7 +464,9 @@ def tokenize(src: str, rel_path: str) -> list[Tok]:
                 tokens.append(Tok("str", src[pos:end_pos], val, tok_line))
                 pos = end_pos
             else:
-                val, end_pos, line = _scan_quoted_string(src, pos + 1, rel_path, line)
+                val, end_pos, line = _scan_quoted_string(
+                    src, pos + 1, rel_path, line, allow_interp=True
+                )
                 tokens.append(Tok("str", src[pos:end_pos], val, tok_line))
                 pos = end_pos
             continue
@@ -322,7 +495,9 @@ def tokenize(src: str, rel_path: str) -> list[Tok]:
             # Byte string `b"..."` or byte literal `b'...'`
             if ch == "b" and pos + 1 < n:
                 if src[pos + 1] == '"':
-                    val, end_pos, line = _scan_quoted_string(src, pos + 2, rel_path, line)
+                    val, end_pos, line = _scan_quoted_string(
+                        src, pos + 2, rel_path, line, allow_interp=False
+                    )
                     tokens.append(Tok("str", src[pos:end_pos], val, tok_line))
                     pos = end_pos
                     continue
@@ -333,7 +508,9 @@ def tokenize(src: str, rel_path: str) -> list[Tok]:
                     continue
             # C string `c"..."`
             if ch == "c" and pos + 1 < n and src[pos + 1] == '"':
-                val, end_pos, line = _scan_quoted_string(src, pos + 2, rel_path, line)
+                val, end_pos, line = _scan_quoted_string(
+                    src, pos + 2, rel_path, line, allow_interp=False
+                )
                 tokens.append(Tok("str", src[pos:end_pos], val, tok_line))
                 pos = end_pos
                 continue
@@ -350,7 +527,9 @@ def tokenize(src: str, rel_path: str) -> list[Tok]:
                 and "a" <= word[0] <= "z"
                 and word not in GRACE_KEYWORDS
             ):
-                val, str_end, line = _scan_quoted_string(src, end_pos + 1, rel_path, line)
+                val, str_end, line = _scan_quoted_string(
+                    src, end_pos + 1, rel_path, line, allow_interp=(word != "re")
+                )
                 tokens.append(Tok("str", src[pos:str_end], val, tok_line))
                 pos = str_end
                 continue
@@ -456,6 +635,24 @@ def _format_type_tokens(toks: list[Tok]) -> str:
     return "".join(out).strip()
 
 
+def _consume_type_suffixes(tokens: list[Tok], pos: int, end: int, rel_path: str) -> int:
+    """Consume optional trailing `?` suffixes and `of(...)` provenance clauses."""
+    while pos < end:
+        if tokens[pos].text == "?":
+            pos += 1
+        elif (
+            tokens[pos].kind == "ident"
+            and tokens[pos].text == "of"
+            and pos + 1 < end
+            and tokens[pos + 1].text == "("
+        ):
+            close = match_close(tokens, pos + 1, "(", ")", rel_path)
+            pos = close + 1
+        else:
+            break
+    return pos
+
+
 def _parse_base_type(tokens: list[Tok], pos: int, end: int, rel_path: str) -> tuple[str, int]:
     """Parse a single Grace type (excluding top-level union `|`), returning (norm_str, next_pos)."""
     if pos >= end:
@@ -485,8 +682,7 @@ def _parse_base_type(tokens: list[Tok], pos: int, end: int, rel_path: str) -> tu
         if pos < end and tokens[pos].text == "->":
             pos += 1
             _, pos = _parse_base_type(tokens, pos, end, rel_path)
-        while pos < end and tokens[pos].text == "?":
-            pos += 1
+        pos = _consume_type_suffixes(tokens, pos, end, rel_path)
         return _format_type_tokens(tokens[start:pos]), pos
 
     # `fn(...) [-> T]`
@@ -499,8 +695,7 @@ def _parse_base_type(tokens: list[Tok], pos: int, end: int, rel_path: str) -> tu
         if pos < end and tokens[pos].text == "->":
             pos += 1
             _, pos = _parse_base_type(tokens, pos, end, rel_path)
-        while pos < end and tokens[pos].text == "?":
-            pos += 1
+        pos = _consume_type_suffixes(tokens, pos, end, rel_path)
         return _format_type_tokens(tokens[start:pos]), pos
 
     # `dyn Trait[...]`
@@ -511,16 +706,14 @@ def _parse_base_type(tokens: list[Tok], pos: int, end: int, rel_path: str) -> tu
     if pos < end and tokens[pos].text == "(":
         close = match_close(tokens, pos, "(", ")", rel_path)
         pos = close + 1
-        while pos < end and tokens[pos].text == "?":
-            pos += 1
+        pos = _consume_type_suffixes(tokens, pos, end, rel_path)
         return _format_type_tokens(tokens[start:pos]), pos
 
     # Slice / fixed array `[T]` or `[T; N]`
     if pos < end and tokens[pos].text == "[":
         close = match_close(tokens, pos, "[", "]", rel_path)
         pos = close + 1
-        while pos < end and tokens[pos].text == "?":
-            pos += 1
+        pos = _consume_type_suffixes(tokens, pos, end, rel_path)
         return _format_type_tokens(tokens[start:pos]), pos
 
     # Named path `a.b.Type[Args]`
@@ -531,8 +724,7 @@ def _parse_base_type(tokens: list[Tok], pos: int, end: int, rel_path: str) -> tu
         if pos < end and tokens[pos].text == "[":
             close = match_close(tokens, pos, "[", "]", rel_path)
             pos = close + 1
-        while pos < end and tokens[pos].text == "?":
-            pos += 1
+        pos = _consume_type_suffixes(tokens, pos, end, rel_path)
         return _format_type_tokens(tokens[start:pos]), pos
 
     raise AuditError(
@@ -1436,6 +1628,30 @@ def selftest(baseline_path: Path = DEFAULT_BASELINE) -> int:
             + 'extern "C" {\n    fn zz_bc_str_evil() -> i64\n}\n'
         ))
 
+    def bypass_interp_quote_desync(root: Path):
+        _edit(root, "std/rt_ui_browser.grace", lambda s: (
+            s + '\nfn _probe_i1() -> str { "${\'"\'}' + "'/*\" }\n"
+            + 'extern "C" {\n    fn zz_interp_desync_evil() -> i64\n}\n'
+            + 'fn _probe_i2() -> str { "*/\'${\'"\'}" }\n'
+        ))
+
+    def bypass_non_interp_dollar_brace(root: Path):
+        _edit(root, "std/rt_ui_browser.grace", lambda s: (
+            s + '\nfn _probe_ni1() { let _a = b"${"; let _b = c"${"; let _c = re"${"; let _d = "$${" }\n'
+            + 'extern "C" {\n    fn zz_non_interp_evil() -> i64\n}\n'
+            + 'fn _probe_ni2() { let _e = "}\\"}" }\n'
+        ))
+
+    def bypass_of_provenance_hides_with(root: Path):
+        _edit(root, "std/rt_ui_browser.grace", lambda s: (
+            s + "\nfn _probe_of_with(a: i64) -> i64 of(a) with zz.EvilEffect { a }\n"
+        ))
+
+    def bypass_of_opt_provenance_hides_with(root: Path):
+        _edit(root, "std/rt_ui_browser.grace", lambda s: (
+            s + "\nfn _probe_of_opt_with(a: i64) -> i64? of(a) with zz.EvilEffect { a }\n"
+        ))
+
     def bypass_pub_extern_block(root: Path):
         _edit(root, "std/rt_ui_browser.grace", lambda s: (
             s + '\npub extern "C" {\n    fn zz_pub_extern_block() -> i64\n}\n'
@@ -1530,12 +1746,16 @@ def selftest(baseline_path: Path = DEFAULT_BASELINE) -> int:
         ("removed extern C symbol fails closed", remove_symbol, None, "extern_c_symbol_removed", False),
         ("unknown with effect fails closed", add_unknown_effect, None, "unknown_effect", False),
         ("M4: void fn with unknown effect fails closed", m4_effect_without_return_arrow, None, "unknown_effect", False),
+        ("bypass 8a: return provenance of(a) hiding with zz.EvilEffect fails closed", bypass_of_provenance_hides_with, None, "unknown_effect", False),
+        ("bypass 8b: optional return provenance ? of(a) hiding with zz.EvilEffect fails closed", bypass_of_opt_provenance_hides_with, None, "unknown_effect", False),
         ("extern header tier drift fails closed", change_header, None, "extern_block_added", False),
         ("unbaselined rt file fails closed", add_file, None, "rt_file_added", False),
         ("bypass 1: nested block comment quote desync fails closed", bypass_nested_comment_desync, None, "extern_c_symbol_added", False),
         ("bypass 2a: raw string r##\"...\"## quote desync fails closed", bypass_raw_string_desync, None, "extern_c_symbol_added", False),
         ("bypass 2b: triple-quoted string desync fails closed", bypass_triple_string_desync, None, "extern_c_symbol_added", False),
         ("bypass 2c: byte/C string + char literal fails closed", bypass_byte_c_str_char, None, "extern_c_symbol_added", False),
+        ("bypass 2d: interpolated string ${'\"'} lexer desync fails closed", bypass_interp_quote_desync, None, "extern_c_symbol_added", False),
+        ("bypass 2e: non-interpolated b/c/re/${ and $${ fail closed", bypass_non_interp_dollar_brace, None, "extern_c_symbol_added", False),
         ("bypass 3a: pub extern \"C\" { ... } fails closed", bypass_pub_extern_block, None, "extern_c_symbol_added", False),
         ("bypass 3b: pub extern \"C\" fn decl (no ;) fails closed", bypass_pub_extern_fn_decl, None, "extern_c_symbol_added", False),
         ("bypass 3c: pub extern \"C\" fn def fails closed", bypass_pub_extern_fn_def, None, "extern_c_fn_def_added", False),

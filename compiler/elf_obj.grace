@@ -818,7 +818,7 @@ pub fn bt_build_rodata(
 ) -> Bytes {
     if !bt_anchor_valid(rodata, anchor_off) { return rodata.clone() }
     let nfns = fn_offs.len()
-    if nfns == 0 || fn_names.len() != nfns { return rodata.clone() }
+    if nfns == 0 || nfns > fn_names.len() { return rodata.clone() }
 
     var addrs = Vec.with_capacity(nfns)
     var idxs = Vec.with_capacity(nfns)

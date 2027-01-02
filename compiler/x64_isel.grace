@@ -7152,6 +7152,7 @@ pub fn x64_codegen_module_into(m: MirMod, mut a: X64Asm) {
 
     if n_shards <= 1 {
         x64_codegen_shard(m, 0, nfns, mut a)
+        while a.fn_offs.len() < m.fn_names.len() { a.fn_offs.push(-1) }
         return
     }
 
@@ -7209,6 +7210,7 @@ pub fn x64_codegen_module_into(m: MirMod, mut a: X64Asm) {
         x64_merge_shard(mut a, shards_asm[w], cuts[w], cuts[w + 1])
         w += 1
     }
+    while a.fn_offs.len() < m.fn_names.len() { a.fn_offs.push(-1) }
 }
 
 fn x64_codegen_fids_shard(
@@ -8046,6 +8048,7 @@ pub fn x64_codegen_module_link(
             }
             fid += 1
         }
+        while inp.asm.fn_offs.len() < m.fn_names.len() { inp.asm.fn_offs.push(-1) }
     } else {
         x64_codegen_module_into(m, mut inp.asm)
         if str.len(inp.asm.error) != 0 { return 0 }

@@ -139,11 +139,7 @@ fn supports_symbol_bt() -> bool {
         (str.eq(os, "linux") && str.eq(arch, "x86_64"))
 }
 
-fn binary_has_symtab_mode(dir: str, release: bool) -> bool with fs.Read {
-    let base = if release { "prog_rel" } else { "prog_dev" }
-    let bin = fs.path_join(dir, if fs.is_file(fs.path_join(dir, base + ".exe")) {
-        base + ".exe"
-    } else { base })
+fn binary_has_symtab_path(bin: str) -> bool with fs.Read {
     let data = fs.read_bytes(bin)
     let magic = 0x3154424543415247 // "GRACEBT1" little-endian
     var off = data.find_byte(71, 0)
@@ -173,6 +169,14 @@ fn binary_has_symtab_mode(dir: str, release: bool) -> bool with fs.Read {
         off = data.find_byte(71, off + 1)
     }
     false
+}
+
+fn binary_has_symtab_mode(dir: str, release: bool) -> bool with fs.Read {
+    let base = if release { "prog_rel" } else { "prog_dev" }
+    let bin = fs.path_join(dir, if fs.is_file(fs.path_join(dir, base + ".exe")) {
+        base + ".exe"
+    } else { base })
+    binary_has_symtab_path(bin)
 }
 
 fn binary_has_symtab(dir: str) -> bool with fs.Read {
@@ -701,4 +705,119 @@ test "text_end_vaddr rejects return addresses in static .o RX right after Grace 
         i += 1
     }
     assert saw_boom && saw_hex_between && saw_main, res.stderr
+}
+
+test "non-sharded --release and cross-compiled macos-x64 emit patched GRACEBT1 with pruned trailing fns" {
+    let dir = fresh_dir("pruned_tail")
+    defer { let _ = fs.remove_all(dir) }
+    let gbin = grace_bin()
+    let manifest = "Package {\n    name: \"bt_pruned_tail\"\n    backtrace: .OnTrap\n}\n"
+    // `println(boom(0))` under `--release` prunes trailing runtime helpers
+    // (such as `rt_digits2_u16`), leaving unemitted trailing `fn_names` slots.
+    let code = "fn boom(x: i64) -> i64 {\n" +
+        "    10 / x\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    println(boom(0))\n" +
+        "    0\n" +
+        "}\n"
+    let path = fs.path_join(dir, "boom.grace")
+    let _ = fs.write_text(path, code)
+    let _ = fs.write_text(fs.path_join(dir, "package.grace"), manifest)
+    let cache_dir = fs.path_join(dir, "cache")
+    let _ = fs.mkdir_all(cache_dir)
+
+    // 1. Single-core / non-sharded host `--release` build via GRACE_THREADS=1.
+    let host_bin = fs.path_join(dir, "prog_single_rel")
+    var bargv = StrVec.new()
+    bargv.push(gbin)
+    bargv.push("build")
+    bargv.push("--release")
+    bargv.push("--checked-arith")
+    bargv.push(path)
+    bargv.push("-o")
+    bargv.push(host_bin)
+    var bcmd = sys.Command.from_argv(bargv)
+    bcmd.env("GRACE_NO_CACHE", "1")
+    bcmd.env("GRACE_CACHE_DIR", cache_dir)
+    bcmd.env("GRACE_THREADS", "1")
+    bcmd.stdout(sys.STDIO_NULL)
+    bcmd.stderr(sys.STDIO_PIPE)
+    var bchild = bcmd.spawn()
+    assert bchild.is_valid()
+    var bout = Bytes.new()
+    while true {
+        let _ = bchild.poll_stderr(5000)
+        let chunk = bchild.read_stderr(4096)
+        if chunk.len() == 0 { break }
+        bout.push_bytes(chunk)
+    }
+    let brc = bchild.wait()
+    bchild.close_pipes()
+    assert brc == 0, bout.to_str()
+
+    let run_bin = if fs.is_file(host_bin + ".exe") { host_bin + ".exe" } else { host_bin }
+    var rargv = StrVec.new()
+    rargv.push(run_bin)
+    var rcmd = sys.Command.from_argv(rargv)
+    rcmd.env_clear()
+    rcmd.env("GRACE_BACKTRACE", "1")
+    rcmd.stdout(sys.STDIO_NULL)
+    rcmd.stderr(sys.STDIO_PIPE)
+    var rchild = rcmd.spawn()
+    assert rchild.is_valid()
+    var rout = Bytes.new()
+    while true {
+        let _ = rchild.poll_stderr(5000)
+        let chunk = rchild.read_stderr(4096)
+        if chunk.len() == 0 { break }
+        rout.push_bytes(chunk)
+    }
+    let rrc = rchild.wait()
+    rchild.close_pipes()
+    let rerr = rout.to_str()
+    assert rrc == 101, rerr
+    assert str.contains(rerr, "grace trap [div_by_zero]"), rerr
+    assert str.contains(rerr, "grace backtrace (GRACE_BACKTRACE=1"), rerr
+    assert frame_lines(rerr) >= 2, rerr
+    if supports_symbol_bt() {
+        assert binary_has_symtab_path(run_bin), "non-sharded --release dropped GRACEBT1 table"
+        assert str.contains(rerr, "symbolized)"), rerr
+        assert str.contains(rerr, "main.main (+0x"), rerr
+        assert str.contains(rerr, "std.rt_alloc.grace_trap_bt_at (+0x"), rerr
+    }
+
+    // 2. Cross-compiled `--target macos-x64 --release` Mach-O image (always uses
+    // non-sharded `x64_codegen_module_into`).
+    let mac_bin = fs.path_join(dir, "prog_macos_x64_rel")
+    var margv = StrVec.new()
+    margv.push(gbin)
+    margv.push("build")
+    margv.push("--target")
+    margv.push("macos-x64")
+    margv.push("--release")
+    margv.push("--checked-arith")
+    margv.push(path)
+    margv.push("-o")
+    margv.push(mac_bin)
+    var mcmd = sys.Command.from_argv(margv)
+    mcmd.env("GRACE_NO_CACHE", "1")
+    mcmd.env("GRACE_CACHE_DIR", cache_dir)
+    mcmd.env("GRACE_THREADS", "1")
+    mcmd.stdout(sys.STDIO_NULL)
+    mcmd.stderr(sys.STDIO_PIPE)
+    var mchild = mcmd.spawn()
+    assert mchild.is_valid()
+    var mout = Bytes.new()
+    while true {
+        let _ = mchild.poll_stderr(5000)
+        let chunk = mchild.read_stderr(4096)
+        if chunk.len() == 0 { break }
+        mout.push_bytes(chunk)
+    }
+    let mrc = mchild.wait()
+    mchild.close_pipes()
+    assert mrc == 0, mout.to_str()
+    assert fs.is_file(mac_bin), "missing cross-compiled macos-x64 binary"
+    assert binary_has_symtab_path(mac_bin), "cross-compiled macos-x64 --release dropped GRACEBT1 table"
 }

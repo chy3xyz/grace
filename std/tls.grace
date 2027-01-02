@@ -121,8 +121,10 @@ const CRL_MAX_ENTRIES: i64 = 65536
 /// an implicit live OCSP/CRL lookup.
 /// `.OCSPStaplingCRL` requires both a valid stapled OCSP response and a valid
 /// caller-provided RFC 5280 CRL DER (`TlsConfig.with_crl_der`); no CRL is fetched or
-/// cached implicitly. Caller-provided prefetched OCSP DER may replace the staple via
-/// `TlsConfig.with_prefetched_ocsp_der` (explicit caller-owned caching only).
+/// cached implicitly. Caller-provided prefetched OCSP DER (`TlsConfig.with_prefetched_ocsp_der`,
+/// explicit caller-owned caching only) is fallback-only: any server-stapled OCSP response
+/// is always verified first, the prefetched response is used only when the server sends no
+/// staple, and if both are present either revocation fails closed.
 pub enum RevocationPolicy {
     None,
     OCSPStapling,
