@@ -25,9 +25,9 @@ Each `.grace` file is a module. Items are private unless marked `pub`. Import fo
 | --- | --- | --- |
 | `use std::collections::HashMap;` | `const std = @import("std");` | `use std.collections.{HashMap}` |
 | `use std::fs;` | `std.fs` | `use std.fs` or `use std.fs as fs` |
-| `crate::foo::bar()` | `@import("foo.zig").bar()` | `use pkg.foo` then `foo.bar()` |
+| `crate::foo::bar()` | `@import("foo.zig").bar()` | `use foo` (for `src/foo.grace`) / `use sub.foo` (for `src/sub/foo.grace`), then `foo.bar()` |
 
-`std.prelude` is ambient: `Vec`, `Bytes`, `StrVec`, `StringBuilder`, `Arena`, `Option`, `Result`, `Ordering`, `println`/`print`/`eprintln`/`eprint`, `Clock`, `task` and `sim`. Everything else must be imported.
+Only `Vec`, `Bytes`, `StrVec`, `StringBuilder`, `Arena`, `println`/`print`/`eprintln`/`eprint`, `Clock`, `task` and `sim` are ambient. `Option`, `Result` (including `try expr`) and `Ordering` require importing from `std.prelude` (for example `use std.prelude.{Option, Result, Ordering}` or `use std.prelude.*`), as does every other module and type.
 
 ## Bindings, generics and types
 
@@ -40,7 +40,7 @@ Each `.grace` file is a module. Items are private unless marked `pub`. Import fo
 | Derive | `#[derive(Clone)]` | — | `@derive(Clone)` |
 | Growable array | `Vec<T>` | `std.ArrayList(T)` | `Vec[T]` |
 | Map | `HashMap<K, V>` | `std.AutoHashMap(K, V)` | `Map[K, V]` or `HashMap` |
-| Optional value | `Option<T>` | `?T` | `Option[T]` |
+| Optional value | `Option<T>` | `?T` | `Option[T]` (from `std.prelude`) |
 | Fallible result | `Result<T, E>` | `E!T` | `throws E` on the function |
 | String | `String` / `&str` | `[]const u8` | `str` |
 | Formatting | `format!("{x}")` | `std.fmt.allocPrint` | `"$x"` / `"${expr}"` |
@@ -115,10 +115,10 @@ fn main() {
 | `panic!` / `unreachable` | `unreachable` | `assert cond, "message"`; `check cond else return/throw` for recoverable paths |
 | `defer` (drop guard) | `defer` | `defer { ... }` |
 | Error-path cleanup | `errdefer` | `errdefer { ... }` |
-| `?` in `main` | `fn main() -> Result<...>` | handle with `catch`, or let the error exit with code 101 |
+| `fn main() -> Result<...>` with `?` | `pub fn main() !void` / `try` | `fn main() throws E` (exits 101 with `uncaught_error`), or handle with `catch` |
 
 - `throws E` accepts any error type: an `enum`, a struct, `str` or `i64`. `throws A | B` forms a union and `?` widens into it automatically.
-- `try expr` converts a throwing call into `Result[T, E]` when you want to inspect or store the error.
+- `try expr` converts a throwing call into `Result[T, E]` when you want to inspect or store the error (requires importing `Result` from `std.prelude`, e.g. `use std.prelude.{Result}` or `use std.prelude.*`).
 - `??` coalesces `Option[T]` and `throws` expressions to a fallback value.
 - `check cond else throw e` both validates and tells the DBM prover that `cond` holds afterwards.
 
@@ -154,7 +154,7 @@ Rust marks I/O through types and `Result`; Zig passes allocators and I/O objects
 | Any function calling `std::fs::read_to_string` | Any function calling file APIs | Must add `with fs.Read` (or handle it with a `with` block) |
 | `#[cfg]` / feature flags for test seams | dependency injection | `with MemFs.new()`, `with fs.scoped_dir(root)`, custom `effect` handlers |
 
-Calling an effectful function from a pure function fails with `error[unhandled_effect]`. A manifest can additionally restrict capabilities (`caps: [...]` in `package.grace`, checked by `grace audit --strict-prod` and at run time for `main`/tests).
+Calling an effectful function from a pure function fails with `error[unhandled_effect]`. A manifest can additionally restrict ambient host capabilities via `caps` / `test_caps` in `package.grace`, which are checked at **compile time** (`error[undeclared_capability]`) and audited by `grace audit --strict-prod`, while attenuated handlers (`fs.scoped_dir`, `env.allow_keys`, `net.allow_hosts`, `proc.allow_bins`) enforce runtime boundaries (`capability_denied`).
 
 ```grace
 use std.fs
@@ -190,7 +190,7 @@ fn main() {
 ```
 
 - `str` is one UTF-8 string type: owned heap text or a literal, with interpolation, `+`, `==`, ranges and methods. Use `StringBuilder` for incremental construction and `StrVec` for lists of strings.
-- `Option[T]` provides `is_some()`, `is_none()`, `unwrap()`, `unwrap_or()`; `Result[T, E]` provides `is_ok()`, `is_err()`, `unwrap()`, `unwrap_or()`. Prefer `match`, `??` or `let x = expr else { ... }` over `unwrap()` in library code.
+- `Option[T]` and `Result[T, E]` (imported from `std.prelude`) provide `is_some()`, `is_none()`, `is_ok()`, `is_err()`, `unwrap()` and `unwrap_or()`. Prefer `match`, `??`, or a refutable `let .Some(x) = expr else { ... }` / `let .Ok(x) = expr else { ... }` over `unwrap()` in library code.
 - `Vec[T]` is the indexed sequence; `Map[K, V]` and `Set[T]` are generic; `Dict`/`StrMap`/`HashMap` are monomorphic specializations. All have `.clone()`.
 
 ## Concurrency
@@ -243,8 +243,6 @@ test "rejects a bad port" {
 }
 ```
 
-Wait: `check ... else throw` inside a test block is valid only if the test block can throw? Tests can throw? Avoid risk; remove the `check` line. Let me simplify parse test.
-
 ## Differences that bite
 
 | Habit | What Grace does | Fix |
@@ -253,7 +251,7 @@ Wait: `check ... else throw` inside a test block is valid only if the test block
 | Using a value after storing it | `error[use_after_move]` | `.clone()` before the move, or restructure |
 | Calling file/network/time APIs from any function | `error[unhandled_effect]` | add `with fs.Read` / `fs.Write` / `net.*` / `Clock` |
 | Ignoring a result ("it's `#[must_use]` only in Rust") | `error[unused_must]` for `must fn`; `error[unconsumed_must]` for `must` types | consume it or bind with `use name = value` |
-| Zig `try` | `try expr` yields `Result[T, E]`; use `expr?` to propagate | `?` propagates, `try` converts |
+| Zig `try` | `try expr` yields `Result[T, E]` (with `use std.prelude.{Result}`); use `expr?` to propagate | `?` propagates, `try` converts |
 | Overflow checks | signed overflow wraps by default | use `--checked-arith` or `arith: .Trap` in `package.grace` |
 | `println!("{}", x)` | no format macros | `println("$x")` or `println(str.from_i64(x))` |
 | Returning a borrowed parameter | `error[borrowed_value_escape]` | add `take x: T` to take ownership, or return `ref T of(x)` |

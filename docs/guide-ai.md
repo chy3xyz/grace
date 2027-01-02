@@ -21,9 +21,9 @@ Do not write Grace from memory of Rust, Zig or Go. Load the matching guide and t
 | Packages and manifests | [Packages](./guide-packages.md) | `package.grace`, dependencies, `caps`/`ffi` |
 | Porting habits | [Migrating from Rust and Zig](./from-rust-zig.md) | Side-by-side construct mapping |
 
-For a standard library module, read `docs/std/<module>.md` (or `std/<module>.grace`) instead of guessing method names. Those files are generated from source by `grace doc std`; `STDLIB.md` maps tasks to modules. When a tool needs machine-readable signatures, `grace doc <path> --format json -o <dir>` writes `docs.json` with `module`, `kind`, `name`, `sig`, `doc`, `effects` and `line` per item.
+For a standard library module, read `docs/std/<module>.md` (or `std/<module>.grace`) instead of guessing method names. Those files are generated from source by `grace doc std --format md -o docs/std` (bare `grace doc std` defaults to HTML in `docs/`); `STDLIB.md` maps tasks to modules. When a tool needs machine-readable signatures, `grace doc <path> --format json -o <dir>` writes `docs.json` with `module`, `kind`, `name`, `sig`, `doc`, `effects` and `line` per item.
 
-`std.prelude` is ambient: `Vec`, `Bytes`, `StrVec`, `StringBuilder`, `Arena`, `Option`, `Result`, `Ordering`, `println`/`print`/`eprintln`/`eprint`, `Clock`, `task` and `sim`. Every other module and type must be imported, for example `use std.collections.{HashMap}` or `use std.fs`.
+Only `Vec`, `Bytes`, `StrVec`, `StringBuilder`, `Arena`, `println`/`print`/`eprintln`/`eprint`, `Clock`, `task` and `sim` are ambient. `Option`, `Result` (including `try expr`) and `Ordering` require importing from `std.prelude` (for example `use std.prelude.{Option, Result, Ordering}` or `use std.prelude.*`), as must every other stdlib module and type (for example `use std.collections.{HashMap}` or `use std.fs`).
 
 ## 2. Rules that decide most first-pass failures
 
@@ -32,7 +32,7 @@ For a standard library module, read `docs/std/<module>.md` (or `std/<module>.gra
 | Mutability is explicit | `let` is immutable; use `var` for reassignment and in-place mutation | `error[cannot_mutate_immutable]` |
 | Owned values move | Storing an owned value (struct field, tuple, array literal, `push`) or passing it to a `take` parameter moves it; call `.clone()` to keep both copies | `error[use_after_move]`, `error[missing_clone]` |
 | Functions are pure by default | Calling an effectful item requires `with fs.Read`, `with fs.Write`, `net.*`, `Clock` and so on; callers declare or handle the same effect | `error[unhandled_effect]` |
-| Errors are typed values | `throws E` on the signature, `throw e`, `expr?` to propagate, `expr catch e => fallback` to handle | uncaught throw is `grace trap [uncaught_throw]`, exit code 101 |
+| Errors are typed values | `throws E` on the signature, `throw e`, `expr?` to propagate, `expr catch e => fallback` to handle | unhandled error leaving `fn main() throws E` is `grace trap [uncaught_error]`, exit code 101 (`[uncaught_throw]` only when an unhandled throw escapes a non-`throws` function) |
 | `must` results cannot be dropped | Ignoring a `must fn` result or discarding a `must struct`/`must enum` is a compile error; bind resources with `use name = value` | `error[unused_must]`, `error[unconsumed_must]` |
 | Contracts are code | `requires`/`ensures` are checked and fed to the DBM prover; `check cond else return/throw` narrows proofs | runtime `precondition_failed` trap |
 | Visibility is closed by default | Items need `pub`; struct fields need `pub` or `pub(read)`; construction across modules needs `pub` fields | `error[private_field]`, `error[undefined_name]` |
@@ -40,22 +40,22 @@ For a standard library module, read `docs/std/<module>.md` (or `std/<module>.gra
 | Strings interpolate directly | `"$name ${expr}"`; escape a literal `$` as `$$`; `+` concatenates; `StringBuilder` builds incrementally | `error[type_mismatch]` |
 | Return types are explicit | Named functions declare `-> Type`; omitting it means unit `()` and discards the trailing expression | `warning[unused_value]` |
 | Exit status comes from `main` | `fn main()` exits `0`; `fn main() -> i64` returns the status | — |
-| No null | Use `Option[T]` (`Some(x)` / `None`) and `??` / `match` / `let ... else` | `error[type_mismatch]` |
+| No null | Import `Option` from `std.prelude` (`use std.prelude.{Option}`) and use `Option[T]` (`.Some(x)` / `.None`) with `??`, `match`, or `let .Some(x) = expr else { ... }` | `error[undefined_name]`, `error[type_mismatch]` |
 | Switch on values with `match` | `match` supports integers, strings, ranges (`300..=399`), OR patterns and enum variants; end value matches with `_ => ...` | — |
 
-Storing an owned value in a field, tuple, array literal or `push` moves it; using the name after the move is `error[use_after_move]`. If both the container and the copy are needed, clone explicitly:
+Storing an owned value in a field, tuple, array literal or `push` moves it; using the name after the move is `error[use_after_move]`, and cloning a struct with an owning field requires `@derive(Clone)` (otherwise `error[missing_clone]`). If both the container and the original are needed, derive `Clone` and clone explicitly:
 
 ```grace
-struct Point {
-    pub x: i64,
-    pub y: i64,
+@derive(Clone)
+struct Batch {
+    pub items: Vec[i64],
 }
 
 fn main() {
-    var a = Point { x: 1, y: 2 }
-    var b = a.clone()
-    b.x = 9
-    assert a.x == 1 && b.x == 9
+    var batches: Vec[Batch] = []
+    let a = Batch { items: [1, 2] }
+    batches.push(a.clone())
+    assert batches.len() == 1 && a.items.len() == 2
 }
 ```
 
@@ -111,11 +111,11 @@ test "rejects an out-of-range port" {
 - Signed integer arithmetic wraps by default. Pass `--checked-arith` (or set `arith: .Trap` in `package.grace`, which also makes `grace test` trap) while developing and in tests.
 - Concurrency is deterministic when wrapped in `with task.deterministic(seed: N) { ... }`: fibers and `Clock` run on a virtual-time scheduler, so the same seed reproduces the same interleaving.
 - Calling a suspending operation (`task.sleep`, `task.race`, `ctl fn` effects) inside a lock guard is rejected at compile time with `error[cannot_suspend_under_lock]`.
-- A `throws` error that leaves `main` ends the program with exit code 101 and `grace trap [uncaught_throw]`; pending `defer` blocks still run.
+- An unhandled `throws` error that leaves `fn main() throws E` ends the program with exit code 101 and `grace trap [uncaught_error]` (`[uncaught_throw]` only fires when an unhandled throw escapes a non-`throws` function); pending `defer` blocks still run.
 
 ## 5. Shortcuts to avoid
 
-- Do not add `extern` FFI, `@export` or `@link` unless the task requires it. `grace audit --strict-ffi` rejects unannotated `extern` blocks, and `--strict-prod` requires manifest `caps`, `ffi`, `arith: .Trap`, `hash: .Secure` and lock attestation.
+- Do not add `extern` FFI, `@export` or `@link` unless the task requires it. `grace audit --strict-ffi` rejects unannotated `extern` blocks, and `--strict-prod` requires manifest `caps`, `ffi`, `arith: .Trap`, `hash: .Secure`, `revocation: .OCSPStapling | .OCSPStaplingCRL` (when transitively importing `std.tls` or `std.http`), per-hop `Grant.via` lock attestation (`error[grant_lock_attestation]`), and `Grant.via` import-graph validation (`error[grant_graph_mismatch]`).
 - Do not rely on wrapping arithmetic for security-relevant bounds; use `--checked-arith` or the manifest policy and explicit checks.
 - Do not try post-v0.5 constructs (`i128`, const generics, associated types); the compiler rejects them instead of approximating them.
 - Do not silence a diagnostic by weakening a contract (`requires`), widening an effect row or deleting a `must` consumption unless the design change is intended.
