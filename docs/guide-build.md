@@ -172,6 +172,35 @@ grace build main.grace --supercompile -o build/precomputed
 
 When the whole-program analysis accepts a closed program, Grace evaluates it once and can emit a small ELF that writes the captured standard output and returns the captured exit status. Programs that read arguments or depend on external state generally keep the optimized native executable. Grace also keeps that executable if evaluation writes to standard error or returns an unsupported status. You cannot combine this mode with MIR dumps or test runners.
 
+## Trap backtraces and debug information (`backtrace: .OnTrap`)
+
+Trap diagnostics are compile-time opt-in in `package.grace` (see [SECURITY.md](../SECURITY.md)):
+
+```grace
+Package {
+    name: "service"
+    backtrace: .OnTrap
+}
+```
+
+The default `backtrace: .None` links **zero bytes** of backtrace code, strings, anchor, or symbol table; even `GRACE_BACKTRACE=1` cannot emit frames. With `.OnTrap`, standard frame pointers are preserved on x64/arm64 and traps emit a bounded frame chain only when `GRACE_BACKTRACE=1` (exact value `"1"`, gated by `env.allow_keys` / `grace_cap_env_check`). Invalid manifest values fail closed with `error[manifest_parse]`.
+
+**Compact symbol table (implemented):** when `.OnTrap` is active, the ELF x64 and Mach-O (macOS/iOS arm64 and x64) linkers append a read-only, sorted `fn_vaddr -> module.fn` entry table (16 bytes per entry + NUL-terminated names) to `.rodata`, anchored by a unique 40-byte sentinel that carries a slide-independent relative offset to the table. The runtime binary-searches entries for `ret - 1` and prints `  #N 0x<16-hex> module.fn (+0x<hex>)`; addresses that are not inside a real Grace function entry (e.g. `_start`, libc/dyld frames) print only `  #N 0x<16-hex>` — no name is ever fabricated. The chain still enforces alignment, strict monotonicity, 32 KiB per-frame step, 64 KiB total span, exact 64 KiB fiber stack bounds and the 32-frame cap. This is a symbol table replacement for the *function-name* part of debug info, **not** DWARF.
+
+**Coverage / not implemented (honest scope):**
+
+| Target | Frame-pointer chain | Function-entry symbolization |
+| --- | --- | --- |
+| Linux x64 ELF (static and dynamic) | yes | yes (`.OnTrap` only) |
+| macOS / iOS arm64 & x64 Mach-O | yes | yes (`.OnTrap` only) |
+| Linux ARM64 ELF, Android ARM64 ELF | yes | no (hex return addresses only) |
+| Windows x64 / ARM64 PE | yes | no (hex return addresses only) |
+| WebAssembly (`wasm32`) | no | no |
+
+- **No DWARF:** no `.debug_line` (source line tables), `.debug_info`/`.debug_abbrev`/`.debug_str`, `.symtab` section, or variable/type inspection. `compiler/elf_linker.grace` skips `.eh_frame`, so unwinding through foreign C frames relies on their frame pointers and stops at the first invalid step.
+- **Mach-O static objects:** `compiler/macho_obj.grace:326` deliberately skips `__DWARF` and all `S_ATTR_DEBUG` sections (as well as `__compact_unwind`/`__eh_frame`) when merging `.o`/`.a` inputs, so linked Mach-O images contain no DWARF from Grace or C archives. Preserving them requires adding a `__DWARF` segment with load commands and rebasing for `__debug_*` sections.
+- **Future DWARF path:** emit `.debug_line`/minimal `.debug_info` + `.symtab` behind an explicit opt-in debug flag and `SHT_PROGBITS` section headers in ELF (currently section headers are emitted only for `ET_DYN` shared libraries), and preserve `__DWARF` in `macho_obj.grace`. Emitting `.eh_frame` (or `PT_GNU_EH_FRAME`) would complement frame pointers for C frames. None of these are enabled by default, preserving Zero Silent Cost.
+
 ## Production hardening (v0.5.5)
 
 Grace v0.5.5 prioritizes raw speed in its defaults; enable the following for services that accept untrusted input. These defaults are intentional and documented in [DESIGN.md](../DESIGN.md) and [GRACE.md](../GRACE.md).
