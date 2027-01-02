@@ -1,0 +1,356 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Explicit release tag to build, sign and publish (e.g. v0.5.8)'
+        required: true
+        type: string
+
+# Least privilege by default; only `publish` requests contents: write.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  guard:
+    name: Release Guard (tag + explicit signing config)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      tag_ref: ${{ steps.validate.outputs.tag_ref }}
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - name: Validate tag and explicit signing configuration
+        id: validate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          CONFIG_SIGNING_CMD: ${{ secrets.RELEASE_SIGNING_CMD || vars.RELEASE_SIGNING_CMD }}
+          CONFIG_VERIFY_CMD: ${{ secrets.RELEASE_VERIFY_CMD || vars.RELEASE_VERIFY_CMD }}
+        run: |
+          set -euo pipefail
+          tag="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: invalid release tag '$tag'. Expected vMAJOR.MINOR.PATCH[-suffix]; for workflow_dispatch pass the exact tag in the 'tag' input." >&2
+            exit 1
+          fi
+          signing_cmd="${CONFIG_SIGNING_CMD:-${RELEASE_SIGNING_CMD:-}}"
+          verify_cmd="${CONFIG_VERIFY_CMD:-${RELEASE_VERIFY_CMD:-}}"
+          if [ -z "$signing_cmd" ]; then
+            echo "error: release signing is NOT configured (RELEASE_SIGNING_CMD unset). Refusing to start an unsigned release." >&2
+            echo "Configure repository secret RELEASE_SIGNING_CMD (or vars.RELEASE_SIGNING_CMD / runner env), e.g.:" >&2
+            echo "  gpg --detach-sign --armor --batch --yes --local-user <KEY_ID> --output {sig} {file}" >&2
+            echo "and RELEASE_VERIFY_CMD, e.g.: gpg --verify {sig} {file}. With no key for this tag, stop the release instead of downgrading." >&2
+            exit 1
+          fi
+          if [ -z "$verify_cmd" ]; then
+            echo "error: RELEASE_VERIFY_CMD unset. Every generated signature must be cryptographically verified." >&2
+            exit 1
+          fi
+          if [[ "$signing_cmd" != *"{sig}"* ]]; then
+            echo "error: RELEASE_SIGNING_CMD must contain the {sig} placeholder so --sign-targets all writes signatures to signatures/" >&2
+            exit 1
+          fi
+          if [[ "$signing_cmd" == *"passphrase"* ]]; then
+            echo "error: RELEASE_SIGNING_CMD must not embed a passphrase; import the key via secrets.GPG_PRIVATE_KEY or the runner keyring." >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "tag_ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout validated tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.validate.outputs.tag_ref }}
+          fetch-depth: 0
+
+      - name: Check manifest version matches tag
+        shell: bash
+        env:
+          TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          manifest_version=$(sed -n 's/^[[:space:]]*version: "\([^"]*\)".*/\1/p' package.grace | head -n 1)
+          if [ "$manifest_version" != "$version" ]; then
+            echo "error: tag $TAG does not match package.grace version '$manifest_version'" >&2
+            exit 1
+          fi
+
+      - name: Resolve tagged commit
+        id: commit
+        shell: bash
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build & Verify (${{ matrix.os }})
+    needs: guard
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            targets: "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl"
+          - os: ubuntu-24.04-arm
+            targets: "aarch64-unknown-linux-gnu aarch64-unknown-linux-musl"
+          - os: macos-15
+            targets: "aarch64-apple-darwin x86_64-apple-darwin"
+          - os: windows-2022
+            targets: "x86_64-pc-windows-gnu aarch64-pc-windows-gnu"
+    env:
+      GRACE: ${{ matrix.os == 'windows-2022' && format('{0}/build/grace.exe', github.workspace) || format('{0}/build/grace', github.workspace) }}
+      TAG: ${{ needs.guard.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.guard.outputs.tag_ref }}
+
+      - name: Bootstrap and verify (includes SHA-256 seed check)
+        shell: bash
+        run: sh bootstrap/build.sh --verify
+
+      - name: Quality gate
+        shell: bash
+        run: sh tools/ci_check.sh
+
+      - name: Build release archives for this host
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="dist"
+          stage="stage"
+          rm -rf "$dist" "$stage"
+          mkdir -p "$dist" "$stage"
+          dist_abs="$(pwd)/${dist}"
+          grace="./build/grace"
+          if [ "${{ matrix.os }}" = "windows-2022" ]; then grace="./build/grace.exe"; fi
+          for target in ${{ matrix.targets }}; do
+            case "$target" in
+              *-windows-*) bin_name="grace.exe" ;;
+              *)           bin_name="grace" ;;
+            esac
+            target_stage="${stage}/${target}"
+            mkdir -p "$target_stage"
+            GRACE_NO_CACHE=1 "$grace" build compiler/main.grace --release --target "$target" -o "${target_stage}/${bin_name}"
+            chmod +x "${target_stage}/${bin_name}"
+            if command -v file >/dev/null 2>&1; then file "${target_stage}/${bin_name}"; fi
+            if [ "$bin_name" = "grace.exe" ]; then
+              if command -v zip >/dev/null 2>&1; then
+                (cd "$target_stage" && zip -q "${dist_abs}/grace-${TAG}-${target}.zip" "$bin_name")
+              else
+                win_src="$(cygpath -w "${target_stage}/${bin_name}")"
+                win_dst="$(cygpath -w "${dist_abs}/grace-${TAG}-${target}.zip")"
+                powershell.exe -NoProfile -Command "Compress-Archive -Force -Path '${win_src}' -DestinationPath '${win_dst}'"
+              fi
+            else
+              tar -czf "${dist}/grace-${TAG}-${target}.tar.gz" -C "$target_stage" "$bin_name"
+            fi
+          done
+          ls -la "$dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+
+  attest:
+    name: Generate Attestation & Signatures
+    needs: [guard, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
+      COMMIT: ${{ needs.guard.outputs.commit }}
+      CONFIG_SIGNING_CMD: ${{ secrets.RELEASE_SIGNING_CMD || vars.RELEASE_SIGNING_CMD }}
+      CONFIG_VERIFY_CMD: ${{ secrets.RELEASE_VERIFY_CMD || vars.RELEASE_VERIFY_CMD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.guard.outputs.tag_ref }}
+
+      - name: Import maintainer GPG key when configured
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          else
+            echo "==> secrets.GPG_PRIVATE_KEY not set; relying on signing key pre-provisioned for RELEASE_SIGNING_CMD"
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-artifacts-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify complete artifact set before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=(
+            "grace-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "grace-${TAG}-x86_64-unknown-linux-musl.tar.gz"
+            "grace-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            "grace-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+            "grace-${TAG}-aarch64-apple-darwin.tar.gz"
+            "grace-${TAG}-x86_64-apple-darwin.tar.gz"
+            "grace-${TAG}-x86_64-pc-windows-gnu.zip"
+            "grace-${TAG}-aarch64-pc-windows-gnu.zip"
+          )
+          for name in "${expected[@]}"; do
+            if [ ! -f "dist/${name}" ]; then
+              echo "error: missing expected release artifact dist/${name}" >&2
+              exit 1
+            fi
+          done
+          extras=$(find dist -maxdepth 1 -type f -printf '%f\n' | grep -vxF -f <(printf '%s\n' "${expected[@]}") || true)
+          if [ -n "$extras" ]; then
+            echo "error: unexpected files in dist before attestation: $extras" >&2
+            exit 1
+          fi
+
+      - name: Generate SHA256SUMS.txt, SBOM, PROVENANCE.json and signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          signing_cmd="${CONFIG_SIGNING_CMD:-${RELEASE_SIGNING_CMD:-}}"
+          verify_cmd="${CONFIG_VERIFY_CMD:-${RELEASE_VERIFY_CMD:-}}"
+          if [ -z "$signing_cmd" ] || [ -z "$verify_cmd" ]; then
+            echo "error: RELEASE_SIGNING_CMD / RELEASE_VERIFY_CMD missing at attest stage; refusing to produce an unsigned release" >&2
+            exit 1
+          fi
+          python3 tools/release_attest.py generate \
+            --dist dist \
+            --version "${TAG}" \
+            --commit "${COMMIT}" \
+            --require-signature \
+            --sign-targets all \
+            --sign-cmd "$signing_cmd" \
+            --verify-cmd "$verify_cmd"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-attestation
+          path: dist/
+          if-no-files-found: error
+
+  verify-attestation:
+    name: Independent Attestation Verification
+    needs: [guard, attest]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
+      CONFIG_VERIFY_CMD: ${{ secrets.RELEASE_VERIFY_CMD || vars.RELEASE_VERIFY_CMD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.guard.outputs.tag_ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-attestation
+          path: dist
+
+      - name: Verify signatures, checksums, SBOM, provenance and full artifact binding
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_cmd="${CONFIG_VERIFY_CMD:-${RELEASE_VERIFY_CMD:-}}"
+          if [ -z "$verify_cmd" ]; then
+            echo "error: RELEASE_VERIFY_CMD missing; refusing to accept unverified release artifacts" >&2
+            exit 1
+          fi
+          expected="grace-${TAG}-x86_64-unknown-linux-gnu.tar.gz,grace-${TAG}-x86_64-unknown-linux-musl.tar.gz,grace-${TAG}-aarch64-unknown-linux-gnu.tar.gz,grace-${TAG}-aarch64-unknown-linux-musl.tar.gz,grace-${TAG}-aarch64-apple-darwin.tar.gz,grace-${TAG}-x86_64-apple-darwin.tar.gz,grace-${TAG}-x86_64-pc-windows-gnu.zip,grace-${TAG}-aarch64-pc-windows-gnu.zip"
+          python3 tools/release_attest.py verify \
+            --dist dist \
+            --require-signature \
+            --verify-cmd "$verify_cmd" \
+            --expected-artifacts "$expected"
+
+      - name: Verify consumer-flat GitHub Releases asset layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_cmd="${CONFIG_VERIFY_CMD:-${RELEASE_VERIFY_CMD:-}}"
+          expected="grace-${TAG}-x86_64-unknown-linux-gnu.tar.gz,grace-${TAG}-x86_64-unknown-linux-musl.tar.gz,grace-${TAG}-aarch64-unknown-linux-gnu.tar.gz,grace-${TAG}-aarch64-unknown-linux-musl.tar.gz,grace-${TAG}-aarch64-apple-darwin.tar.gz,grace-${TAG}-x86_64-apple-darwin.tar.gz,grace-${TAG}-x86_64-pc-windows-gnu.zip,grace-${TAG}-aarch64-pc-windows-gnu.zip"
+          mkdir -p flat consumer/signatures
+          cp dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig dist/sbom.spdx.json dist/PROVENANCE.json flat/
+          cp dist/signatures/*.sig flat/
+          for f in flat/*; do cp "$f" consumer/; done
+          for s in flat/*.sig; do
+            name="$(basename "$s")"
+            if [ "$name" != "SHA256SUMS.txt.sig" ]; then
+              mv "consumer/${name}" "consumer/signatures/${name}"
+            fi
+          done
+          python3 tools/release_attest.py verify \
+            --dist consumer \
+            --require-signature \
+            --verify-cmd "$verify_cmd" \
+            --expected-artifacts "$expected"
+
+  publish:
+    name: Publish Verified GitHub Release
+    needs: [guard, build, attest, verify-attestation]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-attestation
+          path: dist
+
+      - name: Publish only verified assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(
+            dist/*.tar.gz dist/*.zip
+            dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig
+            dist/sbom.spdx.json dist/PROVENANCE.json
+            dist/signatures/*.sig
+          )
+          for a in "${assets[@]}"; do
+            if [ ! -f "$a" ]; then
+              echo "error: missing expected release asset $a; refusing to publish partial release" >&2
+              exit 1
+            fi
+          done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            create_args=(--title "Grace ${TAG}" --generate-notes)
+            if [[ "$TAG" == *-* ]]; then create_args+=(--prerelease); fi
+            gh release create "$TAG" "${assets[@]}" "${create_args[@]}"
+          fi
