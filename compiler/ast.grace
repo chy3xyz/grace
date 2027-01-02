@@ -2959,12 +2959,18 @@ pub fn diag_render_all(src: str, file_path: str) -> str {
 // "Did you mean" name suggestions (shared by parser and checker diagnostics)
 // ---------------------------------------------------------------------------
 
+const NAME_SUGGEST_MIN_LEN: i64 = 3
+const NAME_SUGGEST_MAX_LEN: i64 = 64
+
 /// Optimal-string-alignment edit distance between `a` and `b` (Levenshtein
 /// plus adjacent transpositions, which score 1) returning `cap + 1` as soon as
-/// the length difference alone exceeds `cap`.
+/// either name exceeds the 64-byte length cap or the length difference exceeds
+/// `cap`.
 pub fn name_edit_dist(a: str, b: str, cap: i64) -> i64 {
+    if cap < 0 { return 1 }
     let n = str.len(a)
     let m = str.len(b)
+    if n > NAME_SUGGEST_MAX_LEN || m > NAME_SUGGEST_MAX_LEN { return cap + 1 }
     var diff = n - m
     if diff < 0 { diff = 0 - diff }
     if diff > cap { return cap + 1 }
@@ -3020,13 +3026,14 @@ fn name_common_prefix(a: str, b: str) -> i64 {
 }
 
 /// Nearest candidate for a misspelled name ("" when nothing is close enough).
-/// Names shorter than 3 bytes get no suggestion; otherwise up to 2 edits are
+/// Names shorter than 3 bytes or longer than 64 bytes get no suggestion, and
+/// internal `__*` candidates are always skipped. Otherwise up to 2 edits are
 /// accepted for names of 5+ bytes and 1 edit for shorter ones. Ties go to the
 /// candidate sharing the longest prefix with `name`, then to the
 /// lexicographically smaller name, so diagnostics stay deterministic.
 pub fn name_suggest(name: str, cands: StrVec) -> str {
     let n = str.len(name)
-    if n < 3 { return "" }
+    if n < NAME_SUGGEST_MIN_LEN || n > NAME_SUGGEST_MAX_LEN { return "" }
     let cap = if n >= 5 { 2 } else { 1 }
     var best = ""
     var best_d = cap + 1
@@ -3035,7 +3042,9 @@ pub fn name_suggest(name: str, cands: StrVec) -> str {
         let cand = cands.get(i)
         i += 1
         let cl = str.len(cand)
-        if cl == 0 || str.eq(cand, name) { continue }
+        if cl == 0 || cl > NAME_SUGGEST_MAX_LEN || str.starts_with(cand, "__") || str.eq(cand, name) {
+            continue
+        }
         var diff = cl - n
         if diff < 0 { diff = 0 - diff }
         if diff > cap { continue }
@@ -3065,7 +3074,7 @@ pub fn name_suggest_help(name: str, cands: StrVec, fallback: str) -> str {
 }
 
 /// Appends the top-level item names declared by module `tmod` (only `pub`
-/// items when `pub_only`) to `out`.
+/// items when `pub_only`, excluding internal `__*` names) to `out`.
 pub fn ast_mod_item_names(tmod: i64, pub_only: bool, mut out: StrVec) {
     if tmod < 0 || tmod >= g_mod_count { return }
     let root: i64 = g_mod_root[tmod]
@@ -3081,7 +3090,49 @@ pub fn ast_mod_item_names(tmod: i64, pub_only: bool, mut out: StrVec) {
            (!pub_only || mod_item_is_pub(it) != 0)
         {
             let s: i64 = g_n_sym0[it]
-            if s > 0 { out.push(sym_str(s)) }
+            if s > 0 {
+                let nm = sym_str(s)
+                if !str.starts_with(nm, "__") { out.push(nm) }
+            }
+        } else if k == NK_EXTERN {
+            let fn_cnt = ast_clen(it)
+            var fi: i64 = 0
+            while fi < fn_cnt {
+                let ef = ast_child(it, fi)
+                fi += 1
+                if g_n_kind[ef] == NK_FN && (!pub_only || mod_item_is_pub(ef) != 0) {
+                    let s: i64 = g_n_sym0[ef]
+                    if s > 0 {
+                        let nm = sym_str(s)
+                        if !str.starts_with(nm, "__") { out.push(nm) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Appends the top-level type-declaring item names (structs, enums, traits and
+/// type aliases) declared by module `tmod` (only `pub` items when `pub_only`,
+/// excluding internal `__*` names) to `out`.
+pub fn ast_mod_type_names(tmod: i64, pub_only: bool, mut out: StrVec) {
+    if tmod < 0 || tmod >= g_mod_count { return }
+    let root: i64 = g_mod_root[tmod]
+    if root < 0 { return }
+    let cnt = ast_clen(root)
+    var i: i64 = 0
+    while i < cnt {
+        let it = ast_child(root, i)
+        i += 1
+        let k: i64 = g_n_kind[it]
+        if (k == NK_STRUCT || k == NK_ENUM || k == NK_TYPE_ALIAS || k == NK_TRAIT) &&
+           (!pub_only || mod_item_is_pub(it) != 0)
+        {
+            let s: i64 = g_n_sym0[it]
+            if s > 0 {
+                let nm = sym_str(s)
+                if !str.starts_with(nm, "__") { out.push(nm) }
+            }
         }
     }
 }
